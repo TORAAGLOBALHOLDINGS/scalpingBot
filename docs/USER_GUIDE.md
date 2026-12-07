@@ -225,7 +225,7 @@ Before trusting any parameter set in paper or live modes, test it across real hi
 By default, `scalper-engine-1` backfills the last **24 hours** on startup. For meaningful backtests and ML training, backfill **7 to 30 days** of 1-minute Coinbase candles first:
 
 ```bash
-podman exec -it scalper-engine-1 python -m scalper.cli backfill --symbol BTC/USD --interval 1m --days 14
+podman exec scalper-worker-1 python -m scalper.cli backfill --symbol BTC/USD --interval 1m --days 14
 ```
 
 ### Step 2 — Run a Backtest in the Dashboard
@@ -314,11 +314,11 @@ The ML subsystem (`scalper.ml`) is strictly a **calibrated decision-support veto
 
 1. **Backfill at least 14–30 days of 1m candles first:**
    ```bash
-   podman exec -it scalper-engine-1 python -m scalper.cli backfill --days 30
+   podman exec scalper-worker-1 python -m scalper.cli backfill --days 30
    ```
 2. **Train via CLI (or via `/dashboard/ai` if logged in as `admin`):**
    ```bash
-   podman exec -it scalper-worker-1 python -m scalper.cli train-model \
+   podman exec scalper-worker-1 python -m scalper.cli train-model \
      --days 30 \
      --algorithm xgboost \
      --calibration auto \
@@ -419,27 +419,27 @@ Run CLI commands inside the container (Podman/Docker) or inside `backend/` with 
 
 ```bash
 # 1. Backfill historical 1m (or 5m / 15m / 1h) candles from Coinbase REST:
-podman exec -it scalper-engine-1 python -m scalper.cli backfill --symbol BTC/USD --interval 1m --days 30
+podman exec scalper-worker-1 python -m scalper.cli backfill --symbol BTC/USD --interval 1m --days 30
 
 # 2. Scan recent stored candles for missing 1m bars:
-podman exec -it scalper-engine-1 python -m scalper.cli find-gaps --symbol BTC/USD --hours 48
+podman exec scalper-worker-1 python -m scalper.cli find-gaps --symbol BTC/USD --hours 48
 
 # 3. Repair detected gaps from Coinbase REST:
-podman exec -it scalper-engine-1 python -m scalper.cli repair-gaps --symbol BTC/USD --hours 48
+podman exec scalper-worker-1 python -m scalper.cli repair-gaps --symbol BTC/USD --hours 48
 
 # 4. Preview hypothetical EmaScalper entry/no-trade reason distribution:
-podman exec -it scalper-engine-1 python -m scalper.cli signal-preview \
+podman exec scalper-worker-1 python -m scalper.cli signal-preview \
   --symbol BTC/USD --days 7 --tp-pct 0.6 --sl-pct 0.35 \
   --maker-rate 0.0005 --taker-rate 0.0010 --spread-bps 1 --slippage-bps 2
 
 # 5. Run a hypothetical net-after-cost CLI backtest:
-podman exec -it scalper-engine-1 python -m scalper.cli backtest \
+podman exec scalper-worker-1 python -m scalper.cli backtest \
   --symbol BTC/USD --interval 1m --days 7 --initial-equity 10000 \
   --maker-rate 0.0005 --taker-rate 0.0010 --tp-pct 0.6 --sl-pct 0.35 \
   --params '{"entry_liquidity": "maker"}'
 
 # 6. Train, calibrate, gate, and register a pure-JSON ML filter model:
-podman exec -it scalper-worker-1 python -m scalper.cli train-model \
+podman exec scalper-worker-1 python -m scalper.cli train-model \
   --symbol BTC/USD --interval 1m --days 30 --algorithm xgboost --calibration auto
 ```
 
@@ -484,7 +484,10 @@ Check the error banner:
 1. **`transfer_permission_enabled`:** Your CDP key has Transfer/Withdraw enabled. Create a new key on Coinbase CDP with **View + Trade ONLY** and Transfer disabled.
 2. **Invalid PEM / JWT error:** Ensure you created a **Coinbase Developer Platform (CDP) ECDSA (`ES256`)** key (not a legacy Coinbase Pro HMAC key), pasted the full multi-line `-----BEGIN EC PRIVATE KEY-----` block including header/footer lines, and your system clock is NTP-synchronized.
 
-### Q4: How do I reset my local development database completely?
+### Q4: `train-model` says insufficient candles or `purged split left an empty fold`!
+`train-model --days 30` reads candles **already stored** in TimescaleDB—it does not download them automatically. Run `podman exec scalper-worker-1 python -m scalper.cli backfill --days 30` first and wait for all 30 day-chunks to finish printing before running `train-model`.
+
+### Q5: How do I reset my local development database completely?
 ```bash
 podman compose -f docker-compose.yml -f docker-compose.dev.yml down -v
 podman compose -f docker-compose.yml -f docker-compose.dev.yml up -d

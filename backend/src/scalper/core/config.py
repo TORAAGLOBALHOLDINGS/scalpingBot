@@ -14,6 +14,7 @@ import base64
 import binascii
 from enum import StrEnum
 from functools import lru_cache
+from urllib.parse import quote, unquote
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -46,6 +47,17 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://scalper:scalper@localhost:5432/scalper"
     database_pool_size: int = Field(default=10, ge=1, le=100)
     redis_url: str = "redis://localhost:6379/0"
+
+    # Optional discrete DB / Redis fields (safe with base64 passwords containing '/', '+', '@', ':')
+    postgres_user: str | None = None
+    postgres_password: SecretStr | None = None
+    postgres_host: str | None = None
+    postgres_port: int = Field(default=5432, ge=1, le=65535)
+    postgres_db: str | None = None
+    redis_password: SecretStr | None = None
+    redis_host: str | None = None
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redis_db: int = Field(default=0, ge=0, le=15)
 
     # Secrets (placeholders are rejected in production)
     jwt_secret: SecretStr = SecretStr(_DEV_PLACEHOLDER)
@@ -105,6 +117,30 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _enforce_safety(self) -> Settings:
+        if self.postgres_host:
+            pg_user = quote(self.postgres_user or "scalper", safe="")
+            pg_pw_raw = (
+                self.postgres_password.get_secret_value()
+                if self.postgres_password is not None
+                else ""
+            )
+            pg_auth = f"{pg_user}:{quote(pg_pw_raw, safe='')}" if pg_pw_raw else pg_user
+            pg_db = quote(self.postgres_db or "scalper", safe="")
+            self.database_url = (
+                f"postgresql+asyncpg://{pg_auth}@{self.postgres_host}:{self.postgres_port}/{pg_db}"
+            )
+        else:
+            self.database_url = _normalize_dsn_credentials(self.database_url)
+
+        if self.redis_host:
+            rd_pw_raw = (
+                self.redis_password.get_secret_value() if self.redis_password is not None else ""
+            )
+            rd_auth = f":{quote(rd_pw_raw, safe='')}@" if rd_pw_raw else ""
+            self.redis_url = f"redis://{rd_auth}{self.redis_host}:{self.redis_port}/{self.redis_db}"
+        else:
+            self.redis_url = _normalize_dsn_credentials(self.redis_url)
+
         if self.live_trading_enabled and self.app_env is not AppEnv.PRODUCTION:
             raise ValueError("live_trading_enabled may only be true when app_env=production")
         if self.app_env is AppEnv.PRODUCTION:
@@ -140,3 +176,20 @@ def _is_b64_key(value: str) -> bool:
         return len(base64.b64decode(value, validate=True)) == 32
     except (binascii.Error, ValueError):
         return False
+
+
+def _normalize_dsn_credentials(url: str) -> str:
+    """Percent-encode unescaped special characters (e.g. '/', '+', '@', ':') inside DSN userinfo."""
+    if "://" not in url:
+        return url
+    scheme, rest = url.split("://", 1)
+    if "@" not in rest:
+        return url
+    userinfo, hostpart = rest.rsplit("@", 1)
+    if ":" in userinfo:
+        raw_user, raw_pw = userinfo.split(":", 1)
+        enc_user = quote(unquote(raw_user), safe="") if raw_user else ""
+        enc_pw = quote(unquote(raw_pw), safe="")
+        return f"{scheme}://{enc_user}:{enc_pw}@{hostpart}"
+    enc_user = quote(unquote(userinfo), safe="")
+    return f"{scheme}://{enc_user}@{hostpart}"

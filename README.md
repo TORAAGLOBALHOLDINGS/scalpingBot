@@ -72,7 +72,7 @@ docs/        USER_GUIDE.md, ADR-001, IMPLEMENTATION_PLAN.md, phases/, and operat
 ## Quick Start — Option A: Podman or Docker Compose (Recommended)
 
 ```bash
-cp .env.example .env              # set URL-safe POSTGRES_PASSWORD and REDIS_PASSWORD
+cp .env.example .env              # set strong POSTGRES_PASSWORD and REDIS_PASSWORD
 cp env/local.env.example env/local.env
 
 # Start full stack with Podman:
@@ -121,7 +121,7 @@ pnpm dev                                       # Terminal 4: Dashboard (http://l
 
 ## Research, Backtesting & ML Training CLI
 
-Run via `podman exec -it scalper-worker-1 python -m scalper.cli ...` (or `uv run python -m scalper.cli ...` inside `backend/`):
+Run via `podman exec scalper-worker-1 python -m scalper.cli ...` (or `uv run python -m scalper.cli ...` inside `backend/`):
 
 ```bash
 python -m scalper.cli backfill --symbol BTC/USD --interval 1m --days 30

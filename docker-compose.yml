@@ -10,8 +10,14 @@ x-backend-env: &backend-env
   env_file:
     - ${SCALPER_ENV_FILE:-env/local.env}
   environment:
-    SCALPER_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-scalper}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-scalper}
-    SCALPER_REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0
+    SCALPER_POSTGRES_USER: ${POSTGRES_USER:-scalper}
+    SCALPER_POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    SCALPER_POSTGRES_HOST: postgres
+    SCALPER_POSTGRES_PORT: "5432"
+    SCALPER_POSTGRES_DB: ${POSTGRES_DB:-scalper}
+    SCALPER_REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD}
+    SCALPER_REDIS_HOST: redis
+    SCALPER_REDIS_PORT: "6379"
     SCALPER_ML_ARTIFACTS_DIR: /app/artifacts/models
 
 x-hardening: &hardening

@@ -169,10 +169,29 @@ async def _run(args: argparse.Namespace) -> int:
             from scalper.ml.training import TrainingConfig, train_model
 
             end = floor_time(now, INTERVALS[args.interval])
+            start = end - timedelta(days=args.days)
             async with sessions() as db:
                 candles = await store.load_candles(
-                    db, spec.id, args.symbol, args.interval, end - timedelta(days=args.days), end
+                    db, spec.id, args.symbol, args.interval, start, end
                 )
+            expected_bars = int(
+                (end - start).total_seconds() // INTERVALS[args.interval].total_seconds()
+            )
+            print(
+                f"Loaded {len(candles)}/{expected_bars} stored {args.interval} candles for "
+                f"{args.symbol} ({start:%Y-%m-%d %H:%M} → {end:%Y-%m-%d %H:%M} UTC)",
+                file=sys.stderr,
+            )
+            if len(candles) < 200:
+                print(
+                    f"ERROR: Insufficient historical {args.interval} candles in database "
+                    f"(found {len(candles)}, need >= 200 for purged train/val/test split).\n"
+                    f"Run backfill first:\n"
+                    f"  python -m scalper.cli backfill --symbol {args.symbol} "
+                    f"--interval {args.interval} --days {args.days}",
+                    file=sys.stderr,
+                )
+                return 2
             tcfg = TrainingConfig(
                 model_name=settings.ml_default_model_name,
                 symbol=args.symbol,
@@ -188,7 +207,16 @@ async def _run(args: argparse.Namespace) -> int:
                 confidence_threshold=args.threshold,
                 auto_promote=not args.no_auto_promote,
             )
-            out = train_model(candles, tcfg)
+            try:
+                out = train_model(candles, tcfg)
+            except ValueError as exc:
+                print(
+                    f"ERROR: Model training could not build valid folds: {exc}\n"
+                    f"Ensure historical candles are backfilled (python -m scalper.cli backfill "
+                    f"--days {max(14, int(args.days))}).",
+                    file=sys.stderr,
+                )
+                return 2
             async with sessions() as db:
                 mv, _ = await register_trained_model(
                     db,
