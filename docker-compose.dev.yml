@@ -1,17 +1,18 @@
 # Local development overlay: exposes ports on 127.0.0.1 only and adds Mailpit for email testing.
+# Postgres defaults to host port 5434 to avoid colliding with a host PostgreSQL daemon on 5432.
 services:
   postgres:
-    ports: ["127.0.0.1:5432:5432"]
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-5434}:5432"]
   redis:
-    ports: ["127.0.0.1:6379:6379"]
+    ports: ["127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"]
   api:
-    ports: ["127.0.0.1:8000:8000"]
+    ports: ["127.0.0.1:${API_HOST_PORT:-8000}:8000"]
   frontend:
-    ports: ["127.0.0.1:3000:3000"]
+    ports: ["127.0.0.1:${FRONTEND_HOST_PORT:-3000}:3000"]
   mailpit:
-    image: axllent/mailpit:v1.21
+    image: docker.io/axllent/mailpit:v1.21
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
     ports:
-      - "127.0.0.1:8025:8025"  # Web UI
-      - "127.0.0.1:1025:1025"  # SMTP
+      - "127.0.0.1:${MAILPIT_HTTP_PORT:-8025}:8025"  # Web UI
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"  # SMTP

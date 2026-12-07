@@ -72,7 +72,7 @@ services:
           memory: 512M
 
   caddy:
-    image: caddy:2.9-alpine
+    image: docker.io/library/caddy:2.9-alpine
     <<: *json-logging
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
@@ -96,7 +96,7 @@ services:
         condition: service_healthy
 
   prometheus:
-    image: prom/prometheus:v3.2.1
+    image: docker.io/prom/prometheus:v3.2.1
     <<: *json-logging
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
@@ -115,7 +115,7 @@ services:
       - "127.0.0.1:9090:9090"
 
   grafana:
-    image: grafana/grafana-oss:11.5.2
+    image: docker.io/grafana/grafana-oss:11.5.2
     <<: *json-logging
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
