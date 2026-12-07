@@ -83,6 +83,26 @@ class Settings(BaseSettings):
     default_exchange: str = "coinbase"
     default_symbol: str = "BTC/USD"
 
+    # Market data engine
+    md_exchange: str = "coinbase"
+    md_symbols: list[str] = Field(default_factory=lambda: ["BTC/USD"])
+    md_startup_backfill_hours: int = Field(default=24, ge=0, le=24 * 365)
+    md_book_snapshot_interval_s: float = Field(default=1.0, ge=0.1)
+    md_verify_interval_s: float = Field(default=300.0, ge=30)
+    engine_metrics_port: int = Field(default=9101, ge=1024, le=65535)
+
+    # AI / ML decision-support filter
+    ml_artifacts_dir: str = "artifacts/models"
+    ml_default_model_name: str = "btc_scalper_meta"
+
+    # Observability & scheduled maintenance worker (Phase 10)
+    metrics_bearer_token: SecretStr | None = None
+    worker_metrics_port: int = Field(default=9102, ge=1024, le=65535)
+    worker_interval_s: float = Field(default=60.0, ge=5.0)
+    retention_market_trades_days: int = Field(default=30, ge=1, le=3650)
+    retention_orderbook_days: int = Field(default=90, ge=1, le=3650)
+    retention_sessions_days: int = Field(default=30, ge=1, le=3650)
+
     @model_validator(mode="after")
     def _enforce_safety(self) -> Settings:
         if self.live_trading_enabled and self.app_env is not AppEnv.PRODUCTION:

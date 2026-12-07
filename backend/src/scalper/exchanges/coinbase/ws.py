@@ -241,9 +241,14 @@ class CoinbaseMarketStream:
     backoff: Backoff = field(default_factory=Backoff)
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     _stopped: bool = False
+    _resync_reason: str | None = None
 
     def stop(self) -> None:
         self._stopped = True
+
+    def request_resync(self, reason: str) -> None:
+        """Force a reconnect (fresh snapshots), e.g. after a local book integrity failure."""
+        self._resync_reason = reason
 
     async def events(self) -> AsyncIterator[FeedItem]:
         products = frozenset(self.product_ids)
@@ -295,7 +300,10 @@ class CoinbaseMarketStream:
             {"level2": "l2", "market_trades": "trades"}.get(c, "") for c in self.channels
         }
         healthy_sent = False
+        self._resync_reason = None
         while True:
+            if self._resync_reason:
+                raise FeedError(f"resync:{self._resync_reason}")
             try:
                 raw = await asyncio.wait_for(conn.recv(), timeout=self.stale_after)
             except TimeoutError:

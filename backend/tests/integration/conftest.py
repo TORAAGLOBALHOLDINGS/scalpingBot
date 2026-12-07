@@ -149,12 +149,13 @@ from httpx import ASGITransport, AsyncClient, Request  # noqa: E402
 
 from scalper.api.deps import get_email_sender, get_keyring, get_rate_limiter  # noqa: E402
 from scalper.api.main import create_app  # noqa: E402
+from scalper.api.routers.bots import get_product_catalog_factory  # noqa: E402
 from scalper.api.routers.exchanges import get_account_adapter_factory  # noqa: E402
 from scalper.core.db import session_scope  # noqa: E402
 from scalper.core.email import MemoryEmailSender  # noqa: E402
 from scalper.core.ratelimit import MemoryRateLimiter  # noqa: E402
 from scalper.security.crypto import KeyRing  # noqa: E402
-from tests.fakes import FakeAdapterFactory  # noqa: E402
+from tests.fakes import FakeAdapterFactory, FakeCatalogFactory  # noqa: E402
 
 PASSWORD = "Correct-Horse-Battery-9"
 
@@ -164,6 +165,7 @@ class ApiHarness:
     client: AsyncClient
     outbox: MemoryEmailSender
     exchange: FakeAdapterFactory
+    catalog: FakeCatalogFactory
     keyring: KeyRing
     limiter: MemoryRateLimiter
     session: AsyncSession
@@ -212,8 +214,10 @@ async def api(session: AsyncSession) -> AsyncIterator[ApiHarness]:
     app = create_app()
     outbox = MemoryEmailSender()
     factory = FakeAdapterFactory()
+    catalog = FakeCatalogFactory()
     keyring = KeyRing({1: _os.urandom(32)}, 1)
-    limiter = MemoryRateLimiter()
+    # Frozen mid-window clock: fixed-window limits must not reset mid-test.
+    limiter = MemoryRateLimiter(clock=lambda: 1_700_000_030.0)
 
     async def _session() -> AsyncIterator[AsyncSession]:
         yield session
@@ -221,6 +225,7 @@ async def api(session: AsyncSession) -> AsyncIterator[ApiHarness]:
     app.dependency_overrides[session_scope] = _session
     app.dependency_overrides[get_email_sender] = lambda: outbox
     app.dependency_overrides[get_account_adapter_factory] = lambda: factory
+    app.dependency_overrides[get_product_catalog_factory] = lambda: catalog
     app.dependency_overrides[get_keyring] = lambda: keyring
     app.dependency_overrides[get_rate_limiter] = lambda: limiter
     client = AsyncClient(
@@ -229,6 +234,6 @@ async def api(session: AsyncSession) -> AsyncIterator[ApiHarness]:
         event_hooks={"request": [_add_csrf_header]},
     )
     async with client:
-        harness = ApiHarness(client, outbox, factory, keyring, limiter, session)
+        harness = ApiHarness(client, outbox, factory, catalog, keyring, limiter, session)
         await harness.csrf()
         yield harness

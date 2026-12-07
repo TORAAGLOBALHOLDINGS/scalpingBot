@@ -1,9 +1,8 @@
-# Base services. Use with an override:
-#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up      (local dev)
-# Production overlay (Caddy, Prometheus, Grafana) is delivered in Phase 10.
+# Base services. Combine with an environment overlay:
+#   Local dev:   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+#   Production:  docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
 #
-# Only services that are actually implemented are listed. The engine and worker
-# runtimes are added in the phases that implement them (see docs/IMPLEMENTATION_PLAN.md).
+# Live trading is DISABLED by default across all templates (SCALPER_LIVE_TRADING_ENABLED=false).
 
 name: scalper
 
@@ -13,6 +12,7 @@ x-backend-env: &backend-env
   environment:
     SCALPER_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-scalper}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-scalper}
     SCALPER_REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0
+    SCALPER_ML_ARTIFACTS_DIR: /app/artifacts/models
 
 x-hardening: &hardening
   read_only: true
@@ -73,12 +73,70 @@ services:
     build: ./backend
     <<: [*backend-env, *hardening]
     restart: unless-stopped
+    volumes:
+      - ml_artifacts:/app/artifacts
     depends_on:
       migrate:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
 
+  # Market data ingestion, strategy + AI filter, synchronous risk gate, order execution,
+  # and exchange reconciliation. Needs outbound HTTPS/WSS to Coinbase Advanced Trade.
+  engine:
+    build: ./backend
+    <<: [*backend-env, *hardening]
+    command: ["python", "-m", "scalper.engine"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    volumes:
+      - ml_artifacts:/app/artifacts:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=2).status == 200 else 1)"]
+      interval: 15s
+      timeout: 3s
+      start_period: 60s
+      retries: 3
+
+  # Scheduled maintenance worker: pending AI outcome scoring, gap repair, data retention.
+  # Never places or cancels exchange orders.
+  worker:
+    build: ./backend
+    <<: [*backend-env, *hardening]
+    command: ["python", "-m", "scalper.worker"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    volumes:
+      - ml_artifacts:/app/artifacts
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9102/metrics', timeout=2).status == 200 else 1)"]
+      interval: 15s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        API_PROXY_TARGET: http://api:8000
+    <<: *hardening
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   pgdata:
   redisdata:
+  ml_artifacts:

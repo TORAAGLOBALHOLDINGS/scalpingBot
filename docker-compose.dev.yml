@@ -1,4 +1,4 @@
-# Local development overlay: exposes ports on localhost only, adds Mailpit.
+# Local development overlay: exposes ports on 127.0.0.1 only and adds Mailpit for email testing.
 services:
   postgres:
     ports: ["127.0.0.1:5432:5432"]
@@ -6,8 +6,12 @@ services:
     ports: ["127.0.0.1:6379:6379"]
   api:
     ports: ["127.0.0.1:8000:8000"]
+  frontend:
+    ports: ["127.0.0.1:3000:3000"]
   mailpit:
     image: axllent/mailpit:v1.21
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     ports:
-      - "127.0.0.1:8025:8025"  # web UI
+      - "127.0.0.1:8025:8025"  # Web UI
       - "127.0.0.1:1025:1025"  # SMTP

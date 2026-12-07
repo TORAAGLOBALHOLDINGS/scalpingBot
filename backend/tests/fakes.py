@@ -10,7 +10,15 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from scalper.domain.enums import ExchangeEnvironment
-from scalper.exchanges.base import AccountAdapter, Balance, FeeTier, KeyPermissions
+from scalper.exchanges.base import (
+    AccountAdapter,
+    Balance,
+    FeeTier,
+    KeyPermissions,
+    ProductCatalog,
+    ProductRules,
+)
+from scalper.exchanges.rules import default_product_rules
 
 
 def coinbase_test_credentials() -> tuple[str, str]:
@@ -89,3 +97,27 @@ class FakeAdapterFactory:
         )  # fmt: skip
         self.adapters.append(adapter)
         return adapter
+
+
+@dataclass
+class FakeProductCatalog:
+    rules: ProductRules = field(default_factory=lambda: default_product_rules("BTC/USD"))
+    raise_error: Exception | None = None
+    closed: bool = False
+
+    async def fetch_product_rules(self, symbol: str) -> ProductRules:
+        if self.raise_error is not None:
+            raise self.raise_error
+        return self.rules
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class FakeCatalogFactory:
+    rules: ProductRules = field(default_factory=lambda: default_product_rules("BTC/USD"))
+    raise_error: Exception | None = None
+
+    def __call__(self, exchange: str, env: ExchangeEnvironment) -> ProductCatalog:
+        return FakeProductCatalog(rules=self.rules, raise_error=self.raise_error)

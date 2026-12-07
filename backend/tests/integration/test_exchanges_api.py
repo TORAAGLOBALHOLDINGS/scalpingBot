@@ -179,7 +179,7 @@ async def test_balances_come_from_exchange_and_are_snapshotted(api: ApiHarness) 
     assert body["source"] == "exchange"
     bals = {b["asset"]: b for b in body["balances"]}
     assert bals["BTC"]["available"] == "0.00123456"
-    assert bals["USD"]["total"] == "10012.50"
+    assert bals["USD"]["total"] == "10012.5"  # fixed-point, trailing zeros dropped
     snaps = (await api.session.execute(select(ExchangeBalanceSnapshot))).scalars().all()
     assert {s.asset for s in snaps} == {"BTC", "USD"}
     assert len({s.fetched_at for s in snaps}) == 1

@@ -1,0 +1,87 @@
+groups:
+  - name: scalper_safety_and_operations
+    interval: 15s
+    rules:
+      - alert: ScalperEngineDown
+        expr: up{job="scalper-engine"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scalper trading/market-data engine is down"
+          description: "Prometheus cannot scrape engine:9101 for >1m. Open live orders require reconciliation."
+
+      - alert: ScalperApiDown
+        expr: up{job="scalper-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scalper FastAPI backend is down"
+          description: "Prometheus cannot scrape api:8000/metrics for >1m."
+
+      - alert: MarketDataFeedStale
+        expr: scalper_md_feed_live == 0 or scalper_md_last_message_age_seconds > 15
+        for: 45s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Coinbase BTC/USD market-data feed is stale or disconnected"
+          description: "RiskEngine automatically blocks new entry orders while the market feed is stale."
+
+      - alert: EmergencyKillSwitchActivated
+        expr: increase(scalper_kill_switch_events_total{action="activate"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Emergency kill switch was activated"
+          description: "A global, user, or bot kill switch tripped. Affected bots are HALTED and require human review."
+
+      - alert: BalanceReconciliationDriftHalt
+        expr: increase(scalper_reconciliation_runs_total{drift_halted="true"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Live bot halted due to Coinbase base-balance drift"
+          description: "Held BTC on Coinbase fell below the local ledger's open live position quantity."
+
+      - alert: ExchangeReconciliationUnreachable
+        expr: rate(scalper_reconciliation_runs_total{reachable="false"}[5m]) > 0
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Coinbase REST reconciliation unreachable"
+          description: "ExchangeReconciler failed to fetch balances/orders for >3m."
+
+      - alert: UncertainOrderSubmissionDetected
+        expr: increase(scalper_orders_submitted_total{outcome="unknown"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Order entered UNKNOWN state after timeout/network error"
+          description: "Bot entries are blocked until ExchangeReconciler resolves the order by client_order_id."
+
+      - alert: ApiHigh5xxRate
+        expr: |
+          sum(rate(scalper_http_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(scalper_http_requests_total[5m])), 0.01) > 0.05
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "FastAPI 5xx error ratio above 5%"
+          description: "Check structured JSON logs correlated by request_id."
+
+      - alert: WorkerMaintenanceJobFailing
+        expr: increase(scalper_worker_jobs_total{status="error"}[15m]) > 2
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scheduled maintenance worker job errors"
+          description: "One or more background maintenance tasks (gap_repair, resolve_predictions, retention_cleanup) failed repeatedly."

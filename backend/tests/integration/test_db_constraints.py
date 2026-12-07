@@ -42,9 +42,9 @@ async def expect_integrity_error(
             await session.flush()
 
 
-async def test_seeded_strategy_exists_and_is_disabled(session: AsyncSession) -> None:
+async def test_seeded_strategy_exists_and_is_enabled(session: AsyncSession) -> None:
     s = (await session.execute(select(Strategy).where(Strategy.code == "ema_scalper"))).scalar_one()
-    assert s.is_enabled is False
+    assert s.is_enabled is True
 
 
 async def test_email_must_be_lowercase(session: AsyncSession) -> None:

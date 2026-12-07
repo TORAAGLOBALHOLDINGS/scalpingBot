@@ -55,6 +55,9 @@ def redact_processor(
 def configure_logging(level: str = "INFO", json: bool = True) -> None:
     log_level = getattr(logging, level.upper(), logging.INFO)
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=log_level, force=True)
+    # Request lines can include query strings; keep third-party HTTP clients quiet.
+    for noisy in ("httpx", "httpcore", "websockets"):
+        logging.getLogger(noisy).setLevel(max(log_level, logging.WARNING))
     renderer: Any = structlog.processors.JSONRenderer() if json else structlog.dev.ConsoleRenderer()
     structlog.configure(
         processors=[

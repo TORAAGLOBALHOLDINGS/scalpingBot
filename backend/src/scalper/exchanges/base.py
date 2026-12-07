@@ -21,7 +21,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any, Protocol
 
-from scalper.domain.enums import ExchangeEnvironment
+from scalper.domain.enums import (
+    ExchangeEnvironment,
+    OrderState,
+    OrderType,
+    Side,
+    TimeInForce,
+)
 from scalper.marketdata.models import Candle, FeedItem
 
 # --------------------------------------------------------------------------- errors
@@ -111,6 +117,40 @@ class ProductRules:
     status: str = "online"
 
 
+@dataclass(frozen=True, slots=True)
+class ExchangeOrderRequest:
+    client_order_id: str
+    symbol: str
+    side: Side
+    order_type: OrderType
+    quantity: Decimal
+    price: Decimal | None = None
+    time_in_force: TimeInForce | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExchangeFill:
+    exchange_trade_id: str
+    price: Decimal
+    quantity: Decimal
+    quote_quantity: Decimal
+    fee: Decimal
+    fee_asset: str
+    fee_quote_equiv: Decimal
+    is_maker: bool
+    ts: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ExchangeOrderUpdate:
+    client_order_id: str
+    exchange_order_id: str | None
+    state: OrderState
+    ts: datetime
+    reason: str | None = None
+    fills: tuple[ExchangeFill, ...] = ()
+
+
 # ----------------------------------------------------------------------- protocols
 
 
@@ -132,14 +172,34 @@ class AccountAdapterFactory(Protocol):
     ) -> AccountAdapter: ...
 
 
+class MarketStream(Protocol):
+    """Self-healing stream: reconnects with backoff and emits FeedStatus items."""
+
+    def events(self) -> AsyncIterator[FeedItem]: ...
+    def request_resync(self, reason: str) -> None: ...
+    def stop(self) -> None: ...
+
+
 class MarketDataAdapter(Protocol):
     """Public market data: a self-healing event stream plus historical candles."""
 
-    def stream(self, symbols: Sequence[str]) -> AsyncIterator[FeedItem]: ...
+    def stream(self, symbols: Sequence[str]) -> MarketStream: ...
     async def fetch_candles(
         self, symbol: str, interval: str, start: datetime, end: datetime
     ) -> list[Candle]: ...
     async def close(self) -> None: ...
+
+
+class ExecutionAdapter(Protocol):
+    """Order execution interface shared by PaperExchange and live exchange adapters."""
+
+    async def submit_order(self, req: ExchangeOrderRequest) -> ExchangeOrderUpdate: ...
+    async def cancel_order(
+        self, *, client_order_id: str, exchange_order_id: str | None = None
+    ) -> ExchangeOrderUpdate: ...
+    async def get_order(
+        self, *, client_order_id: str, exchange_order_id: str | None = None
+    ) -> ExchangeOrderUpdate | None: ...
 
 
 # ---------------------------------------------------------------------- spec

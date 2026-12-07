@@ -1,0 +1,152 @@
+# Production overlay: Caddy TLS reverse proxy, Prometheus scraping + alerts, Grafana dashboards,
+# network segmentation, log rotation, and CPU/memory guardrails.
+#
+# Run:
+#   SCALPER_ENV_FILE=env/production.env \
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+
+x-logging: &json-logging
+  logging:
+    driver: json-file
+    options:
+      max-size: "25m"
+      max-file: "5"
+
+services:
+  postgres:
+    <<: *json-logging
+    networks: [internal]
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
+  redis:
+    <<: *json-logging
+    networks: [internal]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  migrate:
+    <<: *json-logging
+    networks: [internal]
+
+  api:
+    <<: *json-logging
+    networks: [internal, edge, egress]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
+  engine:
+    <<: *json-logging
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1G
+
+  worker:
+    <<: *json-logging
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1536M
+
+  frontend:
+    <<: *json-logging
+    networks: [edge]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+
+  caddy:
+    image: caddy:2.9-alpine
+    <<: *json-logging
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    environment:
+      SCALPER_DOMAIN: ${SCALPER_DOMAIN:?set SCALPER_DOMAIN (e.g. app.example.com)}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge]
+    depends_on:
+      api:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    <<: *json-logging
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d"
+      - "--web.enable-lifecycle"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prom_data:/prometheus
+    networks: [internal]
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  grafana:
+    image: grafana/grafana-oss:11.5.2
+    <<: *json-logging
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: "http://127.0.0.1:3001"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    networks: [internal]
+    ports:
+      - "127.0.0.1:3001:3000"
+    depends_on:
+      - prometheus
+
+networks:
+  # Database, Redis, Prometheus, Grafana — no direct external ingress
+  internal:
+    internal: true
+  # Outbound HTTPS/WSS to Coinbase Advanced Trade & SMTP
+  egress: {}
+  # Reverse-proxy edge between Caddy, API, and Next.js frontend
+  edge: {}
+
+volumes:
+  caddy_data:
+  caddy_config:
+  prom_data:
+  grafana_data:

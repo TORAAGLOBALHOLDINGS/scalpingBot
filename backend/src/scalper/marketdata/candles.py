@@ -38,6 +38,7 @@ class BuilderStats:
     finalized: int = 0
     partial: int = 0
     ffill: int = 0
+    trade_id_gaps: int = 0  # diagnostic: Coinbase BTC-USD trade ids were observed contiguous
 
 
 @dataclass
@@ -55,6 +56,7 @@ class CandleBuilder:
     _last_close: Decimal | None = None
     _recent_ids: OrderedDict[str, None] = field(default_factory=OrderedDict)
     repair_queue: set[datetime] = field(default_factory=set)
+    _last_numeric_id: int | None = None
 
     # ------------------------------------------------------------ feed health
     def feed_healthy(self, at: datetime) -> None:
@@ -67,6 +69,7 @@ class CandleBuilder:
         """Disconnect / sequence gap / stale feed observed at ``at``."""
         if self._healthy_since is not None:
             self._healthy_since = None
+        self._last_numeric_id = None
         minute = floor_time(at, ONE_MINUTE)
         self._tainted.add(minute)
         for m in self._open:
@@ -85,6 +88,12 @@ class CandleBuilder:
         self._recent_ids[t.trade_id] = None
         if len(self._recent_ids) > self.dedupe_window:
             self._recent_ids.popitem(last=False)
+
+        if t.trade_id.isdigit() and self.healthy:
+            tid = int(t.trade_id)
+            if self._last_numeric_id is not None and tid > self._last_numeric_id + 1:
+                self.stats.trade_id_gaps += 1
+            self._last_numeric_id = max(tid, self._last_numeric_id or tid)
 
         minute = floor_time(t.ts, ONE_MINUTE)
         if self._next_to_finalize is not None and minute < self._next_to_finalize:

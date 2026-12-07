@@ -100,23 +100,32 @@ class CoinbaseRestClient:
     async def close(self) -> None:
         await self._http.aclose()
 
-    def _headers(self, method: str, path: str, auth: bool) -> dict[str, str]:
+    def _headers(
+        self, method: str, path: str, auth: bool, *, has_body: bool = False
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {"Content-Type": "application/json"} if has_body else {}
         # The static sandbox requires no authentication; never send keys there.
         if not auth or self.environment is ExchangeEnvironment.SANDBOX:
-            return {}
+            return headers
         if self._signer is None:
             raise ExchangeAuthError("credentials required for private endpoint")
-        return {"Authorization": f"Bearer {self._signer.rest_jwt(method, self.host, path)}"}
+        headers["Authorization"] = f"Bearer {self._signer.rest_jwt(method, self.host, path)}"
+        return headers
 
     async def _send_once(
         self, method: str, path: str, params: dict[str, Any] | None, body: Any, auth: bool
     ) -> Any:
         await self._bucket.acquire()
+        has_body = body is not None
+        hdrs = self._headers(method, path, auth, has_body=has_body)
         try:
             resp = await self._http.request(
-                method, path, params=params, headers=self._headers(method, path, auth),
-                content=json.dumps(body) if body is not None else None,
-            )  # fmt: skip
+                method,
+                path,
+                params=params,
+                headers=hdrs,
+                content=json.dumps(body) if has_body else None,
+            )
         except httpx.TimeoutException:
             raise ExchangeUnavailable(f"{method} {path}: timeout") from None
         except httpx.TransportError as exc:
@@ -154,3 +163,10 @@ class CoinbaseRestClient:
                 log.warning("coinbase_get_retry", path=path, attempt=attempt, error=str(exc))
                 await asyncio.sleep(delay)
         raise AssertionError("unreachable")
+
+    async def post(self, endpoint: str, body: dict[str, Any], *, auth: bool = True) -> Any:
+        """Send a single POST request. NEVER automatically retried: order submission
+        uncertainty must propagate as ``ExchangeUnavailable`` so ``OrderManager`` moves the
+        order to ``UNKNOWN`` and reconciles by ``client_order_id``."""
+        path = f"{API_PREFIX}{endpoint}"
+        return await self._send_once("POST", path, None, body, auth)

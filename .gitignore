@@ -23,6 +23,7 @@ build/
 
 # ML artifacts / data
 backend/artifacts/
+backend/var/
 backend/data/
 *.parquet
 
@@ -31,6 +32,14 @@ node_modules/
 .next/
 out/
 coverage/
+.pnpm-store/
+next-env.d.ts
+*.tsbuildinfo
+
+# Backups
+backups/
+*.dump
+*.dump.sha256
 
 # OS / editors
 .DS_Store

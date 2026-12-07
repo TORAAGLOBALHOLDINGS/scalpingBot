@@ -3,9 +3,9 @@ name: backend
 on:
   push:
     branches: [main]
-    paths: ["backend/**", ".github/workflows/backend.yml"]
+    paths: ["backend/**", "docker-compose*.yml", ".github/workflows/backend.yml"]
   pull_request:
-    paths: ["backend/**", ".github/workflows/backend.yml"]
+    paths: ["backend/**", "docker-compose*.yml", ".github/workflows/backend.yml"]
 
 permissions:
   contents: read
@@ -38,11 +38,17 @@ jobs:
           enable-cache: true
       - run: uv python install 3.12
       - run: uv sync --frozen
-      - name: Lint
-        run: uv run ruff check src tests alembic && uv run ruff format --check src tests
-      - name: Type check
+      - name: Lint & format check
+        run: |
+          uv run ruff check src tests alembic
+          uv run ruff format --check src tests alembic/env.py
+      - name: Strict type check
         run: uv run mypy
-      - name: Tests (unit + integration)
+      - name: Migration drift check
+        run: |
+          SCALPER_DATABASE_URL="${TEST_DATABASE_URL}" uv run alembic upgrade head
+          SCALPER_DATABASE_URL="${TEST_DATABASE_URL}" uv run alembic check
+      - name: Tests (unit + PostgreSQL/Timescale integration)
         run: uv run pytest -q
 
   audit:
@@ -52,7 +58,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: "0.9.x"
-      - name: Dependency vulnerability scan
+      - name: Dependency vulnerability scan (pip-audit)
         run: |
           uv export --frozen --no-dev --no-hashes --no-emit-project > /tmp/reqs.txt
           uvx pip-audit --strict --disable-pip --no-deps -r /tmp/reqs.txt
@@ -62,9 +68,9 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
-      - name: Build image
+      - name: Build backend image
         run: docker build -t scalper-backend:ci .
-      - name: Scan image
+      - name: Scan backend image (Trivy)
         uses: aquasecurity/trivy-action@0.28.0
         with:
           image-ref: scalper-backend:ci

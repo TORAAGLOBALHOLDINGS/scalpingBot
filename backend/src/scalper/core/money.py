@@ -55,3 +55,15 @@ def floor_to_step(value: Decimal, step: Decimal) -> Decimal:
 def bps(value: Decimal) -> Decimal:
     """Convert basis points to a fraction: 10 bps -> 0.001."""
     return value / Decimal(10_000)
+
+
+def compact(value: Decimal) -> Decimal:
+    """Drop trailing zeros from DB NUMERIC(38,18) values without scientific notation:
+    Decimal('100.500000000000000000') -> Decimal('100.5'); Decimal('100.000') -> Decimal('100')."""
+    normalized = value.normalize()
+    return normalized.quantize(Decimal(1)) if normalized.as_tuple().exponent > 0 else normalized  # type: ignore[operator]
+
+
+def plain(value: Decimal) -> str:
+    """Fixed-point string, never scientific notation: Decimal('1E-8') -> '0.00000001'."""
+    return format(compact(value), "f")

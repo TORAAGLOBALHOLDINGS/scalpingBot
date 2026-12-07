@@ -1,0 +1,184 @@
+"use client";
+
+import {
+  Activity,
+  Bot as BotIcon,
+  BrainCircuit,
+  History,
+  LayoutDashboard,
+  LogOut,
+  OctagonAlert,
+  Settings,
+  ShieldCheck,
+} from "lucide-react";
+import Link from "next/link";
+import { usePathname } from "next/navigation";
+import React, { useCallback, useEffect, useState } from "react";
+import { useAuth } from "@/components/auth-provider";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { apiFetch } from "@/lib/api";
+import type { RiskStatus } from "@/lib/types";
+import { cn } from "@/lib/utils";
+
+const NAV_ITEMS = [
+  { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
+  { href: "/dashboard/live", label: "Live Trading", icon: Activity },
+  { href: "/dashboard/bots", label: "Bots & Backtest", icon: BotIcon },
+  { href: "/dashboard/trades", label: "Trade History", icon: History },
+  { href: "/dashboard/ai", label: "AI Insights", icon: BrainCircuit },
+  { href: "/dashboard/settings", label: "Settings", icon: Settings },
+];
+
+export function DashboardShell({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const { user, logout } = useAuth();
+  const [risk, setRisk] = useState<RiskStatus | null>(null);
+  const [togglingKs, setTogglingKs] = useState(false);
+
+  const loadRisk = useCallback(async () => {
+    try {
+      const r = await apiFetch<RiskStatus>("/api/risk/status?limit=10");
+      setRisk(r);
+    } catch {
+      // ignore transient error in header poll
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRisk();
+    const id = setInterval(() => void loadRisk(), 10_000);
+    return () => clearInterval(id);
+  }, [loadRisk]);
+
+  const toggleKillSwitch = async () => {
+    if (!risk) return;
+    const action = risk.trading_blocked ? "clear" : "activate";
+    setTogglingKs(true);
+    try {
+      const updated = await apiFetch<RiskStatus>("/api/risk/kill-switch", {
+        method: "POST",
+        body: JSON.stringify({
+          action,
+          scope: "user",
+          reason:
+            action === "activate"
+              ? "dashboard emergency kill switch"
+              : "manual clear from dashboard",
+        }),
+      });
+      setRisk(updated);
+    } finally {
+      setTogglingKs(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col bg-background text-slate-100 lg:flex-row">
+      {/* Sidebar */}
+      <aside className="flex w-full shrink-0 flex-col border-b border-border bg-surface lg:w-64 lg:border-b-0 lg:border-r">
+        <div className="flex items-center justify-between border-b border-border px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400 border border-sky-500/30 font-mono font-bold">
+              ₿
+            </div>
+            <div>
+              <div className="text-sm font-bold tracking-tight text-white">SCALPER</div>
+              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                BTC/USD Non-Custodial
+              </div>
+            </div>
+          </div>
+          <Badge variant="sky">Coinbase</Badge>
+        </div>
+
+        <nav className="flex flex-wrap gap-1 p-3 lg:flex-1 lg:flex-col">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            const active =
+              item.href === "/dashboard"
+                ? pathname === "/dashboard"
+                : pathname.startsWith(item.href);
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={cn(
+                  "flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+                  active
+                    ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                    : "text-slate-400 hover:bg-elevated hover:text-slate-100"
+                )}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{item.label}</span>
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="hidden border-t border-border p-4 text-[11px] leading-relaxed text-slate-400 lg:block">
+          <div className="mb-1.5 flex items-center gap-1.5 font-semibold text-slate-300">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+            Non-Custodial Risk Notice
+          </div>
+          Funds remain in your exchange account (View + Trade keys only; withdrawals disabled). No
+          profits are promised or guaranteed.
+        </div>
+      </aside>
+
+      {/* Main content */}
+      <div className="flex flex-1 flex-col min-w-0">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-surface/80 px-6 py-3 backdrop-blur">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {risk?.trading_blocked ? (
+              <Badge variant="rose">KILL SWITCH ACTIVE — NEW ORDERS BLOCKED</Badge>
+            ) : (
+              <Badge variant="emerald">RISK ENGINE ARMED</Badge>
+            )}
+            <Badge variant="amber">NO PROFIT GUARANTEES</Badge>
+            {user && !user.email_verified && (
+              <Badge variant="amber">EMAIL UNVERIFIED</Badge>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3">
+            <Button
+              size="sm"
+              variant={risk?.trading_blocked ? "secondary" : "dangerSolid"}
+              onClick={toggleKillSwitch}
+              disabled={togglingKs || !risk}
+              data-testid="kill-switch-btn"
+            >
+              <OctagonAlert className="h-3.5 w-3.5" />
+              {risk?.trading_blocked ? "Clear Kill Switch" : "Emergency Kill Switch"}
+            </Button>
+
+            {user && (
+              <div className="flex items-center gap-2 border-l border-border pl-3">
+                <div className="hidden text-right sm:block">
+                  <div className="text-xs font-medium text-slate-200">
+                    {user.display_name || user.email}
+                  </div>
+                  <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                    {user.role} {user.mfa_enabled ? "· MFA" : ""}
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void logout()}
+                  aria-label="Sign out"
+                >
+                  <LogOut className="h-4 w-4" />
+                </Button>
+              </div>
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 p-6">{children}</main>
+      </div>
+    </div>
+  );
+}

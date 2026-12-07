@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 from collections.abc import Awaitable, Callable
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 from sqlalchemy import text
@@ -81,5 +82,13 @@ async def ready(
 
 
 @router.get("/metrics", include_in_schema=False)
-async def metrics() -> Response:
+async def metrics(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> Response:
+    if settings.metrics_bearer_token is not None:
+        expected = f"Bearer {settings.metrics_bearer_token.get_secret_value()}"
+        provided = request.headers.get("authorization", "")
+        if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            return Response(status_code=status.HTTP_401_UNAUTHORIZED)
     return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from decimal import Decimal
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, SecretStr, StringConstraints, field_validator
 
+from scalper.api.schemas.common import DecimalStr
 from scalper.domain.enums import ExchangeAccountStatus, ExchangeEnvironment
 
 Label = Annotated[
@@ -43,8 +43,8 @@ class ConnectExchangeRequest(BaseModel):
 
 
 class FeeTierOut(BaseModel):
-    maker_rate: Decimal | None = None
-    taker_rate: Decimal | None = None
+    maker_rate: DecimalStr | None = None
+    taker_rate: DecimalStr | None = None
     tier_name: str | None = None
 
 
@@ -73,9 +73,9 @@ class ConnectExchangeResponse(BaseModel):
 
 class BalanceOut(BaseModel):
     asset: str
-    available: Decimal
-    hold: Decimal
-    total: Decimal
+    available: DecimalStr
+    hold: DecimalStr
+    total: DecimalStr
 
 
 class BalancesResponse(BaseModel):

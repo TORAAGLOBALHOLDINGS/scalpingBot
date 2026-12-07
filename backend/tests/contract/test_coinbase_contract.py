@@ -18,6 +18,8 @@ from scalper.domain.enums import ExchangeEnvironment as Env
 from scalper.exchanges.base import assess_permissions
 from scalper.exchanges.coinbase.adapter import CoinbaseAccountAdapter, CoinbaseProductCatalog
 from scalper.exchanges.coinbase.auth import load_signer
+from scalper.exchanges.coinbase.execution import CoinbaseExecutionAdapter
+from scalper.exchanges.rules import default_product_rules
 
 ENABLED = os.environ.get("COINBASE_CONTRACT_TESTS") == "1"
 KEY = os.environ.get("COINBASE_API_KEY")
@@ -46,6 +48,18 @@ async def test_public_btc_usd_product_rules() -> None:
         await catalog.close()
     assert rules.exchange_symbol == "BTC-USD"
     assert rules.base_increment > 0 and rules.price_increment > 0
+
+
+async def test_static_sandbox_historical_orders_lookup() -> None:
+    exec_adapter = CoinbaseExecutionAdapter(
+        Env.SANDBOX, None, default_product_rules("BTC/USD"), live_trading_enabled=False
+    )
+    try:
+        # Unknown client_order_id cleanly returns None against Coinbase static sandbox
+        found = await exec_adapter.get_order(client_order_id="sc_nonexistent_test_order")
+        assert found is None
+    finally:
+        await exec_adapter.close()
 
 
 @pytest.mark.skipif(not (KEY and SECRET), reason="COINBASE_API_KEY/SECRET not set")

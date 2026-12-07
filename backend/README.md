@@ -1,57 +1,23 @@
-# Scalper — AI-assisted BTC/USDT Scalping Platform
+# Scalper Backend (`backend/`)
 
-> **Risk disclosure:** Cryptocurrency trading carries substantial risk of loss. This software
-> does **not** guarantee profits. All paper-trading and backtest results are **hypothetical**
-> and do not reflect real execution. Live trading is disabled by default.
+Python 3.12 package (`scalper`) delivering the FastAPI service (`scalper.api.main:app`), real-time market-data & trading execution engine (`python -m scalper.engine`), background maintenance worker (`python -m scalper.worker`), and research/backtest/ML CLI (`python -m scalper.cli`).
 
-Status: **Phase 3b complete** (scaffolding, database, auth, Coinbase Advanced Trade account connection).
-Exchange decision: [ADR-001](docs/adr/ADR-001-exchange-selection.md). See
-[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) and [docs/phases/](docs/phases/).
+> **Safety Notice:** Financial accounting uses exact `Decimal` / PostgreSQL `NUMERIC(38,18)` serialized as fixed-point strings. ML artifacts use SHA-256-verified pure UTF-8 JSON (zero `pickle`/`joblib`). Live trading is disabled by default (`SCALPER_LIVE_TRADING_ENABLED=false`).
 
-## Layout
+## Runtimes
 
-```
-backend/     Python 3.12 package `scalper` (FastAPI api; engine + worker in later phases)
-frontend/    Next.js dashboard (Phase 9)
-infra/       Caddy / Prometheus / Grafana configs (Phase 10)
-env/         Environment templates: local, paper, sandbox, production
-docs/        Architecture, plan, per-phase reports
-```
+- **`scalper.api.main:app`** (`:8000`) — Cookie+CSRF Argon2id/JWT/TOTP auth, AES-256-GCM exchange credential management, bot lifecycle & 8-check live preflight, trade/order/position/performance read APIs, backtest & AI registry APIs, `/api/stream` SSE fan-out, `/health/{live,ready}`, and `/metrics`.
+- **`python -m scalper.engine`** (`:9101/metrics`) — Coinbase public WebSocket ingestion (`OrderBook`, `CandleBuilder`, `FeedHealth`, `BatchWriter`, `RedisPublisher`, startup `Backfiller`), `BotSupervisor` running `PaperBotRunner` (`paper` & `sandbox` order-preview) and `LiveBotRunner` (Coinbase REST + private `user` WS + 30s `ExchangeReconciler` with balance-drift `HALT`).
+- **`python -m scalper.worker`** (`:9102/metrics`) — Scheduled ex-post `AIPrediction` triple-barrier outcome scoring, recent 1m candle gap repair, and data retention cleanup (`user_sessions`, `market_trades`, `orderbook_snapshots`). Never places or cancels orders.
 
-## Backend quick start (no Docker)
+## Development & Tests
 
 ```bash
-cd backend
-uv sync                                   # installs Python 3.12 deps from uv.lock
-scripts/dev-postgres.sh start             # throwaway Postgres on :55432 (Homebrew postgresql@15)
-export SCALPER_DATABASE_URL=postgresql+asyncpg://scalper:scalper@localhost:55432/scalper
-uv run alembic upgrade head
-uv run uvicorn scalper.api.main:app --reload
-curl localhost:8000/health/live
-```
-
-## Exchange
-
-Coinbase Advanced Trade, BTC-USD spot. Users connect a CDP API key with **View + Trade** only.
-Keys that can transfer funds are refused, which is verified through Coinbase's `key_permissions` endpoint.
-Rollout: `paper` → `sandbox` (orders validated by Coinbase, never placed) → `live` (explicit opt-in).
-No custody, deposits, wallet keys or withdrawals.
-
-## Tests
-
-```bash
-cd backend
-uv run pytest                                            # unit tests (integration auto-skipped)
-TEST_DATABASE_URL=postgresql+asyncpg://scalper:scalper@localhost:55432/scalper_test \
-  uv run pytest                                          # + integration (DB is wiped!)
-uv run ruff check src tests alembic && uv run mypy
-COINBASE_CONTRACT_TESTS=1 uv run pytest tests/contract   # real Coinbase endpoints (network)
-```
-
-## Docker (requires Docker Desktop / OrbStack / Colima)
-
-```bash
-cp .env.example .env              # set POSTGRES_PASSWORD, REDIS_PASSWORD (URL-safe chars)
-cp env/local.env.example env/local.env
-docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+uv sync
+scripts/dev-postgres.sh start
+TEST_DATABASE_URL=postgresql+asyncpg://scalper:scalper@localhost:55432/scalper_test uv run pytest -q
+uv run ruff check src tests alembic
+uv run ruff format --check src tests alembic/env.py
+uv run mypy
+scripts/dev-postgres.sh stop
 ```

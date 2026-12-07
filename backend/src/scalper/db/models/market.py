@@ -7,7 +7,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import BigInteger, CheckConstraint, Index, String
+from sqlalchemy import CheckConstraint, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from scalper.db.base import Base, UUIDPk
@@ -32,11 +32,13 @@ class Candle(Base):
     low: Mapped[Decimal] = mapped_column(nullable=False)
     close: Mapped[Decimal] = mapped_column(nullable=False)
     volume: Mapped[Decimal] = mapped_column(nullable=False)
-    quote_volume: Mapped[Decimal] = mapped_column(nullable=False)
-    trade_count: Mapped[int] = mapped_column(nullable=False)
-    taker_buy_volume: Mapped[Decimal] = mapped_column(nullable=False)
+    # Unknown (NULL) for exchange REST candles, which do not report these.
+    quote_volume: Mapped[Decimal | None]
+    trade_count: Mapped[int | None]
+    taker_buy_volume: Mapped[Decimal | None]
     is_closed: Mapped[bool] = mapped_column(nullable=False, default=True)
-    source: Mapped[str] = mapped_column(String(16), nullable=False, default="ws")  # ws/rest
+    # See scalper.marketdata.models.CandleSource (ws, ws_partial, ws_ffill, rest, ...)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="ws")
 
 
 class MarketTrade(Base):
@@ -45,7 +47,7 @@ class MarketTrade(Base):
     exchange: Mapped[str] = mapped_column(String(32), primary_key=True)
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
     ts: Mapped[datetime] = mapped_column(primary_key=True)
-    trade_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    trade_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     price: Mapped[Decimal] = mapped_column(nullable=False)
     quantity: Mapped[Decimal] = mapped_column(nullable=False)
     is_buyer_maker: Mapped[bool] = mapped_column(nullable=False)

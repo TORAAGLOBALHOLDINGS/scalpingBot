@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -63,15 +64,17 @@ class RedisRateLimiter:
 class MemoryRateLimiter:
     """Single-process limiter for tests and local runs without Redis."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self._counts: dict[str, int] = defaultdict(int)
+        self._clock = clock
 
     async def hit(self, limit: Limit, key: str) -> Decision:
-        window = int(time.time() // limit.window_seconds)
+        now = self._clock()
+        window = int(now // limit.window_seconds)
         k = f"{limit.name}:{key}:{window}"
         self._counts[k] += 1
         count = self._counts[k]
-        retry_after = limit.window_seconds - int(time.time() % limit.window_seconds)
+        retry_after = limit.window_seconds - int(now % limit.window_seconds)
         return Decision(
             count <= limit.max_requests, max(0, limit.max_requests - count), retry_after
         )

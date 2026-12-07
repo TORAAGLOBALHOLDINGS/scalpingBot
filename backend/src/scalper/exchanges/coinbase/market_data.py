@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -14,7 +14,7 @@ from scalper.exchanges.base import ExchangeError
 from scalper.exchanges.coinbase.adapter import to_exchange_symbol
 from scalper.exchanges.coinbase.client import CoinbaseRestClient
 from scalper.exchanges.coinbase.ws import CoinbaseMarketStream, ConnectFn, default_connect
-from scalper.marketdata.models import INTERVALS, Candle, CandleSource, FeedItem
+from scalper.marketdata.models import INTERVALS, Candle, CandleSource
 
 GRANULARITY = {"1m": "ONE_MINUTE", "5m": "FIVE_MINUTE", "15m": "FIFTEEN_MINUTE", "1h": "ONE_HOUR"}
 MAX_CANDLES_PER_REQUEST = 350
@@ -49,12 +49,12 @@ class CoinbaseMarketData:
         self._connect = connect
         self._streams: list[CoinbaseMarketStream] = []
 
-    def stream(self, symbols: Sequence[str]) -> AsyncIterator[FeedItem]:
+    def stream(self, symbols: Sequence[str]) -> CoinbaseMarketStream:
         s = CoinbaseMarketStream(
             product_ids=tuple(to_exchange_symbol(x) for x in symbols), connect=self._connect
         )
         self._streams.append(s)
-        return s.events()
+        return s
 
     async def fetch_candles(
         self, symbol: str, interval: str, start: datetime, end: datetime

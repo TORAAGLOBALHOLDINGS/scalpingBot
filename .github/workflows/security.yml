@@ -4,9 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
+  security-events: write
 
 jobs:
   secrets:
@@ -15,6 +18,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
+      - name: Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  safety-invariants:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify live trading is disabled by default across all env templates
+        run: |
+          set -euo pipefail
+          for f in env/*.env.example; do
+            if ! grep -Eq '^SCALPER_LIVE_TRADING_ENABLED=false$' "$f"; then
+              echo "FATAL: $f does not explicitly enforce SCALPER_LIVE_TRADING_ENABLED=false" >&2
+              exit 1
+            fi
+          done
+          echo "Verified SCALPER_LIVE_TRADING_ENABLED=false across all env templates."
+
+  codeql:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ["python", "javascript-typescript"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"

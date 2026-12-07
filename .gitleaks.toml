@@ -1,0 +1,14 @@
+title = "Scalper Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic malformed PEM fixtures in automated tests and UI placeholder text"
+paths = [
+  '''^backend/tests/''',
+  '''^frontend/src/__tests__/''',
+]
+regexes = [
+  '''placeholder="-----BEGIN EC PRIVATE KEY-----''',
+]

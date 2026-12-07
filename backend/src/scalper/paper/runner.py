@@ -1,0 +1,686 @@
+"""PaperBotRunner: executes strategy -> risk -> OrderManager -> PaperExchange for one bot,
+including safe process-restart recovery."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from scalper.accounting.fees import FeeModel, Liquidity
+from scalper.accounting.pnl import unrealized_long
+from scalper.core.config import get_settings
+from scalper.core.logging import get_logger
+from scalper.db.models import (
+    Bot,
+    BotConfig,
+    Order,
+    OrderFill,
+    PaperSession,
+    Strategy,
+    StrategySignal,
+)
+from scalper.domain.enums import (
+    BotStatus,
+    OrderEventSource,
+    OrderType,
+    PositionStatus,
+    Side,
+    SignalOutcome,
+    SignalType,
+    TimeInForce,
+    TradingMode,
+)
+from scalper.exchanges.base import ExchangeFill, ExecutionAdapter, ProductRules
+from scalper.exchanges.coinbase.execution import OrderPreviewer, SandboxPreviewExecutionAdapter
+from scalper.exchanges.rules import round_limit_price
+from scalper.execution.ledger import get_active_position, ledger_account_stats
+from scalper.execution.order_manager import (
+    DuplicateOrderError,
+    OrderManager,
+    OrderResult,
+    OrderSubmission,
+)
+from scalper.execution.state_machine import OPEN_STATES
+from scalper.marketdata.health import FeedHealth
+from scalper.marketdata.models import Candle, TradeEvent
+from scalper.marketdata.orderbook import OrderBook
+from scalper.ml.bundle import LoadedModel
+from scalper.ml.features import OnlineFeatureExtractor
+from scalper.ml.inference import record_prediction, resolve_pending_predictions
+from scalper.ml.registry import load_active_model
+from scalper.paper.exchange import PaperExchange, PaperSlippageConfig
+from scalper.paper.session import PaperWallet, ensure_paper_session, persist_wallet
+from scalper.risk import kill_switch as ks
+from scalper.risk.engine import RiskEngine
+from scalper.risk.models import AccountState, IntentPurpose, MarketState, OrderIntent, RiskLimits
+from scalper.risk.recorder import record_decision
+from scalper.risk.sizing import size_entry
+from scalper.strategies.base import MarketContext, PositionView
+from scalper.strategies.base import Strategy as StrategyImpl
+from scalper.strategies.ema_scalper import EmaScalperParams, TradeSettings
+from scalper.strategies.registry import get_strategy
+
+log = get_logger("paper.runner")
+
+
+class PaperBotRunner:
+    """Drives one ``PAPER`` or ``SANDBOX`` (Coinbase order-preview + simulated fills) bot."""
+
+    def __init__(
+        self,
+        *,
+        bot_id: uuid.UUID,
+        user_id: uuid.UUID,
+        symbol: str,
+        rules: ProductRules,
+        book: OrderBook,
+        health: FeedHealth,
+        mode: TradingMode = TradingMode.PAPER,
+        exchange_account_id: uuid.UUID | None = None,
+        previewer: OrderPreviewer | None = None,
+        fees: FeeModel | None = None,
+        extra_slippage_bps: Decimal = Decimal("1"),
+        predictor: LoadedModel | None = None,
+    ) -> None:
+        if mode not in {TradingMode.PAPER, TradingMode.SANDBOX}:
+            raise ValueError(f"PaperBotRunner supports PAPER or SANDBOX, got {mode}")
+        if mode is TradingMode.SANDBOX and (previewer is None or exchange_account_id is None):
+            raise ValueError("SANDBOX mode requires both previewer and exchange_account_id")
+        self.bot_id = bot_id
+        self.user_id = user_id
+        self.symbol = symbol
+        self.mode = mode
+        self.exchange_account_id = exchange_account_id
+        self.rules = rules
+        self.book = book
+        self.health = health
+        self.fees = fees or FeeModel.from_fee_tier(None)
+        self.slippage_cfg = PaperSlippageConfig(extra_slippage_bps=extra_slippage_bps)
+        self.wallet = PaperWallet(quote_asset=rules.quote_asset, base_asset=rules.base_asset)
+        self.exchange = PaperExchange(
+            rules=rules,
+            fees=self.fees,
+            wallet=self.wallet,
+            book_provider=lambda: self.book,
+            slippage=self.slippage_cfg,
+        )
+        exec_adapter: ExecutionAdapter = (
+            SandboxPreviewExecutionAdapter(previewer, self.exchange)
+            if previewer is not None
+            else self.exchange
+        )
+        self.orders = OrderManager(
+            exec_adapter,
+            rules,
+            event_source=OrderEventSource.PAPER,
+        )
+        self.risk = RiskEngine()
+        self.strategy_code = "ema_scalper"
+        self._config_id: uuid.UUID | None = None
+        self._candle_interval = "1m"
+        self._entry_liquidity = "taker"
+        self._strategy: StrategyImpl | None = None
+        self._extractor: OnlineFeatureExtractor | None = None
+        self._limits: RiskLimits | None = None
+        self._last_ctx: MarketContext | None = None
+        self._last_ml_vec: tuple[float, ...] | None = None
+        self._predictor: LoadedModel | None = predictor
+        self._pinned_predictor = predictor is not None
+        self._session_id: uuid.UUID | None = None
+
+    async def recover(self, db: AsyncSession, *, warmup_candles: Sequence[Candle] = ()) -> None:
+        """Hydrate paper session, open orders, positions, and indicator history after startup."""
+        bot = await db.get(Bot, self.bot_id)
+        if bot is None or bot.mode not in {TradingMode.PAPER, TradingMode.SANDBOX}:
+            raise ValueError(f"paper/sandbox bot {self.bot_id} not found")
+        self.mode = bot.mode
+        if bot.exchange_account_id is not None:
+            self.exchange_account_id = bot.exchange_account_id
+        await self._sync_config(db, bot)
+
+        ps = await ensure_paper_session(
+            db,
+            bot_id=self.bot_id,
+            fees=self.fees,
+            extra_slippage_bps=self.slippage_cfg.extra_slippage_bps,
+            quote_asset=self.rules.quote_asset,
+            base_asset=self.rules.base_asset,
+        )
+        self._session_id = ps.id
+        if ps.fee_model and "maker_rate" in ps.fee_model and "taker_rate" in ps.fee_model:
+            self.fees = FeeModel(
+                Decimal(str(ps.fee_model["maker_rate"])),
+                Decimal(str(ps.fee_model["taker_rate"])),
+            )
+            self.exchange.fees = self.fees
+            # Re-bind strategy trade settings so fee model matches the session.
+            await self._sync_config(db, bot, force=True)
+
+        restored = PaperWallet.from_json(
+            ps.balances,
+            quote_asset=self.rules.quote_asset,
+            base_asset=self.rules.base_asset,
+        )
+        self.wallet.available = restored.available
+        self.wallet.hold = restored.hold
+        self.wallet.peak_equity = restored.peak_equity
+
+        # Re-hydrate any non-terminal orders that had already been accepted by PaperExchange.
+        open_orders = list(
+            (
+                await db.execute(
+                    select(Order)
+                    .where(Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES)))
+                    .order_by(Order.created_at)
+                )
+            ).scalars()
+        )
+        for ord_row in open_orders:
+            if ord_row.exchange_order_id is None:
+                # Never reached PaperExchange before crash: leave absent so reconciler aborts it.
+                continue
+            fill_rows = list(
+                (
+                    await db.execute(
+                        select(OrderFill)
+                        .where(OrderFill.order_id == ord_row.id)
+                        .order_by(OrderFill.ts, OrderFill.created_at)
+                    )
+                ).scalars()
+            )
+            efills = [
+                ExchangeFill(
+                    exchange_trade_id=f.exchange_trade_id,
+                    price=f.price,
+                    quantity=f.quantity,
+                    quote_quantity=f.quote_quantity,
+                    fee=f.fee,
+                    fee_asset=f.fee_asset,
+                    fee_quote_equiv=f.fee_quote_equiv,
+                    is_maker=f.is_maker,
+                    ts=f.ts,
+                )
+                for f in fill_rows
+            ]
+            self.exchange.restore_open_order(
+                client_order_id=ord_row.client_order_id,
+                exchange_order_id=ord_row.exchange_order_id,
+                symbol=ord_row.symbol,
+                side=ord_row.side,
+                order_type=ord_row.type,
+                quantity=ord_row.quantity,
+                price=ord_row.price,
+                time_in_force=ord_row.time_in_force,
+                state=ord_row.state,
+                created_at=ord_row.created_at,
+                fills=efills,
+            )
+
+        await self.orders.reconcile_open_orders(
+            db, bot_id=self.bot_id, strategy_code=self.strategy_code
+        )
+        await self._refresh_predictor(db)
+        await self._save_wallet(db)
+        await db.commit()
+
+        assert self._extractor is not None
+        for c in warmup_candles:
+            if c.interval == self._candle_interval:
+                self._last_ml_vec = self._extractor.step(c)
+                self._last_ctx = self._extractor.engine.context(
+                    self.book.top(), feed_live=self.health.is_live, now=c.close_time
+                )
+
+    async def on_trade(self, db: AsyncSession, ev: TradeEvent) -> list[OrderResult]:
+        updates = self.exchange.on_trade(ev.price, ev.size, ev.ts)
+        return await self._apply_passive_updates(db, updates)
+
+    async def on_book(self, db: AsyncSession, now: datetime | None = None) -> OrderResult | None:
+        ts = now or (self.book.last_update or datetime.now(UTC))
+        await self._apply_passive_updates(db, self.exchange.on_book(ts))
+
+        bot = await db.get(Bot, self.bot_id)
+        if bot is None or bot.status is not BotStatus.RUNNING:
+            return None
+        await self._sync_config(db, bot)
+        return await self._maybe_exit(db, bot=bot, ctx=self._last_ctx, now=ts)
+
+    async def on_candle(
+        self, db: AsyncSession, candle: Candle, *, now: datetime | None = None
+    ) -> OrderResult | None:
+        bot = await db.get(Bot, self.bot_id)
+        if bot is None:
+            return None
+        await self._sync_config(db, bot)
+        if candle.interval != self._candle_interval:
+            return None
+
+        assert (
+            self._extractor is not None and self._strategy is not None and self._limits is not None
+        )
+        ts = now or (candle.open_time + timedelta(minutes=5 if candle.interval == "5m" else 1))
+        top = self.book.top()
+        snap = self.health.snapshot(ts)
+        self._last_ml_vec = self._extractor.step(candle)
+        ctx = self._extractor.engine.context(top, feed_live=bool(snap["live"]), now=ts)
+        self._last_ctx = ctx
+
+        # Score any past AI predictions whose triple-barrier horizon has now elapsed.
+        try:
+            await resolve_pending_predictions(
+                db, symbol=self.symbol, interval=self._candle_interval, now=ts
+            )
+        except Exception as exc:
+            log.debug("paper_resolve_predictions_failed", error=repr(exc))
+
+        if bot.status is not BotStatus.RUNNING:
+            return None
+
+        # 1. Check exits first if a position is open.
+        pos = await get_active_position(db, self.bot_id, self.symbol)
+        if pos is not None:
+            return await self._maybe_exit(db, bot=bot, ctx=ctx, now=ts, pos=pos)
+
+        # 2. Do not evaluate entries if any order is still open/resting.
+        if await self._has_open_orders(db):
+            return None
+
+        # 3. Evaluate entry signal.
+        decision = self._strategy.evaluate_entry(ctx)
+        assert self._config_id is not None
+        if not decision.is_entry or decision.signal is None:
+            db.add(
+                StrategySignal(
+                    bot_id=self.bot_id,
+                    config_id=self._config_id,
+                    mode=self.mode,
+                    ts=ts,
+                    symbol=self.symbol,
+                    signal_type=SignalType.NO_TRADE,
+                    side=None,
+                    reason_codes=[r.value for r in decision.no_trade],
+                    price_ref=ctx.best_ask or ctx.close,
+                    features_snapshot=decision.features,
+                    outcome=SignalOutcome.NO_TRADE,
+                )
+            )
+            await db.commit()
+            return None
+
+        sig = decision.signal
+        sig_row = StrategySignal(
+            bot_id=self.bot_id,
+            config_id=self._config_id,
+            mode=self.mode,
+            ts=ts,
+            symbol=self.symbol,
+            signal_type=SignalType.ENTRY,
+            side=sig.side,
+            reason_codes=list(sig.reasons),
+            price_ref=sig.price_ref,
+            features_snapshot=sig.features,
+            outcome=SignalOutcome.PENDING,
+        )
+        db.add(sig_row)
+        await db.flush()
+
+        mark = top.mid if top is not None else ctx.close
+        acc_state = await self._build_account_state(db, mark_price=mark, now=ts)
+        mkt_state = self._build_market_state(now=ts)
+        ks_state = await ks.kill_switch_state(db, self.user_id, self.bot_id)
+
+        is_maker_entry = self._entry_liquidity == "maker"
+        order_type = OrderType.LIMIT if is_maker_entry else OrderType.MARKET
+        limit_px = (
+            round_limit_price(top.best_bid, Side.BUY, self.rules)
+            if (is_maker_entry and top is not None)
+            else None
+        )
+        ref_px = limit_px if limit_px is not None else sig.price_ref
+        liq = Liquidity.MAKER if is_maker_entry else Liquidity.TAKER
+
+        sizing = size_entry(
+            limits=self._limits,
+            account=acc_state,
+            price=ref_px,
+            rules=self.rules,
+            fees=self.fees,
+            liquidity=liq,
+        )
+        await self._refresh_predictor(db)
+        ai_prob: Decimal | None = None
+        ai_avail = False
+        if self._predictor is not None and self._last_ml_vec is not None:
+            ai_prob = self._predictor.predict_proba(self._last_ml_vec)
+            ai_avail = True
+            record_prediction(
+                db,
+                model=self._predictor,
+                ts=ts,
+                probability=ai_prob,
+                threshold=self._limits.min_ai_confidence,
+                bot_id=self.bot_id,
+                signal_id=sig_row.id,
+            )
+
+        qty = sizing.quantity if sizing.ok else self.rules.base_min_size
+        intent = OrderIntent(
+            purpose=IntentPurpose.ENTRY,
+            side=Side.BUY,
+            quantity=qty,
+            price_ref=ref_px,
+            order_type=order_type,
+            signal_present=True,
+            ai_probability=ai_prob,
+            ai_model_available=ai_avail,
+        )
+        risk_dec = self.risk.evaluate(
+            intent, self._limits, acc_state, mkt_state, self.fees, ks_state
+        )
+        record_decision(
+            db, risk_dec, user_id=self.user_id, bot_id=self.bot_id, signal_id=sig_row.id
+        )
+
+        if not risk_dec.approved or not sizing.ok:
+            failed_names = {c.name for c in risk_dec.failures}
+            sig_row.outcome = (
+                SignalOutcome.FILTERED_BY_AI
+                if failed_names == {"ai_confidence"}
+                else SignalOutcome.RISK_REJECTED
+            )
+            if risk_dec.halt:
+                bot.status = BotStatus.HALTED
+                bot.status_reason = "; ".join(risk_dec.reasons)[:255]
+            await db.commit()
+            return None
+
+        sig_row.outcome = SignalOutcome.ACTED
+        await db.flush()
+        try:
+            res = await self.orders.submit(
+                db,
+                OrderSubmission(
+                    bot_id=self.bot_id,
+                    mode=self.mode,
+                    symbol=self.symbol,
+                    side=Side.BUY,
+                    order_type=order_type,
+                    quantity=sizing.quantity,
+                    price=limit_px,
+                    time_in_force=TimeInForce.GTC if is_maker_entry else TimeInForce.IOC,
+                    expected_price=ref_px,
+                    purpose=IntentPurpose.ENTRY,
+                    strategy_code=self.strategy_code,
+                    signal_id=sig_row.id,
+                    exchange_account_id=self.exchange_account_id,
+                    stop_price=sig.stop_price,
+                    take_profit_price=sig.take_profit_price,
+                ),
+            )
+        except DuplicateOrderError:
+            sig_row.outcome = SignalOutcome.RISK_REJECTED
+            await db.commit()
+            return None
+
+        await self._save_wallet(db, mark_price=mark)
+        await db.commit()
+        return res
+
+    async def _maybe_exit(
+        self,
+        db: AsyncSession,
+        *,
+        bot: Bot,
+        ctx: MarketContext | None,
+        now: datetime,
+        pos: object | None = None,
+    ) -> OrderResult | None:
+        assert (
+            self._strategy is not None and self._limits is not None and self._config_id is not None
+        )
+        active_pos = await get_active_position(db, self.bot_id, self.symbol)
+        if active_pos is None or active_pos.status is not PositionStatus.OPEN:
+            return None
+        if active_pos.quantity <= 0 or active_pos.avg_entry_price is None:
+            return None
+        top = self.book.top()
+        if top is None:
+            return None
+
+        view = PositionView(
+            symbol=self.symbol,
+            quantity=active_pos.quantity,
+            entry_price=active_pos.avg_entry_price,
+            opened_at=active_pos.opened_at,
+            stop_price=active_pos.stop_price or Decimal(0),
+            take_profit_price=active_pos.take_profit_price or Decimal("999999999"),
+        )
+        exit_sig = self._strategy.evaluate_exit(ctx, view, top.best_bid, now)
+        if exit_sig is None:
+            return None
+
+        sig_row = StrategySignal(
+            bot_id=self.bot_id,
+            config_id=self._config_id,
+            mode=self.mode,
+            ts=now,
+            symbol=self.symbol,
+            signal_type=SignalType.EXIT,
+            side=Side.SELL,
+            reason_codes=[exit_sig.reason.value],
+            price_ref=exit_sig.price_ref,
+            features_snapshot={"detail": exit_sig.detail},
+            outcome=SignalOutcome.PENDING,
+        )
+        db.add(sig_row)
+        await db.flush()
+
+        acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
+        mkt_state = self._build_market_state(now=now)
+        ks_state = await ks.kill_switch_state(db, self.user_id, self.bot_id)
+        intent = OrderIntent(
+            purpose=IntentPurpose.EXIT,
+            side=Side.SELL,
+            quantity=active_pos.quantity,
+            price_ref=top.best_bid,
+            order_type=OrderType.MARKET,
+            signal_present=True,
+        )
+        risk_dec = self.risk.evaluate(
+            intent, self._limits, acc_state, mkt_state, self.fees, ks_state
+        )
+        record_decision(
+            db, risk_dec, user_id=self.user_id, bot_id=self.bot_id, signal_id=sig_row.id
+        )
+        if not risk_dec.approved:
+            sig_row.outcome = SignalOutcome.RISK_REJECTED
+            await db.commit()
+            return None
+
+        sig_row.outcome = SignalOutcome.ACTED
+        await db.flush()
+        try:
+            res = await self.orders.submit(
+                db,
+                OrderSubmission(
+                    bot_id=self.bot_id,
+                    mode=self.mode,
+                    symbol=self.symbol,
+                    side=Side.SELL,
+                    order_type=OrderType.MARKET,
+                    quantity=active_pos.quantity,
+                    expected_price=top.best_bid,
+                    purpose=IntentPurpose.EXIT,
+                    exit_reason=exit_sig.reason,
+                    strategy_code=self.strategy_code,
+                    signal_id=sig_row.id,
+                    position_id=active_pos.id,
+                    exchange_account_id=self.exchange_account_id,
+                    time_in_force=TimeInForce.IOC,
+                ),
+            )
+        except DuplicateOrderError:
+            await db.commit()
+            return None
+
+        await self._save_wallet(db, mark_price=top.mid)
+        await db.commit()
+        return res
+
+    async def cancel_all_open_orders(self, db: AsyncSession, *, reason: str = "bot stopped") -> int:
+        rows = list(
+            (
+                await db.execute(
+                    select(Order).where(
+                        Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES))
+                    )
+                )
+            ).scalars()
+        )
+        for o in rows:
+            await self.orders.cancel(db, o, strategy_code=self.strategy_code, reason=reason)
+        await self._save_wallet(db)
+        await db.commit()
+        return len(rows)
+
+    async def _apply_passive_updates(
+        self, db: AsyncSession, updates: Sequence[object]
+    ) -> list[OrderResult]:
+        from scalper.exchanges.base import ExchangeOrderUpdate
+
+        results: list[OrderResult] = []
+        for upd in updates:
+            assert isinstance(upd, ExchangeOrderUpdate)
+            ord_row = (
+                await db.execute(select(Order).where(Order.client_order_id == upd.client_order_id))
+            ).scalar_one_or_none()
+            if ord_row is None:
+                continue
+            res = await self.orders.apply_update(
+                db,
+                ord_row,
+                upd,
+                strategy_code=self.strategy_code,
+                source=OrderEventSource.PAPER,
+            )
+            results.append(res)
+        if results:
+            top = self.book.top()
+            await self._save_wallet(db, mark_price=top.mid if top else None)
+            await db.commit()
+        return results
+
+    async def _has_open_orders(self, db: AsyncSession) -> bool:
+        row = (
+            await db.execute(
+                select(Order.id)
+                .where(Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES)))
+                .limit(1)
+            )
+        ).first()
+        return row is not None
+
+    async def _build_account_state(
+        self, db: AsyncSession, *, mark_price: Decimal, now: datetime
+    ) -> AccountState:
+        stats = await ledger_account_stats(
+            db,
+            bot_id=self.bot_id,
+            mode=self.mode,
+            now=now,
+            mark_price=mark_price,
+        )
+        pos = await get_active_position(db, self.bot_id, self.symbol)
+        unrealized = (
+            unrealized_long(
+                pos.quantity,
+                pos.avg_entry_price,
+                mark_price,
+                self.fees.taker_rate,
+            )
+            if (pos is not None and pos.quantity > 0 and pos.avg_entry_price is not None)
+            else Decimal(0)
+        )
+        eq = self.wallet.equity(mark_price)
+        return AccountState(
+            available_quote=self.wallet.avail(self.rules.quote_asset),
+            available_base=self.wallet.avail(self.rules.base_asset),
+            equity_quote=eq,
+            peak_equity_quote=self.wallet.peak_equity,
+            open_positions=stats.open_positions,
+            exposure_quote=stats.exposure_quote,
+            realized_pnl_today=stats.realized_pnl_today,
+            unrealized_pnl=unrealized,
+            trades_today=stats.trades_today,
+            consecutive_losses=stats.consecutive_losses,
+            last_loss_at=stats.last_loss_at,
+            unresolved_orders=stats.unresolved_orders,
+        )
+
+    def _build_market_state(self, *, now: datetime) -> MarketState:
+        snap = self.health.snapshot(now)
+        depth = self.slippage_cfg.book_depth_levels
+        return MarketState(
+            feed_live=bool(snap["live"]),
+            book=self.book.top(),
+            asks=self.book.asks(depth) if self.book.initialized else [],
+            bids=self.book.bids(depth) if self.book.initialized else [],
+            rules=self.rules,
+            now=now,
+        )
+
+    async def _sync_config(self, db: AsyncSession, bot: Bot, *, force: bool = False) -> None:
+        if bot.active_config_id is None:
+            raise ValueError(f"bot {bot.id} has no active_config_id")
+        if not force and self._config_id == bot.active_config_id and self._strategy is not None:
+            return
+        cfg = await db.get(BotConfig, bot.active_config_id)
+        if cfg is None:
+            raise ValueError(f"BotConfig {bot.active_config_id} not found")
+        strat_row = await db.get(Strategy, bot.strategy_id)
+        self.strategy_code = strat_row.code if strat_row is not None else "ema_scalper"
+
+        spec = get_strategy(self.strategy_code)
+        params = EmaScalperParams.model_validate(cfg.strategy_params or {})
+        trade_settings = TradeSettings(
+            take_profit_pct=cfg.take_profit_pct,
+            stop_loss_pct=cfg.stop_loss_pct,
+            max_spread_bps=cfg.max_spread_bps,
+            expected_slippage_bps=self.slippage_cfg.extra_slippage_bps,
+            fees=self.fees,
+            max_hold=(
+                timedelta(minutes=cfg.max_hold_minutes)
+                if cfg.max_hold_minutes is not None
+                else None
+            ),
+        )
+        self._strategy = spec.create(cfg.strategy_params or {}, trade_settings)
+        if self._extractor is None or self._candle_interval != cfg.candle_interval:
+            self._extractor = OnlineFeatureExtractor(self.symbol, params.feature_config())
+        self._candle_interval = cfg.candle_interval
+        self._entry_liquidity = params.entry_liquidity
+        self._limits = RiskLimits.from_bot_config(cfg)
+        self._config_id = cfg.id
+
+    async def _refresh_predictor(self, db: AsyncSession) -> None:
+        if self._pinned_predictor:
+            return
+        try:
+            active = await load_active_model(db, get_settings().ml_default_model_name)
+            self._predictor = active[1] if active is not None else None
+        except Exception as exc:
+            log.warning("paper_load_active_model_failed", error=repr(exc))
+            self._predictor = None
+
+    async def _save_wallet(self, db: AsyncSession, *, mark_price: Decimal | None = None) -> None:
+        if mark_price is not None and mark_price > 0:
+            self.wallet.equity(mark_price)
+        if self._session_id is not None:
+            ps = await db.get(PaperSession, self._session_id)
+            if ps is not None:
+                await persist_wallet(db, ps, self.wallet)

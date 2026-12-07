@@ -11,7 +11,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from scalper.api.csrf import CsrfMiddleware
 from scalper.api.errors import install_error_handlers
 from scalper.api.middleware import RequestContextMiddleware
-from scalper.api.routers import auth, exchanges, health, users
+from scalper.api.routers import (
+    ai,
+    auth,
+    backtests,
+    bots,
+    exchanges,
+    health,
+    market,
+    risk,
+    stream,
+    trading,
+    users,
+)
 from scalper.core.config import Settings, get_settings
 from scalper.core.db import dispose_engine
 from scalper.core.logging import configure_logging, get_logger
@@ -55,6 +67,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(users.router)
     app.include_router(exchanges.router)
+    app.include_router(market.router)
+    app.include_router(risk.router)
+    app.include_router(bots.router)
+    app.include_router(trading.router)
+    app.include_router(backtests.router)
+    app.include_router(ai.router)
+    app.include_router(stream.router)
     return app
 
 

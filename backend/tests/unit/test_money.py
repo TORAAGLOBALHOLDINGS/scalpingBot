@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from scalper.core.money import bps, floor_to_step, quantize_db, to_decimal
+from scalper.core.money import bps, compact, floor_to_step, plain, quantize_db, to_decimal
 
 
 def test_float_is_rejected() -> None:
@@ -59,3 +59,13 @@ def test_floor_to_step_rejects_nonpositive_step() -> None:
 
 def test_bps() -> None:
     assert bps(Decimal(10)) == Decimal("0.001")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("100.500000000000000000", "100.5"), ("100.000000000000000000", "100"),
+     ("0.000000010000000000", "0.00000001"), ("0E-18", "0"), ("47700.01", "47700.01")],
+)  # fmt: skip
+def test_compact(raw: str, expected: str) -> None:
+    out = compact(Decimal(raw))
+    assert plain(out) == expected and out == Decimal(raw)
