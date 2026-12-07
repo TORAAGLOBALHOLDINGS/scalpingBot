@@ -1,0 +1,38 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+env/*.env
+!env/*.env.example
+*.pem
+*.key
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# ML artifacts / data
+backend/artifacts/
+backend/data/
+*.parquet
+
+# Node
+node_modules/
+.next/
+out/
+coverage/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

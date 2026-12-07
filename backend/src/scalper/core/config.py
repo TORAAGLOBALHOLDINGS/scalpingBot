@@ -1,0 +1,122 @@
+"""Application configuration.
+
+All settings come from environment variables (prefix ``SCALPER_``) or an env file.
+Safety invariants enforced here:
+
+* Live (real-money) trading is OFF by default and may only be switched on
+  in the ``production`` environment.
+* Production refuses to start with development placeholder secrets.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+from enum import StrEnum
+from functools import lru_cache
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEV_PLACEHOLDER = "dev-insecure-change-me"
+
+
+class AppEnv(StrEnum):
+    LOCAL = "local"
+    TEST = "test"
+    SANDBOX = "sandbox"
+    PAPER = "paper"
+    PRODUCTION = "production"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="SCALPER_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_env: AppEnv = AppEnv.LOCAL
+    app_name: str = "scalper"
+    log_level: str = "INFO"
+    log_json: bool = True
+
+    # Infrastructure
+    database_url: str = "postgresql+asyncpg://scalper:scalper@localhost:5432/scalper"
+    database_pool_size: int = Field(default=10, ge=1, le=100)
+    redis_url: str = "redis://localhost:6379/0"
+
+    # Secrets (placeholders are rejected in production)
+    jwt_secret: SecretStr = SecretStr(_DEV_PLACEHOLDER)
+    # base64-encoded 32-byte key used to wrap per-record credential data keys
+    credentials_master_key: SecretStr = SecretStr(_DEV_PLACEHOLDER)
+    credentials_master_key_version: int = Field(default=1, ge=1)
+    # Retired master keys kept only to decrypt/re-wrap old records: {version: base64 key}
+    credentials_previous_keys: dict[int, SecretStr] = Field(default_factory=dict)
+
+    # Auth
+    access_token_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    refresh_token_ttl_days: int = Field(default=14, ge=1, le=90)
+    email_verify_ttl_hours: int = Field(default=24, ge=1)
+    password_reset_ttl_minutes: int = Field(default=60, ge=5, le=240)
+    max_failed_logins: int = Field(default=5, ge=3)
+    lockout_minutes: int = Field(default=15, ge=1)
+    rate_limit_enabled: bool = True
+
+    # Email
+    email_backend: str = Field(default="console", pattern="^(console|smtp)$")
+    email_from: str = "Scalper <no-reply@localhost>"
+    smtp_host: str = "localhost"
+    smtp_port: int = 1025
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_starttls: bool = False
+    frontend_base_url: str = "http://localhost:3000"
+
+    # HTTP
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+    cookie_secure: bool = True
+
+    # Trading safety
+    live_trading_enabled: bool = False
+    default_exchange: str = "coinbase"
+    default_symbol: str = "BTC/USD"
+
+    @model_validator(mode="after")
+    def _enforce_safety(self) -> Settings:
+        if self.live_trading_enabled and self.app_env is not AppEnv.PRODUCTION:
+            raise ValueError("live_trading_enabled may only be true when app_env=production")
+        if self.app_env is AppEnv.PRODUCTION:
+            for name in ("jwt_secret", "credentials_master_key"):
+                value: SecretStr = getattr(self, name)
+                if (
+                    value.get_secret_value() == _DEV_PLACEHOLDER
+                    or len(value.get_secret_value()) < 32
+                ):
+                    raise ValueError(f"{name} must be set to a strong secret in production")
+            if not self.cookie_secure:
+                raise ValueError("cookie_secure must be true in production")
+            if not _is_b64_key(self.credentials_master_key.get_secret_value()):
+                raise ValueError(
+                    "credentials_master_key must be base64-encoded 32 random bytes in production"
+                )
+            if self.email_backend != "smtp":
+                raise ValueError("email_backend must be smtp in production")
+        return self
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env is AppEnv.PRODUCTION
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+def _is_b64_key(value: str) -> bool:
+    try:
+        return len(base64.b64decode(value, validate=True)) == 32
+    except (binascii.Error, ValueError):
+        return False

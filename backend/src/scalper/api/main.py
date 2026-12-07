@@ -1,0 +1,61 @@
+"""FastAPI application factory."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from scalper.api.csrf import CsrfMiddleware
+from scalper.api.errors import install_error_handlers
+from scalper.api.middleware import RequestContextMiddleware
+from scalper.api.routers import auth, exchanges, health, users
+from scalper.core.config import Settings, get_settings
+from scalper.core.db import dispose_engine
+from scalper.core.logging import configure_logging, get_logger
+from scalper.core.redis import close_redis
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    s = settings or get_settings()
+    configure_logging(s.log_level, s.log_json)
+    log = get_logger("api")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        log.info("api_starting", env=s.app_env.value, live_trading_enabled=s.live_trading_enabled)
+        yield
+        await dispose_engine()
+        await close_redis()
+        log.info("api_stopped")
+
+    app = FastAPI(
+        title="Scalper API",
+        version="0.1.0",
+        lifespan=lifespan,
+        # Interactive docs only outside production.
+        docs_url=None if s.is_production else "/api/docs",
+        redoc_url=None,
+        openapi_url=None if s.is_production else "/api/openapi.json",
+    )
+    # Order matters: the last added middleware runs first.
+    app.add_middleware(CsrfMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=s.cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "X-CSRF-Token", "X-Request-ID"],
+    )
+    app.add_middleware(RequestContextMiddleware)
+    install_error_handlers(app)
+    app.include_router(health.router)
+    app.include_router(auth.router)
+    app.include_router(users.router)
+    app.include_router(exchanges.router)
+    return app
+
+
+app = create_app()
