@@ -31,6 +31,7 @@ from scalper.core.money import bps, plain, quantize_db
 from scalper.domain.enums import ExitReason, OrderType, Side, TradeOutcome
 from scalper.exchanges.base import ProductRules
 from scalper.exchanges.rules import default_product_rules, round_limit_price
+from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata.models import INTERVALS, Candle
 from scalper.marketdata.orderbook import BookTop
 from scalper.ml.bundle import LoadedModel
@@ -39,7 +40,7 @@ from scalper.risk.engine import KillSwitchState, RiskEngine
 from scalper.risk.models import AccountState, IntentPurpose, MarketState, OrderIntent, RiskLimits
 from scalper.risk.sizing import size_entry
 from scalper.strategies.base import EntrySignal, PositionView
-from scalper.strategies.ema_scalper import EmaScalperParams, TradeSettings
+from scalper.strategies.ema_scalper import TradeSettings
 from scalper.strategies.registry import get_strategy
 
 
@@ -199,10 +200,18 @@ def run_backtest(
         if candles[i].open_time <= candles[i - 1].open_time:
             raise ValueError("candles must be in strictly increasing chronological order")
 
-    product_rules = rules or default_product_rules(cfg.symbol)
+    inst = get_instrument_registry().get_by_symbol(cfg.symbol)
+    product_rules = rules or (
+        inst.to_product_rules() if inst is not None else default_product_rules(cfg.symbol)
+    )
     fees = FeeModel(cfg.maker_fee_rate, cfg.taker_fee_rate)
     spec = get_strategy(cfg.strategy_code)
-    params = EmaScalperParams.model_validate(cfg.strategy_params)
+    if inst is not None:
+        compat, incompat_reason = spec.is_compatible(inst)
+        if not compat:
+            raise ValueError(incompat_reason or "Strategy incompatible with instrument")
+    eff_raw = spec.effective_raw_params(cfg.strategy_params, symbol=cfg.symbol)
+    params: Any = spec.params_model.model_validate(eff_raw)
     trade_settings = TradeSettings(
         take_profit_pct=cfg.take_profit_pct,
         stop_loss_pct=cfg.stop_loss_pct,
@@ -212,8 +221,9 @@ def run_backtest(
         max_hold=(
             timedelta(minutes=cfg.max_hold_minutes) if cfg.max_hold_minutes is not None else None
         ),
+        trading_hours=inst.trading_hours if inst is not None else None,
     )
-    strategy = spec.create(cfg.strategy_params, trade_settings)
+    strategy = spec.create(cfg.strategy_params, trade_settings, symbol=cfg.symbol)
     extractor = OnlineFeatureExtractor(cfg.symbol, params.feature_config())
     risk_engine = RiskEngine()
     limits = RiskLimits(
@@ -235,7 +245,7 @@ def run_backtest(
     bar_step = INTERVALS[cfg.candle_interval]
     half_sp = bps(cfg.assumed_spread_bps) / Decimal(2)
     slip_frac = bps(cfg.slippage_bps)
-    is_maker_entry = params.entry_liquidity == "maker"
+    is_maker_entry = str(getattr(params, "entry_liquidity", "taker")) == "maker"
 
     cash = quantize_db(cfg.initial_equity)
     peak_equity = cash

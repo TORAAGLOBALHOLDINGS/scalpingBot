@@ -10,6 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,8 @@ from scalper.domain.enums import (
 from scalper.exchanges.base import ExchangeError, ProductRules
 from scalper.execution.order_manager import OrderManager
 from scalper.execution.state_machine import OPEN_STATES
+from scalper.instruments.models import Instrument
+from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata import store
 from scalper.marketdata.health import FeedHealth
 from scalper.marketdata.orderbook import OrderBook
@@ -42,7 +45,7 @@ from scalper.risk.engine import RiskEngine
 from scalper.risk.models import AccountState, MarketState, RiskLimits
 from scalper.strategies.base import ExitSignal, MarketContext
 from scalper.strategies.base import Strategy as StrategyImpl
-from scalper.strategies.ema_scalper import EmaScalperParams, TradeSettings
+from scalper.strategies.ema_scalper import TradeSettings
 from scalper.strategies.features import FeatureConfig
 from scalper.strategies.registry import get_strategy
 
@@ -92,6 +95,9 @@ class BaseBotRunner:
         self._predictor: LoadedModel | None = predictor
         self._pinned_predictor = predictor is not None
         self._notifier = NotificationDispatcher()
+        self.instrument: Instrument | None = get_instrument_registry().get_by_symbol(
+            self.symbol, exchange=get_settings().md_exchange
+        )
 
     async def _after_orders_canceled(self, db: AsyncSession, count: int) -> None:
         """Hook for subclasses (e.g. PaperBotRunner) to persist simulated wallet updates."""
@@ -326,6 +332,11 @@ class BaseBotRunner:
 
     def _build_market_state_with_depth(self, *, now: datetime, depth: int = 50) -> MarketState:
         snap = self.health.snapshot(now)
+        atr_dec = (
+            Decimal(str(self._last_ctx.atr_pct))
+            if self._last_ctx is not None and self._last_ctx.atr_pct is not None
+            else None
+        )
         return MarketState(
             feed_live=bool(snap["live"]),
             book=self.book.top(),
@@ -333,6 +344,8 @@ class BaseBotRunner:
             bids=self.book.bids(depth) if self.book.initialized else [],
             rules=self.rules,
             now=now,
+            instrument=self.instrument,
+            atr_pct=atr_dec,
         )
 
     async def _sync_strategy_and_extractor(
@@ -352,9 +365,16 @@ class BaseBotRunner:
             raise ValueError(f"BotConfig {bot.active_config_id} not found")
         strat_row = await db.get(Strategy, bot.strategy_id)
         self.strategy_code = strat_row.code if strat_row is not None else "ema_scalper"
+        self.instrument = get_instrument_registry().get_by_symbol(bot.symbol, exchange=bot.exchange)
 
         spec = get_strategy(self.strategy_code)
-        params = EmaScalperParams.model_validate(cfg.strategy_params or {})
+        if self.instrument is not None:
+            compat, incompat_reason = spec.is_compatible(self.instrument)
+            if not compat:
+                raise ValueError(incompat_reason or "Strategy incompatible with instrument")
+
+        eff_raw = spec.effective_raw_params(cfg.strategy_params, symbol=bot.symbol)
+        params: Any = spec.params_model.model_validate(eff_raw)
         trade_settings = TradeSettings(
             take_profit_pct=cfg.take_profit_pct,
             stop_loss_pct=cfg.stop_loss_pct,
@@ -366,8 +386,9 @@ class BaseBotRunner:
                 if cfg.max_hold_minutes is not None
                 else None
             ),
+            trading_hours=self.instrument.trading_hours if self.instrument is not None else None,
         )
-        self._strategy = spec.create(cfg.strategy_params or {}, trade_settings)
+        self._strategy = spec.create(cfg.strategy_params or {}, trade_settings, symbol=bot.symbol)
         feat_cfg = params.feature_config()
         need_rebuild = (
             self._extractor is None
@@ -389,8 +410,8 @@ class BaseBotRunner:
                     self._last_ml_vec = self._extractor.step(c)
         self._feature_cfg = feat_cfg
         self._candle_interval = cfg.candle_interval
-        self._entry_liquidity = params.entry_liquidity
-        self._maker_entry_ttl_bars = params.maker_entry_ttl_bars
+        self._entry_liquidity = str(getattr(params, "entry_liquidity", "taker"))
+        self._maker_entry_ttl_bars = int(getattr(params, "maker_entry_ttl_bars", 1))
         self._limits = RiskLimits.from_bot_config(cfg)
         self._config_id = cfg.id
 

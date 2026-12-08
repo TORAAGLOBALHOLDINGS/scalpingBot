@@ -57,6 +57,7 @@ from scalper.domain.enums import (
     TradingMode,
 )
 from scalper.execution.state_machine import OPEN_STATES
+from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata import store
 from scalper.marketdata.publisher import product_key
 from scalper.risk import kill_switch as ks
@@ -163,6 +164,7 @@ async def list_signals(
     user: CurrentUser,
     db: DbSession,
     bot_id: uuid.UUID | None = None,
+    symbol: str | None = None,
     signal_type: SignalType | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[SignalOut]:
@@ -183,6 +185,8 @@ async def list_signals(
     )
     if bot_id is not None:
         stmt = stmt.where(StrategySignal.bot_id == bot_id)
+    if symbol is not None:
+        stmt = stmt.where(StrategySignal.symbol == symbol.upper().strip())
     if signal_type is not None:
         stmt = stmt.where(StrategySignal.signal_type == signal_type)
 
@@ -218,9 +222,11 @@ async def live_stream(
     interval_ms: Annotated[int, Query(ge=250, le=10000)] = 1000,
     max_events: Annotated[int | None, Query(ge=1, le=1000)] = None,
 ) -> StreamingResponse:
-    sym = symbol or settings.md_symbols[0]
-    if sym not in settings.md_symbols:
-        raise ApiError(404, "unknown_symbol", "Symbol is not tracked by the market-data engine")
+    sym = (symbol or settings.md_symbols[0]).upper().strip()
+    reg = get_instrument_registry()
+    known_inst = reg.get_by_symbol(sym, exchange=settings.md_exchange)
+    if sym not in settings.md_symbols and known_inst is None:
+        raise ApiError(404, "unknown_symbol", "Symbol is not registered or tracked by the engine")
 
     user_id = auth.user.id
     session_id = auth.session.id

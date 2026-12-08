@@ -20,8 +20,9 @@ from typing import Any
 
 from scalper.accounting.fees import FeeModel, Liquidity
 from scalper.core.metrics import RISK_CHECKS, RISK_DECISIONS
-from scalper.domain.enums import OrderType, RiskResult
+from scalper.domain.enums import InstrumentType, OrderType, RiskResult
 from scalper.exchanges.rules import validate_order
+from scalper.risk.asset_profiles import evaluate_instrument_checks
 from scalper.risk.models import AccountState, IntentPurpose, MarketState, OrderIntent, RiskLimits
 from scalper.risk.sizing import estimate_market_fill
 
@@ -196,8 +197,23 @@ class RiskEngine:
             else _reject("account_balance", "no available quote balance / equity")
         )
 
-        # 2. Available trading capital (order + entry fee must be covered)
-        need = notional + entry_fee
+        # 2. Available trading capital (spot cash or leveraged initial margin + entry fee)
+        inst = mkt.instrument
+        if (
+            inst is not None
+            and inst.margin_requirement is not None
+            and inst.instrument_type
+            in {
+                InstrumentType.FOREX_SPOT,
+                InstrumentType.COMMODITY_SPOT,
+                InstrumentType.CRYPTO_FUTURE,
+                InstrumentType.CRYPTO_PERPETUAL,
+                InstrumentType.TRADITIONAL_FUTURE,
+            }
+        ):
+            need = notional * inst.margin_requirement.initial_margin_rate + entry_fee
+        else:
+            need = notional + entry_fee
         out.append(
             _ok("available_capital", required=_s(need))
             if need <= acc.available_quote
@@ -325,7 +341,7 @@ class RiskEngine:
             out.append(_ok("loss_cooldown"))
 
         # 10. Exchange trading rules
-        violations = validate_order(it.quantity, it.price_ref, r)
+        violations = validate_order(it.quantity, it.price_ref * it.contract_multiplier, r)
         out.append(
             _reject(
                 "exchange_rules",
@@ -335,6 +351,17 @@ class RiskEngine:
             if violations
             else _ok("exchange_rules")
         )
+
+        # 11. Asset-class-specific risk gates (sessions, halts, margin, rollover, options expiry)
+        if inst is not None:
+            for ac in evaluate_instrument_checks(
+                instrument=inst,
+                intent=it,
+                limits=lim,
+                account=acc,
+                market=mkt,
+            ):
+                out.append(CheckResult(ac.name, ac.result, ac.message))
         return out
 
     # ------------------------------------------------------------------- exit

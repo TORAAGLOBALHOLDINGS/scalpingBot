@@ -26,6 +26,7 @@ class NoTradeReason(StrEnum):
     VOLUME_WEAK = "VOLUME_WEAK"
     BOOK_IMBALANCE_WEAK = "BOOK_IMBALANCE_WEAK"
     EDGE_BELOW_COSTS = "EDGE_BELOW_COSTS"  # take-profit cannot cover fees + spread + slippage
+    MARKET_CLOSED = "MARKET_CLOSED"  # outside instrument trading schedule / session window
     POSITION_OPEN = "POSITION_OPEN"
 
 

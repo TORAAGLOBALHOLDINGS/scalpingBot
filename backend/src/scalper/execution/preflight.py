@@ -40,6 +40,7 @@ from scalper.db.models import (
     ExchangeBalanceSnapshot,
     ModelVersion,
     Order,
+    Strategy,
 )
 from scalper.domain.enums import (
     ExchangeAccountStatus,
@@ -57,9 +58,10 @@ from scalper.exchanges.base import (
 )
 from scalper.exchanges.service import FIELD_KEY, FIELD_SECRET
 from scalper.execution.state_machine import UNRESOLVED_STATES
+from scalper.instruments.registry import get_instrument_registry
 from scalper.risk import kill_switch as ks
 from scalper.security.crypto import KeyRing
-from scalper.strategies.ema_scalper import EmaScalperParams
+from scalper.strategies.registry import get_strategy
 
 LIVE_CONFIRMATION_PHRASE = "I UNDERSTAND LIVE TRADING RISKS"
 MIN_PREFLIGHT_QUOTE_USD = Decimal("10")
@@ -164,7 +166,18 @@ async def run_preflight(
     checks: list[PreflightCheck] = []
     require_live = target_mode is TradingMode.LIVE
 
-    # 1. Global deployment flag & explicit confirmation gates (LIVE only)
+    # 1. Global deployment flag, per-instrument live validation & explicit confirmation (LIVE only)
+    inst_reg = get_instrument_registry()
+    inst = inst_reg.get_by_symbol(bot.symbol, exchange=bot.exchange)
+    strat_row = await db.get(Strategy, bot.strategy_id)
+    strat_spec = get_strategy(strat_row.code) if strat_row is not None else None
+    if inst is not None and strat_spec is not None:
+        compat, incompat_msg = strat_spec.is_compatible(inst)
+        if not compat:
+            checks.append(
+                PreflightCheck("strategy_compatibility", False, incompat_msg or "Incompatible")
+            )
+
     if require_live:
         checks.append(
             PreflightCheck(
@@ -175,6 +188,23 @@ async def run_preflight(
                 else (
                     "Live trading is disabled in server configuration "
                     "(SCALPER_LIVE_TRADING_ENABLED=false)"
+                ),
+            )
+        )
+        approved_syms = {s.upper().strip() for s in settings.live_approved_symbols}
+        inst_live_ok = (
+            bot.symbol.upper() in approved_syms
+            or f"{bot.exchange}:{bot.symbol}".upper() in approved_syms
+        )
+        checks.append(
+            PreflightCheck(
+                "instrument_live_approved",
+                inst_live_ok,
+                f"{bot.symbol} approved for live execution"
+                if inst_live_ok
+                else (
+                    f"{bot.symbol} has not yet been independently validated for live execution "
+                    "(Paper and Sandbox modes only)"
                 ),
             )
         )
@@ -416,12 +446,16 @@ async def run_preflight(
         except ExchangeError:
             fee_tier = None
 
-        if cfg is not None and fee_tier is not None:
-            params = EmaScalperParams.model_validate(cfg.strategy_params or {})
-            if params.stop_mode == "pct":
+        if cfg is not None and fee_tier is not None and strat_spec is not None:
+            eff_raw = strat_spec.effective_raw_params(cfg.strategy_params, symbol=bot.symbol)
+            params: Any = strat_spec.params_model.model_validate(eff_raw)
+            stop_mode = getattr(params, "stop_mode", "pct")
+            if stop_mode == "pct":
                 fees = FeeModel(fee_tier.maker_rate, fee_tier.taker_rate)
                 entry_liq = (
-                    Liquidity.MAKER if params.entry_liquidity == "maker" else Liquidity.TAKER
+                    Liquidity.MAKER
+                    if getattr(params, "entry_liquidity", "taker") == "maker"
+                    else Liquidity.TAKER
                 )
                 rt = round_trip_cost(
                     fees,
@@ -430,7 +464,7 @@ async def run_preflight(
                     entry=entry_liq,
                     exit_=Liquidity.TAKER,
                 )
-                edge_mult = Decimal(str(params.min_edge_multiple))
+                edge_mult = Decimal(str(getattr(params, "min_edge_multiple", 1.5)))
                 required_tp_pct = rt.total * Decimal(100) * edge_mult
                 required_disp = required_tp_pct.quantize(Decimal("0.01"))
                 viable = cfg.take_profit_pct >= required_tp_pct

@@ -8,7 +8,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select } from "@/components/ui/input";
 import { ApiClientError, apiFetch } from "@/lib/api";
-import type { BotSummary, TradeOutcome, TradeRecord, TradingMode } from "@/lib/types";
+import { FALLBACK_PHASE1_INSTRUMENTS } from "@/lib/instruments-fallback";
+import type {
+  BotSummary,
+  InstrumentInfo,
+  TradeOutcome,
+  TradeRecord,
+  TradingMode,
+} from "@/lib/types";
 import {
   fmtBtc,
   fmtDateTime,
@@ -21,6 +28,8 @@ import {
 export default function TradeHistoryPage() {
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [bots, setBots] = useState<BotSummary[]>([]);
+  const [instruments, setInstruments] = useState<InstrumentInfo[]>(FALLBACK_PHASE1_INSTRUMENTS);
+  const [symbolFilter, setSymbolFilter] = useState<string>("");
   const [modeFilter, setModeFilter] = useState<string>("");
   const [botFilter, setBotFilter] = useState<string>("");
   const [outcomeFilter, setOutcomeFilter] = useState<string>("");
@@ -33,22 +42,25 @@ export default function TradeHistoryPage() {
     setLoading(true);
     try {
       const usp = new URLSearchParams({ limit: "200" });
+      if (symbolFilter) usp.set("symbol", symbolFilter);
       if (modeFilter) usp.set("mode", modeFilter);
       if (botFilter) usp.set("bot_id", botFilter);
       if (outcomeFilter) usp.set("outcome", outcomeFilter);
 
-      const [tradeRows, botRows] = await Promise.all([
+      const [tradeRows, botRows, instRows] = await Promise.all([
         apiFetch<TradeRecord[]>(`/api/trades?${usp.toString()}`),
         apiFetch<BotSummary[]>("/api/bots"),
+        apiFetch<InstrumentInfo[]>("/api/instruments").catch(() => FALLBACK_PHASE1_INSTRUMENTS),
       ]);
       setTrades(tradeRows);
       setBots(botRows);
+      if (instRows.length > 0) setInstruments(instRows);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load trade ledger.");
     } finally {
       setLoading(false);
     }
-  }, [modeFilter, botFilter, outcomeFilter]);
+  }, [symbolFilter, modeFilter, botFilter, outcomeFilter]);
 
   useEffect(() => {
     void loadTrades();
@@ -59,6 +71,7 @@ export default function TradeHistoryPage() {
     setExporting(true);
     try {
       const usp = new URLSearchParams({ limit: "2000" });
+      if (symbolFilter) usp.set("symbol", symbolFilter);
       if (modeFilter) usp.set("mode", modeFilter);
       if (botFilter) usp.set("bot_id", botFilter);
       if (outcomeFilter) usp.set("outcome", outcomeFilter);
@@ -151,7 +164,26 @@ export default function TradeHistoryPage() {
             </span>
           </div>
         </CardHeader>
-        <CardContent className="grid gap-4 sm:grid-cols-3">
+        <CardContent className="grid gap-4 sm:grid-cols-4">
+          <div className="space-y-1.5">
+            <label htmlFor="filter-symbol" className="text-xs font-medium text-slate-300">
+              Instrument
+            </label>
+            <Select
+              id="filter-symbol"
+              data-testid="filter-symbol"
+              value={symbolFilter}
+              onChange={(e) => setSymbolFilter(e.target.value)}
+            >
+              <option value="">All Instruments</option>
+              {instruments.map((inst) => (
+                <option key={inst.instrument_id} value={inst.symbol}>
+                  {inst.symbol} ({inst.exchange})
+                </option>
+              ))}
+            </Select>
+          </div>
+
           <div className="space-y-1.5">
             <label htmlFor="filter-mode" className="text-xs font-medium text-slate-300">
               Execution Mode
@@ -223,6 +255,7 @@ export default function TradeHistoryPage() {
                 <thead>
                   <tr className="border-b border-border text-[11px] uppercase tracking-wider text-slate-400">
                     <th className="pb-2.5 pr-3">Trade ID</th>
+                    <th className="pb-2.5 pr-3">Instrument</th>
                     <th className="pb-2.5 pr-3">Mode</th>
                     <th className="pb-2.5 pr-3">Exit Time</th>
                     <th className="pb-2.5 pr-3">Strategy</th>
@@ -242,6 +275,7 @@ export default function TradeHistoryPage() {
                       <td className="py-2.5 pr-3 text-slate-400" title={t.id}>
                         {t.id.slice(0, 8)}
                       </td>
+                      <td className="py-2.5 pr-3 font-semibold text-white">{t.symbol}</td>
                       <td className="py-2.5 pr-3">
                         <Badge variant={t.hypothetical ? "amber" : "rose"}>
                           {t.mode} {t.hypothetical ? "· HYPO" : "· LIVE"}

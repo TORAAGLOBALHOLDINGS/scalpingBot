@@ -18,11 +18,17 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
 import { ApiClientError, apiFetch } from "@/lib/api";
 import {
+  FALLBACK_PHASE1_INSTRUMENTS,
+  FALLBACK_STRATEGIES,
+} from "@/lib/instruments-fallback";
+import {
   LIVE_CONFIRMATION_PHRASE,
   type BacktestDetail,
   type BotDetail,
   type BotSummary,
+  type CompatibleStrategyInfo,
   type ExchangeAccount,
+  type InstrumentInfo,
   type PreflightReport,
 } from "@/lib/types";
 import { fmtDateTime, fmtPct, fmtSignedUsd, fmtUsd, pnlColorClass } from "@/lib/utils";
@@ -39,12 +45,16 @@ export default function BotsAndBacktestPage() {
   const [selectedBotId, setSelectedBotId] = useState<string>("");
   const [botDetail, setBotDetail] = useState<BotDetail | null>(null);
   const [accounts, setAccounts] = useState<ExchangeAccount[]>([]);
+  const [instruments, setInstruments] = useState<InstrumentInfo[]>(FALLBACK_PHASE1_INSTRUMENTS);
+  const [strategies, setStrategies] = useState<CompatibleStrategyInfo[]>(FALLBACK_STRATEGIES);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [backtests, setBacktests] = useState<BacktestDetail[]>([]);
   const [activeBacktest, setActiveBacktest] = useState<BacktestDetail | null>(null);
 
   // Bot form state
   const [name, setName] = useState("BTC Paper Scalper");
+  const [symbol, setSymbol] = useState("BTC/USD");
+  const [strategyCode, setStrategyCode] = useState("ema_scalper");
   const [mode, setMode] = useState<"paper" | "sandbox">("paper");
   const [exchangeAccountId, setExchangeAccountId] = useState("");
   const [candleInterval, setCandleInterval] = useState<"1m" | "5m">("1m");
@@ -83,6 +93,8 @@ export default function BotsAndBacktestPage() {
 
   const hydrateFormFromBot = useCallback((detail: BotDetail) => {
     setName(detail.name);
+    setSymbol(detail.symbol || "BTC/USD");
+    setStrategyCode(detail.strategy_code || "ema_scalper");
     if (detail.mode === "paper" || detail.mode === "sandbox") {
       setMode(detail.mode);
     }
@@ -120,10 +132,27 @@ export default function BotsAndBacktestPage() {
           setActiveBacktest(btList[0]);
         }
 
-        const accts = await apiFetch<ExchangeAccount[]>("/api/exchanges").catch(() => []);
+        const [accts, instRows, stratRows] = await Promise.all([
+          apiFetch<ExchangeAccount[]>("/api/exchanges").catch(() => []),
+          apiFetch<InstrumentInfo[]>("/api/instruments").catch(() => FALLBACK_PHASE1_INSTRUMENTS),
+          apiFetch<CompatibleStrategyInfo[]>("/api/instruments/strategies").catch(
+            () => FALLBACK_STRATEGIES
+          ),
+        ]);
         setAccounts(accts);
+        if (instRows.length > 0) setInstruments(instRows);
+        if (stratRows.length > 0) setStrategies(stratRows);
 
-        const idToLoad = targetId || selectedBotId || botList[0]?.id || "";
+        const urlSym =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search).get("symbol")
+            : null;
+        if (urlSym && !targetId && !selectedBotId) {
+          setSymbol(urlSym.toUpperCase());
+          setName(`${urlSym.toUpperCase()} Paper Scalper`);
+        }
+
+        const idToLoad = urlSym && !targetId ? "" : targetId || selectedBotId || botList[0]?.id || "";
         if (idToLoad) {
           setSelectedBotId(idToLoad);
           const detail = await apiFetch<BotDetail>(`/api/bots/${idToLoad}`);
@@ -184,12 +213,14 @@ export default function BotsAndBacktestPage() {
     setStatusMsg(null);
     setBusy(true);
     try {
+      const activeInst =
+        instruments.find((i) => i.symbol === symbol) ?? FALLBACK_PHASE1_INSTRUMENTS[0];
       const created = await apiFetch<BotDetail>("/api/bots", {
         method: "POST",
         body: JSON.stringify({
-          exchange: "coinbase",
-          symbol: "BTC/USD",
-          strategy_code: "ema_scalper",
+          exchange: activeInst.exchange,
+          symbol: activeInst.symbol,
+          strategy_code: strategyCode,
           ...buildConfigPayload(),
         }),
       });
@@ -308,12 +339,15 @@ export default function BotsAndBacktestPage() {
     setStatusMsg(null);
     setBusy(true);
     try {
+      const activeInst =
+        instruments.find((i) => i.symbol === symbol) ?? FALLBACK_PHASE1_INSTRUMENTS[0];
       let run = await apiFetch<BacktestDetail>("/api/backtests", {
         method: "POST",
         body: JSON.stringify({
-          symbol: "BTC/USD",
+          exchange: activeInst.exchange,
+          symbol: activeInst.symbol,
           candle_interval: candleInterval,
-          strategy_code: "ema_scalper",
+          strategy_code: strategyCode,
           strategy_params: { entry_liquidity: entryLiquidity },
           data_start: new Date(btStart).toISOString(),
           data_end: new Date(btEnd).toISOString(),
@@ -364,6 +398,12 @@ export default function BotsAndBacktestPage() {
 
   const isRunning = botDetail?.status === "running" || botDetail?.status === "starting";
   const phraseMatches = confirmPhrase.trim() === LIVE_CONFIRMATION_PHRASE && ackLossRisk;
+  const activeInstrument =
+    instruments.find((i) => i.symbol === (botDetail?.symbol ?? symbol)) ??
+    FALLBACK_PHASE1_INSTRUMENTS[0];
+  const compatibleStrategies = strategies.filter((s) =>
+    s.supported_instrument_types.includes(activeInstrument.instrument_type)
+  );
 
   // Live round-trip cost & minimum viable TP% calculator (min_edge_multiple = 1.5x)
   const selectedAccount = accounts.find((a) => a.id === exchangeAccountId) ?? null;
@@ -450,10 +490,27 @@ export default function BotsAndBacktestPage() {
               <option value="">— Create New Bot —</option>
               {bots.map((b) => (
                 <option key={b.id} value={b.id}>
-                  {b.name} ({b.mode.toUpperCase()} · {b.status})
+                  {b.name} ({b.symbol} · {b.exchange} · {b.mode.toUpperCase()} · {b.status})
                 </option>
               ))}
             </Select>
+            {botDetail && (
+              <div
+                data-testid="bot-identity-strip"
+                className="flex flex-wrap items-center gap-2 pt-1 font-mono text-[11px] text-slate-400"
+              >
+                <Badge variant="sky">{botDetail.symbol}</Badge>
+                <span>Venue: {botDetail.exchange.toUpperCase()}</span>
+                <span>·</span>
+                <span>
+                  Account:{" "}
+                  {botDetail.exchange_account_label ??
+                    (botDetail.exchange_account_id ? "Linked Key" : "Simulated Paper Wallet")}
+                </span>
+                <span>·</span>
+                <span>Strategy: {botDetail.strategy_code}</span>
+              </div>
+            )}
           </div>
 
           {botDetail && botDetail.mode !== "live" && (
@@ -502,7 +559,10 @@ export default function BotsAndBacktestPage() {
       {/* Strategy, Risk & AI Parameters Form */}
       <Card>
         <CardHeader>
-          <CardTitle>Strategy, Cost &amp; Risk Engine Parameters (BTC/USD · ema_scalper)</CardTitle>
+          <CardTitle>
+            Strategy, Cost &amp; Risk Engine Parameters ({botDetail?.symbol ?? symbol} ·{" "}
+            {botDetail?.strategy_code ?? strategyCode})
+          </CardTitle>
           {botDetail && (
             <span className="font-mono text-xs text-slate-400">
               Config v{botDetail.active_config_version ?? 1}
@@ -512,6 +572,57 @@ export default function BotsAndBacktestPage() {
         <CardContent>
           <form onSubmit={handleCreateBot} className="space-y-5">
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="space-y-1.5">
+                <label htmlFor="bot-instrument" className="text-xs font-medium text-slate-300">
+                  Instrument
+                </label>
+                <Select
+                  id="bot-instrument"
+                  data-testid="bot-instrument-select"
+                  value={symbol}
+                  disabled={Boolean(botDetail)}
+                  onChange={(e) => {
+                    const nextSym = e.target.value;
+                    setSymbol(nextSym);
+                    const nextInst = instruments.find((i) => i.symbol === nextSym);
+                    if (
+                      nextInst &&
+                      !nextInst.compatible_strategies.includes(strategyCode) &&
+                      nextInst.compatible_strategies[0]
+                    ) {
+                      setStrategyCode(nextInst.compatible_strategies[0]);
+                    }
+                  }}
+                >
+                  {instruments.map((inst) => (
+                    <option key={inst.instrument_id} value={inst.symbol}>
+                      {inst.symbol} ({inst.exchange} · {inst.instrument_type}
+                      {inst.live_trading_approved ? " · Live Ready" : " · Paper/Sandbox"})
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="bot-strategy" className="text-xs font-medium text-slate-300">
+                  Compatible Strategy
+                </label>
+                <Select
+                  id="bot-strategy"
+                  data-testid="bot-strategy-select"
+                  value={strategyCode}
+                  disabled={Boolean(botDetail)}
+                  onChange={(e) => setStrategyCode(e.target.value)}
+                >
+                  {(compatibleStrategies.length > 0 ? compatibleStrategies : strategies).map(
+                    (st) => (
+                      <option key={st.code} value={st.code}>
+                        {st.name} ({st.code})
+                      </option>
+                    )
+                  )}
+                </Select>
+              </div>
               <div className="space-y-1.5">
                 <label htmlFor="bot-name" className="text-xs font-medium text-slate-300">
                   Bot Name
@@ -611,7 +722,7 @@ export default function BotsAndBacktestPage() {
                 <Input
                   id="max-pos"
                   type="number"
-                  step="50"
+                  step="10"
                   min="10"
                   value={maxPosQuote}
                   onChange={(e) => setMaxPosQuote(e.target.value)}
@@ -656,7 +767,7 @@ export default function BotsAndBacktestPage() {
                 <Input
                   id="daily-loss"
                   type="number"
-                  step="10"
+                  step="5"
                   min="5"
                   value={dailyLossLimit}
                   onChange={(e) => setDailyLossLimit(e.target.value)}

@@ -10,9 +10,15 @@ from scalper.domain.enums import Side
 from scalper.exchanges.base import ProductRules
 
 
-def default_product_rules(symbol: str = "BTC/USD") -> ProductRules:
-    """Conservative Coinbase spot product rules used for offline paper/backtest runs
-    when live catalog rules have not been injected."""
+def default_product_rules(symbol: str = "BTC/USD", *, exchange: str = "coinbase") -> ProductRules:
+    """Resolve offline product rules from ``InstrumentRegistry`` when registered, falling back
+    to conservative spot defaults when live catalog rules have not been injected."""
+    from scalper.instruments.registry import get_instrument_registry
+
+    registered = get_instrument_registry().get_by_symbol(symbol, exchange=exchange)
+    if registered is not None:
+        return registered.to_product_rules()
+
     base, quote = symbol.split("/", 1) if "/" in symbol else (symbol, "USD")
     return ProductRules(
         symbol=symbol,

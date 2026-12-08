@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import func, select
 
 from scalper.accounting.fees import DEFAULT_MAKER_RATE, DEFAULT_TAKER_RATE
@@ -30,6 +30,8 @@ from scalper.core.audit import record_audit
 from scalper.core.ratelimit import BACKTEST_USER
 from scalper.db.models import BacktestRun, BacktestTrade
 from scalper.domain.enums import ExitReason, RunStatus, TradeOutcome
+from scalper.instruments.registry import get_instrument_registry
+from scalper.strategies.registry import get_strategy
 
 router = APIRouter(prefix="/api/backtests", tags=["backtests"])
 
@@ -37,7 +39,12 @@ router = APIRouter(prefix="/api/backtests", tags=["backtests"])
 class BacktestCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    symbol: Literal["BTC/USD"] = "BTC/USD"
+    exchange: Annotated[
+        str, StringConstraints(strip_whitespace=True, to_lower=True, min_length=2, max_length=32)
+    ] = "coinbase"
+    symbol: Annotated[
+        str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=3, max_length=32)
+    ] = "BTC/USD"
     candle_interval: Literal["1m", "5m"] = "1m"
     strategy_code: str = Field(default="ema_scalper", min_length=1, max_length=64)
     strategy_params: dict[str, Any] = Field(default_factory=dict)
@@ -136,6 +143,25 @@ async def create_backtest(
             f"Maximum concurrent backtest jobs ({settings.max_concurrent_backtests_per_user}) "
             "already queued or running for your account.",
         )
+
+    inst = get_instrument_registry().get_by_symbol(body.symbol, exchange=body.exchange)
+    if inst is None:
+        raise ApiError(
+            404,
+            "instrument_not_found",
+            f"Instrument '{body.symbol}' is not registered on '{body.exchange}'.",
+        )
+    try:
+        spec = get_strategy(body.strategy_code)
+    except LookupError as exc:
+        raise ApiError(404, "strategy_not_found", str(exc)) from exc
+    compat, incompat_msg = spec.is_compatible(inst)
+    if not compat:
+        raise ApiError(
+            422,
+            "strategy_instrument_incompatible",
+            incompat_msg or "Strategy is incompatible with the selected instrument.",
+        )
     cfg = BacktestConfig(
         symbol=body.symbol,
         candle_interval=body.candle_interval,
@@ -176,7 +202,7 @@ async def create_backtest(
             processed = await process_backtest_run(db, run.id)
             if processed is not None:
                 run, trade_rows, _ = processed
-    except KeyError as exc:
+    except (KeyError, LookupError) as exc:
         raise ApiError(404, "strategy_not_found", str(exc)) from exc
     except ValueError as exc:
         raise ApiError(422, "invalid_backtest_config", str(exc)) from exc

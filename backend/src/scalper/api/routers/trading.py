@@ -41,6 +41,7 @@ from scalper.domain.enums import (
     TradingMode,
 )
 from scalper.execution.state_machine import OPEN_STATES
+from scalper.instruments.registry import get_instrument_registry
 from scalper.paper.session import PaperWallet
 
 router = APIRouter(prefix="/api", tags=["trading"])
@@ -152,6 +153,7 @@ class PerformanceSummaryOut(BaseModel):
     hypothetical: bool
     disclaimer: str | None
     bot_id: uuid.UUID | None
+    symbol: str | None = None
     trade_count: int
     wins: int
     losses: int
@@ -167,6 +169,25 @@ class PerformanceSummaryOut(BaseModel):
     daily_series: list[DailyPerformanceOut]
 
 
+class InstrumentPerformanceOut(BaseModel):
+    symbol: str
+    exchange: str
+    asset_class: str
+    instrument_type: str
+    mode: TradingMode
+    hypothetical: bool
+    trade_count: int
+    wins: int
+    losses: int
+    breakevens: int
+    win_rate: DecimalStr
+    profit_factor: DecimalStr | None
+    gross_pnl: DecimalStr
+    total_fees: DecimalStr
+    net_pnl: DecimalStr
+    open_positions: int
+
+
 async def _verify_bot_owned(db: DbSession, bot_id: uuid.UUID, user_id: uuid.UUID) -> None:
     owned = (
         await db.execute(select(Bot.id).where(Bot.id == bot_id, Bot.user_id == user_id))
@@ -180,6 +201,7 @@ async def list_trades(
     user: CurrentUser,
     db: DbSession,
     bot_id: uuid.UUID | None = None,
+    symbol: str | None = None,
     mode: TradingMode | None = None,
     outcome: TradeOutcome | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
@@ -197,6 +219,8 @@ async def list_trades(
     )
     if bot_id is not None:
         stmt = stmt.where(Trade.bot_id == bot_id)
+    if symbol is not None:
+        stmt = stmt.where(Trade.symbol == symbol.upper().strip())
     if mode is not None:
         stmt = stmt.where(Trade.mode == mode)
     if outcome is not None:
@@ -241,6 +265,7 @@ async def export_trades_csv(
     user: CurrentUser,
     db: DbSession,
     bot_id: uuid.UUID | None = None,
+    symbol: str | None = None,
     mode: TradingMode | None = None,
     outcome: TradeOutcome | None = None,
     limit: Annotated[int, Query(ge=1, le=5000)] = 2000,
@@ -256,6 +281,8 @@ async def export_trades_csv(
     )
     if bot_id is not None:
         stmt = stmt.where(Trade.bot_id == bot_id)
+    if symbol is not None:
+        stmt = stmt.where(Trade.symbol == symbol.upper().strip())
     if mode is not None:
         stmt = stmt.where(Trade.mode == mode)
     if outcome is not None:
@@ -321,6 +348,7 @@ async def list_orders(
     user: CurrentUser,
     db: DbSession,
     bot_id: uuid.UUID | None = None,
+    symbol: str | None = None,
     state: OrderState | None = None,
     open_only: bool = False,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
@@ -338,6 +366,8 @@ async def list_orders(
     )
     if bot_id is not None:
         stmt = stmt.where(Order.bot_id == bot_id)
+    if symbol is not None:
+        stmt = stmt.where(Order.symbol == symbol.upper().strip())
     if state is not None:
         stmt = stmt.where(Order.state == state)
     elif open_only:
@@ -411,6 +441,7 @@ async def list_positions(
     user: CurrentUser,
     db: DbSession,
     bot_id: uuid.UUID | None = None,
+    symbol: str | None = None,
     status: PositionStatus | None = None,
     open_only: bool = False,
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
@@ -426,6 +457,8 @@ async def list_positions(
     )
     if bot_id is not None:
         stmt = stmt.where(Position.bot_id == bot_id)
+    if symbol is not None:
+        stmt = stmt.where(Position.symbol == symbol.upper().strip())
     if status is not None:
         stmt = stmt.where(Position.status == status)
     elif open_only:
@@ -458,10 +491,12 @@ async def get_performance(
     user: CurrentUser,
     db: DbSession,
     bot_id: uuid.UUID | None = None,
+    symbol: str | None = None,
     mode: TradingMode = TradingMode.PAPER,
 ) -> PerformanceSummaryOut:
     if bot_id is not None:
         await _verify_bot_owned(db, bot_id, user.id)
+    sym_norm = symbol.upper().strip() if symbol else None
 
     t_stmt = (
         select(Trade)
@@ -478,6 +513,9 @@ async def get_performance(
     if bot_id is not None:
         t_stmt = t_stmt.where(Trade.bot_id == bot_id)
         p_stmt = p_stmt.where(TradePerformance.bot_id == bot_id)
+    if sym_norm is not None:
+        t_stmt = t_stmt.where(Trade.symbol == sym_norm)
+        p_stmt = p_stmt.where(Bot.symbol == sym_norm)
 
     trades = list((await db.execute(t_stmt)).scalars())
     daily_rows = list((await db.execute(p_stmt)).scalars())
@@ -515,30 +553,41 @@ async def get_performance(
         )
         if bot_id is not None:
             ps_stmt = ps_stmt.where(PaperSession.bot_id == bot_id)
+        if sym_norm is not None:
+            ps_stmt = ps_stmt.where(Bot.symbol == sym_norm)
         sessions = list((await db.execute(ps_stmt)).scalars())
         if sessions:
-            usd_avail = Decimal(0)
-            btc_avail = Decimal(0)
-            usd_total = Decimal(0)
-            btc_total = Decimal(0)
+            avail_by_asset: dict[str, Decimal] = {}
+            total_by_asset: dict[str, Decimal] = {}
             start_usd = Decimal(0)
             for s in sessions:
                 w = PaperWallet.from_json(s.balances)
-                usd_avail += w.avail("USD")
-                btc_avail += w.avail("BTC")
-                usd_total += w.total("USD")
-                btc_total += w.total("BTC")
-                start_usd += Decimal(str(s.starting_balances.get("USD", "10000")))
+                assets = set(w.available) | set(w.hold) | {"USD", "BTC"}
+                for asset in assets:
+                    avail_by_asset[asset] = avail_by_asset.get(asset, Decimal(0)) + w.avail(asset)
+                    total_by_asset[asset] = total_by_asset.get(asset, Decimal(0)) + w.total(asset)
+                for q_key in ("USD", "USDT"):
+                    if q_key in s.starting_balances:
+                        start_usd += Decimal(str(s.starting_balances[q_key]))
+                        break
+                else:
+                    start_usd += Decimal("10000")
             if start_usd > 0:
                 base_equity = start_usd
             paper_balances = {
-                "USD": plain(usd_total),
-                "BTC": plain(btc_total),
-                "USD_available": plain(usd_avail),
-                "USD_total": plain(usd_total),
-                "BTC_available": plain(btc_avail),
-                "BTC_total": plain(btc_total),
+                "USD": plain(total_by_asset.get("USD", Decimal(0))),
+                "BTC": plain(total_by_asset.get("BTC", Decimal(0))),
+                "USD_available": plain(avail_by_asset.get("USD", Decimal(0))),
+                "USD_total": plain(total_by_asset.get("USD", Decimal(0))),
+                "BTC_available": plain(avail_by_asset.get("BTC", Decimal(0))),
+                "BTC_total": plain(total_by_asset.get("BTC", Decimal(0))),
             }
+            for asset, tot in sorted(total_by_asset.items()):
+                avail_val = avail_by_asset.get(asset, Decimal(0))
+                if asset not in {"USD", "BTC"} and (tot > 0 or avail_val > 0):
+                    paper_balances[asset] = plain(tot)
+                    paper_balances[f"{asset}_available"] = plain(avail_val)
+                    paper_balances[f"{asset}_total"] = plain(tot)
         else:
             base_equity = Decimal("10000")
     else:
@@ -593,6 +642,7 @@ async def get_performance(
         hypothetical=hyp,
         disclaimer=HYPOTHETICAL_PERF_DISCLAIMER if hyp else None,
         bot_id=bot_id,
+        symbol=sym_norm,
         trade_count=n,
         wins=len(wins),
         losses=len(losses),
@@ -620,3 +670,85 @@ async def get_performance(
             for d in daily_rows
         ],
     )
+
+
+@router.get("/performance/by-instrument", response_model=list[InstrumentPerformanceOut])
+async def get_performance_by_instrument(
+    user: CurrentUser,
+    db: DbSession,
+    mode: TradingMode = TradingMode.PAPER,
+) -> list[InstrumentPerformanceOut]:
+    """Compare net-after-cost performance and open exposure across all instruments."""
+    reg = get_instrument_registry()
+    user_bots = list((await db.execute(select(Bot).where(Bot.user_id == user.id))).scalars())
+    trades_rows = list(
+        (
+            await db.execute(
+                select(Trade)
+                .join(Bot, Bot.id == Trade.bot_id)
+                .where(Bot.user_id == user.id, Trade.mode == mode)
+            )
+        ).scalars()
+    )
+    open_pos_rows = list(
+        (
+            await db.execute(
+                select(Position)
+                .join(Bot, Bot.id == Position.bot_id)
+                .where(
+                    Bot.user_id == user.id,
+                    Position.mode == mode,
+                    Position.status != PositionStatus.CLOSED,
+                )
+            )
+        ).scalars()
+    )
+
+    symbols_seen: dict[str, str] = {}
+    for b in user_bots:
+        symbols_seen.setdefault(b.symbol, b.exchange)
+    for t in trades_rows:
+        symbols_seen.setdefault(t.symbol, "coinbase")
+    for p in open_pos_rows:
+        symbols_seen.setdefault(p.symbol, "coinbase")
+
+    hyp = mode is not TradingMode.LIVE
+    out: list[InstrumentPerformanceOut] = []
+    for sym in sorted(symbols_seen):
+        ex = symbols_seen[sym]
+        inst = reg.get_by_symbol(sym, exchange=ex)
+        sym_trades = [t for t in trades_rows if t.symbol == sym]
+        sym_open = sum(1 for p in open_pos_rows if p.symbol == sym)
+        n = len(sym_trades)
+        wins = [t for t in sym_trades if t.outcome is TradeOutcome.WIN]
+        losses = [t for t in sym_trades if t.outcome is TradeOutcome.LOSS]
+        breakevens = [t for t in sym_trades if t.outcome is TradeOutcome.BREAKEVEN]
+        gross = quantize_db(sum((t.gross_pnl for t in sym_trades), Decimal(0)))
+        fees = quantize_db(sum((t.fees_quote for t in sym_trades), Decimal(0)))
+        net = quantize_db(sum((t.net_pnl for t in sym_trades), Decimal(0)))
+        win_rate = quantize_db(Decimal(len(wins)) / Decimal(n)) if n > 0 else Decimal(0)
+        win_sum = sum((t.net_pnl for t in wins), Decimal(0))
+        loss_sum = abs(sum((t.net_pnl for t in losses), Decimal(0)))
+        pf = quantize_db(win_sum / loss_sum) if loss_sum > 0 else None
+
+        out.append(
+            InstrumentPerformanceOut(
+                symbol=sym,
+                exchange=inst.exchange if inst is not None else ex,
+                asset_class=inst.asset_class.value if inst is not None else "crypto",
+                instrument_type=inst.instrument_type.value if inst is not None else "crypto_spot",
+                mode=mode,
+                hypothetical=hyp,
+                trade_count=n,
+                wins=len(wins),
+                losses=len(losses),
+                breakevens=len(breakevens),
+                win_rate=win_rate,
+                profit_factor=pf,
+                gross_pnl=gross,
+                total_fees=fees,
+                net_pnl=net,
+                open_positions=sym_open,
+            )
+        )
+    return out

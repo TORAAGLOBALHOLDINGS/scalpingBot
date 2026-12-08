@@ -22,7 +22,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from scalper.instruments.models import TradingHoursSpec
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -89,7 +92,7 @@ class EmaScalperParams(BaseModel):
 
 @dataclass(frozen=True, slots=True)
 class TradeSettings:
-    """Per-bot settings that come from the bot configuration, not the strategy params."""
+    """Per-bot settings that come from the bot configuration & instrument metadata."""
 
     take_profit_pct: Decimal  # percent, e.g. Decimal("0.6") = 0.6 %
     stop_loss_pct: Decimal
@@ -97,6 +100,7 @@ class TradeSettings:
     expected_slippage_bps: Decimal
     fees: FeeModel
     max_hold: timedelta | None = None
+    trading_hours: TradingHoursSpec | None = None
 
 
 class EmaScalper:
@@ -120,6 +124,8 @@ class EmaScalper:
 
         if not ctx.feed_live:
             reasons.append(R.DATA_NOT_LIVE)
+        if s.trading_hours is not None and not s.trading_hours.is_open(ctx.ts, apply_buffers=True):
+            reasons.append(R.MARKET_CLOSED)
         if (
             not ctx.candle_complete
             or ctx.best_ask is None

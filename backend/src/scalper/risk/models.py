@@ -6,11 +6,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from scalper.domain.enums import OrderType, Side
 from scalper.exchanges.base import ProductRules
 from scalper.marketdata.orderbook import BookTop
+
+if TYPE_CHECKING:
+    from scalper.instruments.models import Instrument
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +77,12 @@ class MarketState:
     bids: list[tuple[Decimal, Decimal]]
     rules: ProductRules
     now: datetime
+    instrument: Instrument | None = None
+    atr_pct: Decimal | None = None
+    swap_bps_per_day: Decimal | None = None
+    option_delta: Decimal | None = None
+    option_theta: Decimal | None = None
+    underlying_price: Decimal | None = None
 
 
 class IntentPurpose(StrEnum):
@@ -92,8 +101,9 @@ class OrderIntent:
     signal_present: bool = True
     ai_probability: Decimal | None = None
     ai_model_available: bool = False
+    contract_multiplier: Decimal = Decimal("1")
     meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def notional(self) -> Decimal:
-        return self.quantity * self.price_ref
+        return self.quantity * self.price_ref * self.contract_multiplier

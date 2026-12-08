@@ -87,6 +87,7 @@ async def supported(_user: CurrentUser) -> list[SupportedExchangeOut]:
                 for f in s.credential_fields
             ],
             setup_instructions=list(s.setup_instructions),
+            capabilities=s.capabilities.to_json(),
         )
         for s in list_specs()
     ]

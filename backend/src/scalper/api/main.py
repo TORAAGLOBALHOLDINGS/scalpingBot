@@ -19,6 +19,7 @@ from scalper.api.routers import (
     bots,
     exchanges,
     health,
+    instruments,
     market,
     risk,
     stream,
@@ -46,7 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Scalper API",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
         # Interactive docs only outside production.
         docs_url=None if s.is_production else "/api/docs",
@@ -69,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(users.router)
     app.include_router(admin.router)
     app.include_router(exchanges.router)
+    app.include_router(instruments.router)
     app.include_router(market.router)
     app.include_router(risk.router)
     app.include_router(bots.router)

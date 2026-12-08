@@ -1,16 +1,26 @@
-"""Registry of built-in strategies. Users choose a strategy and parameters; they can never
-supply code."""
+"""Registry of built-in strategies with declarative instrument-type compatibility.
+
+Users choose a strategy and validated parameters; arbitrary user code is never executed.
+Strategies declare ``supported_asset_classes`` and ``supported_instrument_types`` so
+incompatible ``(strategy, instrument)`` combinations are rejected at bot creation,
+backtesting, preflight, and runtime.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
+from scalper.domain.enums import AssetClass, InstrumentType
 from scalper.strategies.base import Strategy
+from scalper.strategies.crypto_momentum import CryptoMomentumParams, CryptoMomentumStrategy
 from scalper.strategies.ema_scalper import EmaScalper, EmaScalperParams, TradeSettings
+
+if TYPE_CHECKING:
+    from scalper.instruments.models import Instrument
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,28 +28,105 @@ class StrategySpec:
     code: str
     version: int
     name: str
+    description: str
     params_model: type[BaseModel]
     build: Callable[[Any, TradeSettings], Strategy]
+    supported_asset_classes: frozenset[AssetClass] = frozenset({AssetClass.CRYPTO})
+    supported_instrument_types: frozenset[InstrumentType] = frozenset({InstrumentType.CRYPTO_SPOT})
+    supported_symbols: frozenset[str] | None = None
+    default_params_by_symbol: Mapping[str, dict[str, Any]] = field(default_factory=dict)
 
     def params_schema(self) -> dict[str, Any]:
         return self.params_model.model_json_schema()
 
-    def validate_params(self, raw_params: dict[str, Any]) -> dict[str, Any]:
-        return self.params_model.model_validate(raw_params).model_dump()
+    def effective_raw_params(
+        self, raw_params: dict[str, Any] | None, *, symbol: str | None = None
+    ) -> dict[str, Any]:
+        sym_defaults = dict(self.default_params_by_symbol.get(symbol.upper(), {})) if symbol else {}
+        return {**sym_defaults, **(raw_params or {})}
 
-    def create(self, raw_params: dict[str, Any], settings: TradeSettings) -> Strategy:
-        params = self.params_model.model_validate(raw_params)
+    def validate_params(
+        self, raw_params: dict[str, Any], *, symbol: str | None = None
+    ) -> dict[str, Any]:
+        merged = self.effective_raw_params(raw_params, symbol=symbol)
+        return self.params_model.model_validate(merged).model_dump()
+
+    def create(
+        self,
+        raw_params: dict[str, Any],
+        settings: TradeSettings,
+        *,
+        symbol: str | None = None,
+    ) -> Strategy:
+        merged = self.effective_raw_params(raw_params, symbol=symbol)
+        params = self.params_model.model_validate(merged)
         return self.build(params, settings)
+
+    def is_compatible(self, instrument: Instrument) -> tuple[bool, str | None]:
+        if instrument.asset_class not in self.supported_asset_classes:
+            allowed_ac = ", ".join(sorted(a.value for a in self.supported_asset_classes))
+            return (
+                False,
+                f"Strategy '{self.code}' supports asset classes [{allowed_ac}], "
+                f"not '{instrument.asset_class.value}' ({instrument.symbol}).",
+            )
+        if instrument.instrument_type not in self.supported_instrument_types:
+            allowed_it = ", ".join(sorted(t.value for t in self.supported_instrument_types))
+            return (
+                False,
+                f"Strategy '{self.code}' supports instrument types [{allowed_it}], "
+                f"not '{instrument.instrument_type.value}' ({instrument.symbol}).",
+            )
+        if self.supported_symbols is not None and instrument.symbol not in self.supported_symbols:
+            allowed_sym = ", ".join(sorted(self.supported_symbols))
+            return (
+                False,
+                f"Strategy '{self.code}' is restricted to symbols [{allowed_sym}], "
+                f"not '{instrument.symbol}'.",
+            )
+        return True, None
 
 
 STRATEGIES: dict[str, StrategySpec] = {
     "ema_scalper": StrategySpec(
         code="ema_scalper",
         version=1,
-        name="EMA/RSI/VWAP Scalper (long-only spot)",
+        name="EMA/RSI/VWAP Crypto Spot Scalper",
+        description=(
+            "Long-only crypto spot pullback/trend scalper combining EMA9/EMA21 alignment, "
+            "rolling VWAP, RSI14, ATR14 volatility regime, L2 book imbalance, and round-trip "
+            "fee-edge filtering."
+        ),
         params_model=EmaScalperParams,
         build=lambda p, s: EmaScalper(p, s),
-    )
+        supported_asset_classes=frozenset({AssetClass.CRYPTO}),
+        supported_instrument_types=frozenset({InstrumentType.CRYPTO_SPOT}),
+        default_params_by_symbol={
+            "BTC/USD": {"min_atr_pct": 0.0004, "max_atr_pct": 0.010},
+            "BTC/USDT": {"min_atr_pct": 0.0004, "max_atr_pct": 0.010},
+            "ETH/USD": {"min_atr_pct": 0.0005, "max_atr_pct": 0.014},
+            "SOL/USD": {"min_atr_pct": 0.0008, "max_atr_pct": 0.022},
+        },
+    ),
+    "crypto_momentum": StrategySpec(
+        code="crypto_momentum",
+        version=1,
+        name="Crypto Spot Momentum & Volume Breakout",
+        description=(
+            "Long-only crypto spot momentum strategy targeting high-participation breakouts "
+            "above fast EMA and rolling VWAP with calibrated ATR bounds for BTC, ETH, and SOL."
+        ),
+        params_model=CryptoMomentumParams,
+        build=lambda p, s: CryptoMomentumStrategy(p, s),
+        supported_asset_classes=frozenset({AssetClass.CRYPTO}),
+        supported_instrument_types=frozenset({InstrumentType.CRYPTO_SPOT}),
+        default_params_by_symbol={
+            "BTC/USD": {"min_momentum": 0.0008, "min_volume_ratio": 1.15, "max_atr_pct": 0.015},
+            "BTC/USDT": {"min_momentum": 0.0008, "min_volume_ratio": 1.15, "max_atr_pct": 0.015},
+            "ETH/USD": {"min_momentum": 0.0010, "min_volume_ratio": 1.15, "max_atr_pct": 0.020},
+            "SOL/USD": {"min_momentum": 0.0014, "min_volume_ratio": 1.20, "max_atr_pct": 0.028},
+        },
+    ),
 }
 
 
@@ -48,3 +135,16 @@ def get_strategy(code: str) -> StrategySpec:
         return STRATEGIES[code]
     except KeyError:
         raise LookupError(f"unknown strategy {code!r}") from None
+
+
+def list_strategies(
+    *,
+    instrument_type: InstrumentType | None = None,
+    asset_class: AssetClass | None = None,
+) -> list[StrategySpec]:
+    return [
+        spec
+        for spec in STRATEGIES.values()
+        if (instrument_type is None or instrument_type in spec.supported_instrument_types)
+        and (asset_class is None or asset_class in spec.supported_asset_classes)
+    ]

@@ -53,7 +53,7 @@ from scalper.exchanges.base import (
 )
 from scalper.exchanges.coinbase.auth import load_signer
 from scalper.exchanges.coinbase.execution import CoinbaseExecutionAdapter
-from scalper.exchanges.registry import get_spec
+from scalper.exchanges.registry import UnsupportedExchange, get_spec
 from scalper.exchanges.rules import default_product_rules
 from scalper.execution.ledger import get_active_position, reconcile_position_on_order_close
 from scalper.execution.order_manager import OrderManager, OrderSubmission
@@ -64,6 +64,7 @@ from scalper.execution.preflight import (
     run_preflight,
 )
 from scalper.execution.state_machine import OPEN_STATES
+from scalper.instruments.registry import get_instrument_registry
 from scalper.paper.session import (
     DEFAULT_PAPER_QUOTE_BALANCE,
     PaperWallet,
@@ -174,6 +175,11 @@ class BotSummaryOut(BaseModel):
     name: str
     exchange: str
     symbol: str
+    asset_class: str = "crypto"
+    instrument_type: str = "crypto_spot"
+    live_trading_approved: bool = False
+    exchange_account_id: uuid.UUID | None = None
+    exchange_account_label: str | None = None
     strategy_code: str
     mode: TradingMode
     status: BotStatus
@@ -188,7 +194,6 @@ class BotSummaryOut(BaseModel):
 
 class BotDetailOut(BotSummaryOut):
     disclaimer: str | None
-    exchange_account_id: uuid.UUID | None
     active_config: BotConfigOut | None
     paper_session: PaperSessionOut | None
     open_position: ActivePositionSummary | None
@@ -228,8 +233,12 @@ class BotCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
-    exchange: Literal["coinbase"] = "coinbase"
-    symbol: Literal["BTC/USD"] = "BTC/USD"
+    exchange: Annotated[
+        str, StringConstraints(strip_whitespace=True, to_lower=True, min_length=2, max_length=32)
+    ] = "coinbase"
+    symbol: Annotated[
+        str, StringConstraints(strip_whitespace=True, to_upper=True, min_length=3, max_length=32)
+    ] = "BTC/USD"
     strategy_code: str = Field(default="ema_scalper", min_length=1, max_length=64)
     mode: TradingMode = TradingMode.PAPER
     exchange_account_id: uuid.UUID | None = None
@@ -350,6 +359,21 @@ async def create_bot(
             "Stop and delete or reuse an existing bot.",
         )
 
+    try:
+        ex_spec = get_spec(body.exchange)
+    except UnsupportedExchange as exc:
+        raise ApiError(
+            404, "exchange_not_found", f"Unsupported exchange '{body.exchange}'"
+        ) from exc
+
+    instrument = get_instrument_registry().get_by_symbol(body.symbol, exchange=ex_spec.id)
+    if instrument is None:
+        raise ApiError(
+            404,
+            "instrument_not_found",
+            f"Instrument '{body.symbol}' is not registered on '{ex_spec.id}'.",
+        )
+
     if body.mode is TradingMode.SANDBOX and body.exchange_account_id is None:
         raise ApiError(
             422,
@@ -368,18 +392,47 @@ async def create_bot(
         ).scalar_one_or_none()
         if acct is None:
             raise ApiError(404, "exchange_account_not_found", "Active exchange account not found")
+        if acct.exchange != ex_spec.id:
+            raise ApiError(
+                422,
+                "exchange_account_mismatch",
+                f"Exchange account belongs to '{acct.exchange}', not '{ex_spec.id}'.",
+            )
+
+    try:
+        spec = get_strategy(body.strategy_code)
+    except LookupError as exc:
+        raise ApiError(
+            404, "strategy_not_found", f"Unknown strategy '{body.strategy_code}'"
+        ) from exc
+
+    compat, incompat_reason = spec.is_compatible(instrument)
+    if not compat:
+        raise ApiError(
+            422,
+            "strategy_instrument_incompatible",
+            incompat_reason or "Strategy is incompatible with the selected instrument.",
+        )
 
     strat = (
         await db.execute(
-            select(Strategy).where(Strategy.code == body.strategy_code, Strategy.version == 1)
+            select(Strategy).where(Strategy.code == spec.code, Strategy.version == spec.version)
         )
     ).scalar_one_or_none()
     if strat is None:
-        raise ApiError(404, "strategy_not_found", f"Unknown strategy '{body.strategy_code}'")
+        strat = Strategy(
+            code=spec.code,
+            version=spec.version,
+            name=spec.name,
+            description=spec.description,
+            params_schema=spec.params_schema(),
+            is_enabled=True,
+        )
+        db.add(strat)
+        await db.flush()
 
     try:
-        spec = get_strategy(strat.code)
-        validated_params = spec.validate_params(body.strategy_params)
+        validated_params = spec.validate_params(body.strategy_params, symbol=instrument.symbol)
     except Exception as exc:
         raise ApiError(422, "invalid_strategy_params", str(exc)) from exc
 
@@ -438,19 +491,27 @@ async def create_bot(
 
 
 @router.get("", response_model=list[BotSummaryOut])
-async def list_bots(user: CurrentUser, db: DbSession) -> list[BotSummaryOut]:
+async def list_bots(user: CurrentUser, db: DbSession, settings: SettingsDep) -> list[BotSummaryOut]:
     rows = (
         await db.execute(
-            select(Bot, Strategy, BotConfig)
+            select(Bot, Strategy, BotConfig, ExchangeAccount)
             .join(Strategy, Strategy.id == Bot.strategy_id)
             .outerjoin(BotConfig, BotConfig.id == Bot.active_config_id)
+            .outerjoin(ExchangeAccount, ExchangeAccount.id == Bot.exchange_account_id)
             .where(Bot.user_id == user.id)
             .order_by(Bot.created_at.desc())
         )
     ).all()
+    approved_syms = {s.upper().strip() for s in settings.live_approved_symbols}
     return [
-        _summary_out(bot, strat, cfg.version if cfg is not None else None)
-        for bot, strat, cfg in rows
+        _summary_out(
+            bot,
+            strat,
+            cfg.version if cfg is not None else None,
+            acct.label if acct is not None else None,
+            approved_syms,
+        )
+        for bot, strat, cfg, acct in rows
     ]
 
 
@@ -525,7 +586,7 @@ async def update_bot(
         )
         try:
             spec = get_strategy(strat.code)
-            validated_params = spec.validate_params(raw_params)
+            validated_params = spec.validate_params(raw_params, symbol=bot.symbol)
         except Exception as exc:
             raise ApiError(422, "invalid_strategy_params", str(exc)) from exc
 
@@ -631,6 +692,18 @@ async def confirm_live_bot(
     bot, strat, cfg = await _load_owned_bot(db, bot_id=bot_id, user_id=user.id)
     if bot.status in {BotStatus.RUNNING, BotStatus.STARTING}:
         raise ApiError(409, "bot_running", "Stop the bot before promoting to live mode")
+
+    approved_syms = {s.upper().strip() for s in settings.live_approved_symbols}
+    if (
+        bot.symbol.upper() not in approved_syms
+        and f"{bot.exchange}:{bot.symbol}".upper() not in approved_syms
+    ):
+        raise ApiError(
+            403,
+            "instrument_live_not_approved",
+            f"Instrument '{bot.symbol}' has not yet been independently validated for live "
+            "trading (Paper and Sandbox modes only).",
+        )
 
     rep = await run_preflight(
         db,
@@ -798,16 +871,20 @@ async def start_bot(
                 taker_override=req.taker_fee_rate,
             )
         )
+        bot_rules = default_product_rules(bot.symbol, exchange=bot.exchange)
         await ensure_paper_session(
             db,
             bot_id=bot.id,
             fees=fees,
             extra_slippage_bps=req.extra_slippage_bps,
             initial_quote=req.initial_quote_balance,
+            quote_asset=bot_rules.quote_asset,
+            base_asset=bot_rules.base_asset,
         )
 
     else:
         # PAPER mode
+        bot_rules = default_product_rules(bot.symbol, exchange=bot.exchange)
         fees = await _resolve_paper_fees(
             db,
             bot=bot,
@@ -820,6 +897,8 @@ async def start_bot(
             fees=fees,
             extra_slippage_bps=req.extra_slippage_bps,
             initial_quote=req.initial_quote_balance,
+            quote_asset=bot_rules.quote_asset,
+            base_asset=bot_rules.base_asset,
         )
 
     now = datetime.now(UTC)
@@ -881,9 +960,11 @@ async def cancel_bot_open_orders(
         ps = await get_running_paper_session(db, bot.id)
         if ps is not None:
             if open_orders:
-                wallet = PaperWallet.from_json(ps.balances)
-                wallet.release("USD", wallet.held("USD"))
-                wallet.release("BTC", wallet.held("BTC"))
+                wallet = PaperWallet.from_json(
+                    ps.balances, quote_asset=rules.quote_asset, base_asset=rules.base_asset
+                )
+                wallet.release(rules.quote_asset, wallet.held(rules.quote_asset))
+                wallet.release(rules.base_asset, wallet.held(rules.base_asset))
                 await persist_wallet(db, ps, wallet)
             if end_paper_session:
                 ps.status = RunStatus.COMPLETED
@@ -1241,12 +1322,28 @@ async def _resolve_paper_fees(
     return FeeModel.from_fee_tier(None)
 
 
-def _summary_out(bot: Bot, strat: Strategy, cfg_version: int | None) -> BotSummaryOut:
+def _summary_out(
+    bot: Bot,
+    strat: Strategy,
+    cfg_version: int | None,
+    acct_label: str | None = None,
+    approved_syms: set[str] | None = None,
+) -> BotSummaryOut:
+    inst = get_instrument_registry().get_by_symbol(bot.symbol, exchange=bot.exchange)
+    approved = approved_syms if approved_syms is not None else {"BTC/USD"}
+    is_live_ok = (
+        bot.symbol.upper() in approved or f"{bot.exchange}:{bot.symbol}".upper() in approved
+    )
     return BotSummaryOut(
         id=bot.id,
         name=bot.name,
         exchange=bot.exchange,
         symbol=bot.symbol,
+        asset_class=inst.asset_class.value if inst is not None else "crypto",
+        instrument_type=inst.instrument_type.value if inst is not None else "crypto_spot",
+        live_trading_approved=is_live_ok,
+        exchange_account_id=bot.exchange_account_id,
+        exchange_account_label=acct_label,
         strategy_code=strat.code,
         mode=bot.mode,
         status=bot.status,
@@ -1263,10 +1360,20 @@ def _summary_out(bot: Bot, strat: Strategy, cfg_version: int | None) -> BotSumma
 async def _detail_out(
     db: DbSession, bot: Bot, strat: Strategy, cfg: BotConfig | None
 ) -> BotDetailOut:
+    from scalper.core.config import get_settings
+
     ps = (
         await get_running_paper_session(db, bot.id)
         if bot.mode in {TradingMode.PAPER, TradingMode.SANDBOX}
         else None
+    )
+    acct = (
+        await db.get(ExchangeAccount, bot.exchange_account_id) if bot.exchange_account_id else None
+    )
+    inst = get_instrument_registry().get_by_symbol(bot.symbol, exchange=bot.exchange)
+    approved = {s.upper().strip() for s in get_settings().live_approved_symbols}
+    is_live_ok = (
+        bot.symbol.upper() in approved or f"{bot.exchange}:{bot.symbol}".upper() in approved
     )
     pos = await get_active_position(db, bot.id, bot.symbol)
     hyp = bot.mode is not TradingMode.LIVE
@@ -1275,13 +1382,17 @@ async def _detail_out(
         name=bot.name,
         exchange=bot.exchange,
         symbol=bot.symbol,
+        asset_class=inst.asset_class.value if inst is not None else "crypto",
+        instrument_type=inst.instrument_type.value if inst is not None else "crypto_spot",
+        live_trading_approved=is_live_ok,
+        exchange_account_id=bot.exchange_account_id,
+        exchange_account_label=acct.label if acct is not None else None,
         strategy_code=strat.code,
         mode=bot.mode,
         status=bot.status,
         status_reason=bot.status_reason,
         hypothetical=hyp,
         disclaimer=PAPER_DISCLAIMER if hyp else None,
-        exchange_account_id=bot.exchange_account_id,
         active_config_version=cfg.version if cfg is not None else None,
         live_confirmed_at=bot.live_confirmed_at,
         active_config=(

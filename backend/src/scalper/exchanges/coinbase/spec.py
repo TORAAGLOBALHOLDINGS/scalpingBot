@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from scalper.domain.enums import ExchangeEnvironment
+from scalper.domain.enums import (
+    AssetClass,
+    ExchangeEnvironment,
+    InstrumentType,
+    OrderType,
+    TimeInForce,
+    VenueCategory,
+)
 from scalper.exchanges.base import (
     AccountAdapter,
+    AdapterCapabilities,
     CredentialField,
     ExchangeSpec,
     MarketDataAdapter,
@@ -73,4 +81,17 @@ COINBASE = ExchangeSpec(
     product_catalog=_catalog,
     market_data=_market_data,
     key_hint=_key_hint,
+    capabilities=AdapterCapabilities(
+        venue_category=VenueCategory.CRYPTO_EXCHANGE,
+        supported_asset_classes=frozenset({AssetClass.CRYPTO}),
+        supported_instrument_types=frozenset({InstrumentType.CRYPTO_SPOT}),
+        supported_order_types=frozenset({OrderType.MARKET, OrderType.LIMIT}),
+        supported_time_in_force=frozenset({TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}),
+        supports_order_preview=True,
+        supports_ws_market_data=True,
+        supports_ws_order_updates=True,
+        supports_orderbook_l2=True,
+        supports_short_selling=False,
+        supports_margin=False,
+    ),
 )

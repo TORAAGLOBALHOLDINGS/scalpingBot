@@ -22,6 +22,7 @@ from scalper.engine.lease import RedisLeaseStore, SymbolLeaseManager
 from scalper.exchanges.base import ProductRules
 from scalper.exchanges.registry import get_spec
 from scalper.exchanges.rules import default_product_rules
+from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata.backfill import Backfiller
 from scalper.marketdata.publisher import RedisPublisher
 from scalper.marketdata.service import MarketDataConfig, MarketDataService
@@ -73,14 +74,17 @@ async def run_engine(settings: Settings, stop: asyncio.Event) -> None:
         verify_interval=settings.md_verify_interval_s,
     )
     catalog = spec.product_catalog(ExchangeEnvironment.PRODUCTION)
+    inst_registry = get_instrument_registry()
     rules_by_symbol: dict[str, ProductRules] = {}
     try:
         for symbol in settings.md_symbols:
             try:
-                rules_by_symbol[symbol] = await catalog.fetch_product_rules(symbol)
+                fetched_rules = await catalog.fetch_product_rules(symbol)
+                inst_registry.update_from_product_rules(spec.id, fetched_rules)
+                rules_by_symbol[symbol] = fetched_rules
             except Exception as exc:
                 log.warning("engine_product_rules_fallback", symbol=symbol, error=repr(exc))
-                rules_by_symbol[symbol] = default_product_rules(symbol)
+                rules_by_symbol[symbol] = default_product_rules(symbol, exchange=spec.id)
     finally:
         await catalog.close()
 

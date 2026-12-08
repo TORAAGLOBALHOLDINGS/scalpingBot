@@ -14,6 +14,7 @@ import base64
 import binascii
 from enum import StrEnum
 from functools import lru_cache
+from typing import Any
 from urllib.parse import quote, unquote
 
 from pydantic import Field, SecretStr, model_validator
@@ -96,9 +97,11 @@ class Settings(BaseSettings):
     default_exchange: str = "coinbase"
     default_symbol: str = "BTC/USD"
 
-    # Market data engine
+    # Market data engine & multi-instrument registry (Phase 1: BTC, ETH, SOL spot)
     md_exchange: str = "coinbase"
-    md_symbols: list[str] = Field(default_factory=lambda: ["BTC/USD"])
+    md_symbols: list[str] = Field(default_factory=lambda: ["BTC/USD", "ETH/USD", "SOL/USD"])
+    live_approved_symbols: list[str] = Field(default_factory=lambda: ["BTC/USD"])
+    extra_instruments: list[dict[str, Any]] = Field(default_factory=list)
     md_startup_backfill_hours: int = Field(default=24, ge=0, le=24 * 365)
     md_book_snapshot_interval_s: float = Field(default=1.0, ge=0.1)
     md_verify_interval_s: float = Field(default=300.0, ge=30)

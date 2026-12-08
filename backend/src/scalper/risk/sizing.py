@@ -10,12 +10,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from scalper.accounting.fees import FeeModel, Liquidity
 from scalper.domain.enums import Side
 from scalper.exchanges.base import ProductRules
 from scalper.exchanges.rules import round_quantity
 from scalper.risk.models import AccountState, RiskLimits
+
+if TYPE_CHECKING:
+    from scalper.instruments.models import Instrument
 
 BPS = Decimal(10_000)
 
@@ -40,7 +44,30 @@ def size_entry(
     rules: ProductRules,
     fees: FeeModel,
     liquidity: Liquidity = Liquidity.TAKER,
+    *,
+    instrument: Instrument | None = None,
+    stop_price: Decimal | None = None,
 ) -> SizingResult:
+    if instrument is not None:
+        from scalper.risk.asset_profiles import size_by_instrument
+
+        out = size_by_instrument(
+            instrument=instrument,
+            limits=limits,
+            account=account,
+            price=price,
+            fees=fees,
+            liquidity=liquidity,
+            stop_price=stop_price,
+        )
+        return SizingResult(
+            quantity=out.quantity,
+            quote=out.notional_quote,
+            entry_fee=out.entry_fee_quote,
+            limited_by=out.limited_by,
+            reason=out.reason,
+        )
+
     if price <= 0:
         return SizingResult(Decimal(0), Decimal(0), Decimal(0), "price", "price must be positive")
     candidates = {

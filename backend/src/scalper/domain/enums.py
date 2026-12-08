@@ -158,5 +158,40 @@ class RunStatus(StrEnum):
 class CandleInterval(StrEnum):
     M1 = "1m"
     M5 = "5m"
+
+
+class AssetClass(StrEnum):
+    CRYPTO = "crypto"
+    EQUITY = "equity"
+    FOREX = "forex"
+    COMMODITY = "commodity"
+
+
+class InstrumentType(StrEnum):
+    CRYPTO_SPOT = "crypto_spot"
+    EQUITY_SPOT = "equity_spot"
+    FOREX_SPOT = "forex_spot"
+    COMMODITY_SPOT = "commodity_spot"
+    CRYPTO_PERPETUAL = "crypto_perpetual"
+    CRYPTO_FUTURE = "crypto_future"
+    TRADITIONAL_FUTURE = "traditional_future"
+    OPTION = "option"
+
+
+class VenueCategory(StrEnum):
+    CRYPTO_EXCHANGE = "crypto_exchange"
+    SECURITIES_BROKER = "securities_broker"
+    FOREX_BROKER = "forex_broker"
+    FUTURES_BROKER = "futures_broker"
+
+
+class InstrumentTradingStatus(StrEnum):
+    ONLINE = "online"
+    LIMIT_ONLY = "limit_only"
+    POST_ONLY = "post_only"
+    CANCEL_ONLY = "cancel_only"
+    HALTED = "halted"
+    OFFLINE = "offline"
+    PAPER_ONLY = "paper_only"
     M15 = "15m"
     H1 = "1h"

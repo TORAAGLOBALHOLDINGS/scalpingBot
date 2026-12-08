@@ -15,6 +15,7 @@ from scalper.api.deps import CurrentUser, DbSession, SettingsDep
 from scalper.api.errors import ApiError
 from scalper.api.schemas.common import DecimalStr
 from scalper.core.redis import get_redis
+from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata import store
 from scalper.marketdata.models import INTERVALS
 from scalper.marketdata.publisher import product_key
@@ -45,9 +46,11 @@ class CandleOut(BaseModel):
 
 
 def _symbol(settings: SettingsDep, symbol: str | None) -> str:
-    sym = symbol or settings.md_symbols[0]
-    if sym not in settings.md_symbols:
-        raise ApiError(404, "unknown_symbol", "Symbol is not tracked by the market-data engine")
+    sym = (symbol or settings.md_symbols[0]).upper().strip()
+    reg = get_instrument_registry()
+    known_inst = reg.get_by_symbol(sym, exchange=settings.md_exchange)
+    if sym not in settings.md_symbols and known_inst is None:
+        raise ApiError(404, "unknown_symbol", "Symbol is not registered or tracked by the engine")
     return sym
 
 

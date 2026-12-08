@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, SecretStr, StringConstraints, field_validator
 
@@ -109,4 +109,5 @@ class SupportedExchangeOut(BaseModel):
     default_symbol: str
     credential_fields: list[CredentialFieldOut]
     setup_instructions: list[str]
+    capabilities: dict[str, Any] | None = None
     security_notice: str = SECURITY_NOTICE

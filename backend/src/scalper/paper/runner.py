@@ -347,6 +347,8 @@ class PaperBotRunner(BaseBotRunner):
             rules=self.rules,
             fees=self.fees,
             liquidity=liq,
+            instrument=self.instrument,
+            stop_price=sig.stop_price,
         )
         await self._refresh_predictor(db)
         ai_prob: Decimal | None = None
@@ -365,6 +367,7 @@ class PaperBotRunner(BaseBotRunner):
             )
 
         qty = sizing.quantity if sizing.ok else self.rules.base_min_size
+        mult = self.instrument.contract_multiplier if self.instrument is not None else Decimal("1")
         intent = OrderIntent(
             purpose=IntentPurpose.ENTRY,
             side=Side.BUY,
@@ -375,6 +378,7 @@ class PaperBotRunner(BaseBotRunner):
             signal_present=True,
             ai_probability=ai_prob,
             ai_model_available=ai_avail,
+            contract_multiplier=mult,
         )
         risk_dec = self.risk.evaluate(
             intent, self._limits, acc_state, mkt_state, self.fees, ks_state

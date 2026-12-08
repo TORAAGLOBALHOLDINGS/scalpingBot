@@ -101,14 +101,14 @@ class FakeAdapterFactory:
 
 @dataclass
 class FakeProductCatalog:
-    rules: ProductRules = field(default_factory=lambda: default_product_rules("BTC/USD"))
+    rules: ProductRules | None = None
     raise_error: Exception | None = None
     closed: bool = False
 
     async def fetch_product_rules(self, symbol: str) -> ProductRules:
         if self.raise_error is not None:
             raise self.raise_error
-        return self.rules
+        return self.rules if self.rules is not None else default_product_rules(symbol)
 
     async def close(self) -> None:
         self.closed = True
@@ -116,7 +116,7 @@ class FakeProductCatalog:
 
 @dataclass
 class FakeCatalogFactory:
-    rules: ProductRules = field(default_factory=lambda: default_product_rules("BTC/USD"))
+    rules: ProductRules | None = None
     raise_error: Exception | None = None
 
     def __call__(self, exchange: str, env: ExchangeEnvironment) -> ProductCatalog:

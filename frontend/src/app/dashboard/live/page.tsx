@@ -7,8 +7,10 @@ import { ErrorBanner, HypotheticalBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Select } from "@/components/ui/input";
 import { ApiClientError, apiFetch, streamUrl } from "@/lib/api";
-import type { Candle, LiveStreamSnapshot, SignalRecord } from "@/lib/types";
+import { FALLBACK_PHASE1_INSTRUMENTS } from "@/lib/instruments-fallback";
+import type { Candle, InstrumentInfo, LiveStreamSnapshot, SignalRecord } from "@/lib/types";
 import {
   fmtBps,
   fmtBtc,
@@ -23,6 +25,8 @@ const INTERVALS = ["1m", "5m", "15m", "1h"] as const;
 type Interval = (typeof INTERVALS)[number];
 
 export default function LiveTradingPage() {
+  const [symbol, setSymbol] = useState<string>("BTC/USD");
+  const [instruments, setInstruments] = useState<InstrumentInfo[]>(FALLBACK_PHASE1_INSTRUMENTS);
   const [interval, setIntervalState] = useState<Interval>("1m");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [signals, setSignals] = useState<SignalRecord[]>([]);
@@ -31,24 +35,37 @@ export default function LiveTradingPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const qSym = new URLSearchParams(window.location.search).get("symbol");
+      if (qSym) setSymbol(qSym.toUpperCase());
+    }
+    void apiFetch<InstrumentInfo[]>("/api/instruments")
+      .then((rows) => {
+        if (rows.length > 0) setInstruments(rows);
+      })
+      .catch(() => {});
+  }, []);
+
   const loadHistorical = useCallback(async () => {
     setError(null);
     setLoading(true);
     try {
+      const encSym = encodeURIComponent(symbol);
       const [candleRows, sigRows] = await Promise.all([
-        apiFetch<Candle[]>(`/api/market/candles?symbol=BTC/USD&interval=${interval}&limit=300`),
-        apiFetch<SignalRecord[]>("/api/signals?limit=15"),
+        apiFetch<Candle[]>(`/api/market/candles?symbol=${encSym}&interval=${interval}&limit=300`),
+        apiFetch<SignalRecord[]>(`/api/signals?symbol=${encSym}&limit=15`),
       ]);
       setCandles(candleRows);
       setSignals(sigRows);
     } catch (err) {
       setError(
-        err instanceof ApiClientError ? err.message : "Failed to load BTC/USD market candles."
+        err instanceof ApiClientError ? err.message : `Failed to load ${symbol} market candles.`
       );
     } finally {
       setLoading(false);
     }
-  }, [interval]);
+  }, [symbol, interval]);
 
   useEffect(() => {
     void loadHistorical();
@@ -56,7 +73,7 @@ export default function LiveTradingPage() {
 
   useEffect(() => {
     if (typeof EventSource === "undefined") return;
-    const es = new EventSource(streamUrl({ symbol: "BTC/USD", interval_ms: "1000" }), {
+    const es = new EventSource(streamUrl({ symbol, interval_ms: "1000" }), {
       withCredentials: true,
     });
 
@@ -79,7 +96,7 @@ export default function LiveTradingPage() {
       es.removeEventListener("snapshot", onSnapshot);
       es.close();
     };
-  }, []);
+  }, [symbol]);
 
   const lastPrice =
     snapshot?.ticker?.price ??
@@ -110,7 +127,7 @@ export default function LiveTradingPage() {
         <div className="flex items-center gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <h1 className="text-xl font-bold tracking-tight text-white">BTC/USD Live Terminal</h1>
+              <h1 className="text-xl font-bold tracking-tight text-white">{symbol} Live Terminal</h1>
               <Badge variant={streamConnected ? "emerald" : "amber"}>
                 <Radio className="h-3 w-3" />
                 {streamConnected
@@ -127,7 +144,20 @@ export default function LiveTradingPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label="Select trading instrument"
+            data-testid="live-instrument-select"
+            value={symbol}
+            onChange={(e) => setSymbol(e.target.value)}
+            className="h-8 w-40 font-mono text-xs"
+          >
+            {instruments.map((inst) => (
+              <option key={inst.instrument_id} value={inst.symbol}>
+                {inst.symbol} ({inst.exchange})
+              </option>
+            ))}
+          </Select>
           <div className="inline-flex rounded-lg border border-border bg-surface p-1">
             {INTERVALS.map((iv) => (
               <button
@@ -162,7 +192,7 @@ export default function LiveTradingPage() {
       {/* Top Market Microstructure Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
         <Card className="p-3.5">
-          <div className="text-[11px] uppercase tracking-wider text-slate-400">BTC/USD Price</div>
+          <div className="text-[11px] uppercase tracking-wider text-slate-400">{symbol} Price</div>
           <div className="mt-1 font-mono text-lg font-bold text-white">{fmtUsd(lastPrice)}</div>
         </Card>
         <Card className="p-3.5">
@@ -203,7 +233,7 @@ export default function LiveTradingPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Activity className="h-4 w-4 text-sky-400" />
-              BTC/USD Candlesticks ({interval})
+              {symbol} Candlesticks ({interval})
             </CardTitle>
             <span className="font-mono text-xs text-slate-400">
               {candles.length} bars · {snapshot?.ts ? fmtDateTime(snapshot.ts) : "REST snapshot"}

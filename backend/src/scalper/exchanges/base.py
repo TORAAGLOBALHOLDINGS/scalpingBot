@@ -22,11 +22,14 @@ from decimal import Decimal
 from typing import Any, Protocol
 
 from scalper.domain.enums import (
+    AssetClass,
     ExchangeEnvironment,
+    InstrumentType,
     OrderState,
     OrderType,
     Side,
     TimeInForce,
+    VenueCategory,
 )
 from scalper.marketdata.models import Candle, FeedItem
 
@@ -203,7 +206,50 @@ class ExecutionAdapter(Protocol):
     ) -> ExchangeOrderUpdate | None: ...
 
 
+class ReconciliationAdapter(Protocol):
+    """Authoritative order & balance lookup contract used by ExchangeReconciler across venues."""
+
+    async def get_order(
+        self, *, client_order_id: str, exchange_order_id: str | None = None
+    ) -> ExchangeOrderUpdate | None: ...
+    async def fetch_balances(self) -> list[Balance]: ...
+
+
 # ---------------------------------------------------------------------- spec
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterCapabilities:
+    """Declarative capability matrix for an exchange or broker adapter."""
+
+    venue_category: VenueCategory = VenueCategory.CRYPTO_EXCHANGE
+    supported_asset_classes: frozenset[AssetClass] = frozenset({AssetClass.CRYPTO})
+    supported_instrument_types: frozenset[InstrumentType] = frozenset({InstrumentType.CRYPTO_SPOT})
+    supported_order_types: frozenset[OrderType] = frozenset({OrderType.MARKET, OrderType.LIMIT})
+    supported_time_in_force: frozenset[TimeInForce] = frozenset(
+        {TimeInForce.GTC, TimeInForce.IOC, TimeInForce.FOK}
+    )
+    supports_order_preview: bool = False
+    supports_ws_market_data: bool = True
+    supports_ws_order_updates: bool = False
+    supports_orderbook_l2: bool = True
+    supports_short_selling: bool = False
+    supports_margin: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "venue_category": self.venue_category.value,
+            "supported_asset_classes": sorted(a.value for a in self.supported_asset_classes),
+            "supported_instrument_types": sorted(t.value for t in self.supported_instrument_types),
+            "supported_order_types": sorted(o.value for o in self.supported_order_types),
+            "supported_time_in_force": sorted(t.value for t in self.supported_time_in_force),
+            "supports_order_preview": self.supports_order_preview,
+            "supports_ws_market_data": self.supports_ws_market_data,
+            "supports_ws_order_updates": self.supports_ws_order_updates,
+            "supports_orderbook_l2": self.supports_orderbook_l2,
+            "supports_short_selling": self.supports_short_selling,
+            "supports_margin": self.supports_margin,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +274,7 @@ class ExchangeSpec:
     product_catalog: Callable[[ExchangeEnvironment], ProductCatalog]
     market_data: Callable[[], MarketDataAdapter]
     key_hint: Callable[[str], str]
+    capabilities: AdapterCapabilities = field(default_factory=AdapterCapabilities)
 
 
 # ------------------------------------------------------------------ permission policy

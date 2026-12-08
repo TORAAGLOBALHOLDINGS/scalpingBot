@@ -21,6 +21,7 @@ import type {
   BalancesResponse,
   BotSummary,
   ExchangeAccount,
+  InstrumentPerformanceRow,
   PerformanceSummary,
   TradingMode,
 } from "@/lib/types";
@@ -48,6 +49,7 @@ export default function DashboardOverviewPage() {
   const [bots, setBots] = useState<BotSummary[]>([]);
   const [accounts, setAccounts] = useState<ExchangeAccount[]>([]);
   const [exchangeBalances, setExchangeBalances] = useState<BalancesResponse | null>(null);
+  const [instrumentPerf, setInstrumentPerf] = useState<InstrumentPerformanceRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyBotId, setBusyBotId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -62,6 +64,15 @@ export default function DashboardOverviewPage() {
       ]);
       setPerf(perfData);
       setBots(botsData);
+
+      try {
+        const byInst = await apiFetch<InstrumentPerformanceRow[]>(
+          `/api/performance/by-instrument?mode=${mode}`
+        );
+        setInstrumentPerf(byInst);
+      } catch {
+        setInstrumentPerf([]);
+      }
 
       try {
         const accts = await apiFetch<ExchangeAccount[]>("/api/exchanges");
@@ -310,7 +321,8 @@ export default function DashboardOverviewPage() {
                 <thead>
                   <tr className="border-b border-border text-[11px] uppercase tracking-wider text-slate-400">
                     <th className="pb-2.5 pr-4">Bot Name</th>
-                    <th className="pb-2.5 pr-4">Pair / Strategy</th>
+                    <th className="pb-2.5 pr-4">Instrument · Venue</th>
+                    <th className="pb-2.5 pr-4">Account · Strategy</th>
                     <th className="pb-2.5 pr-4">Mode</th>
                     <th className="pb-2.5 pr-4">Status</th>
                     <th className="pb-2.5 pr-4">Config</th>
@@ -324,8 +336,12 @@ export default function DashboardOverviewPage() {
                     return (
                       <tr key={b.id} className="hover:bg-elevated/40">
                         <td className="py-3 pr-4 font-medium text-slate-100">{b.name}</td>
+                        <td className="py-3 pr-4 font-mono text-slate-200">
+                          {b.symbol} · <span className="uppercase text-slate-400">{b.exchange}</span>
+                        </td>
                         <td className="py-3 pr-4 font-mono text-slate-300">
-                          {b.symbol} · {b.strategy_code}
+                          {(b.exchange_account_label ?? (b.hypothetical ? "Paper Wallet" : "Linked Key"))} ·{" "}
+                          {b.strategy_code}
                         </td>
                         <td className="py-3 pr-4">
                           <Badge variant={b.hypothetical ? "amber" : "rose"}>
@@ -377,6 +393,53 @@ export default function DashboardOverviewPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Cross-Instrument Net P&L Comparison */}
+      {instrumentPerf.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Performance by Instrument ({mode.toUpperCase()})</CardTitle>
+            <Link href="/dashboard/instruments">
+              <Button size="sm" variant="secondary">
+                Instrument Registry
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </Button>
+            </Link>
+          </CardHeader>
+          <CardContent>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left font-mono text-xs">
+                <thead>
+                  <tr className="border-b border-border text-[11px] uppercase tracking-wider text-slate-400">
+                    <th className="pb-2 pr-3">Instrument</th>
+                    <th className="pb-2 pr-3">Venue</th>
+                    <th className="pb-2 pr-3 text-right">Open Pos</th>
+                    <th className="pb-2 pr-3 text-right">Trades</th>
+                    <th className="pb-2 pr-3 text-right">Fees</th>
+                    <th className="pb-2 text-right">Net P&amp;L</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {instrumentPerf.map((row) => (
+                    <tr key={`${row.exchange}-${row.symbol}`}>
+                      <td className="py-2 pr-3 font-semibold text-white">{row.symbol}</td>
+                      <td className="py-2 pr-3 uppercase text-slate-400">{row.exchange}</td>
+                      <td className="py-2 pr-3 text-right text-slate-200">{row.open_positions}</td>
+                      <td className="py-2 pr-3 text-right text-slate-300">{row.trade_count}</td>
+                      <td className="py-2 pr-3 text-right text-slate-400">
+                        {fmtUsd(row.total_fees)}
+                      </td>
+                      <td className={`py-2 text-right font-semibold ${pnlColorClass(row.net_pnl)}`}>
+                        {fmtSignedUsd(row.net_pnl)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Daily Net-After-Cost P&L Series */}
       <Card>

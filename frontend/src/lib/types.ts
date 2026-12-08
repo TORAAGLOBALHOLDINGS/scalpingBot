@@ -107,6 +107,79 @@ export interface AdminAuditLog {
   created_at: string;
 }
 
+export interface InstrumentInfo {
+  instrument_id: string;
+  symbol: string;
+  exchange_symbol: string;
+  display_name: string;
+  asset_class: "crypto" | "equity" | "forex" | "commodity" | string;
+  instrument_type: string;
+  exchange: string;
+  base_currency: string;
+  quote_currency: string;
+  contract_multiplier: string;
+  min_order_size: string;
+  max_order_size: string;
+  min_notional: string;
+  max_notional: string;
+  quantity_precision: number;
+  price_precision: number;
+  tick_size: string;
+  lot_size: string;
+  tick_value: string;
+  trading_hours: {
+    is_24_7: boolean;
+    timezone: string;
+    summary: string;
+    open_buffer_minutes?: number;
+    close_buffer_minutes?: number;
+  };
+  margin_requirement: {
+    initial_margin_rate: string;
+    maintenance_margin_rate: string;
+    max_leverage: string;
+  } | null;
+  supported_order_types: string[];
+  trading_status: string;
+  live_trading_approved: boolean;
+  rollout_phase: number;
+  metadata_source: string;
+  engine_tracked: boolean;
+  compatible_strategies: string[];
+  last_price: string | null;
+  spread_bps: string | null;
+}
+
+export interface CompatibleStrategyInfo {
+  code: string;
+  version: number;
+  name: string;
+  description: string;
+  supported_asset_classes: string[];
+  supported_instrument_types: string[];
+  default_params_by_symbol: Record<string, Record<string, unknown>>;
+  params_schema: Record<string, unknown>;
+}
+
+export interface InstrumentPerformanceRow {
+  symbol: string;
+  exchange: string;
+  asset_class: string;
+  instrument_type: string;
+  mode: TradingMode;
+  hypothetical: boolean;
+  trade_count: number;
+  wins: number;
+  losses: number;
+  breakevens: number;
+  win_rate: string;
+  profit_factor: string | null;
+  gross_pnl: string;
+  total_fees: string;
+  net_pnl: string;
+  open_positions: number;
+}
+
 export interface PredictionsResponse {
   items: AIPredictionItem[];
   stats: PredictionStats;
@@ -218,6 +291,11 @@ export interface BotSummary {
   name: string;
   exchange: string;
   symbol: string;
+  asset_class?: string;
+  instrument_type?: string;
+  live_trading_approved?: boolean;
+  exchange_account_id?: string | null;
+  exchange_account_label?: string | null;
   strategy_code: string;
   mode: TradingMode;
   status: BotStatus;

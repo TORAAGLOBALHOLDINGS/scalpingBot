@@ -4,6 +4,7 @@ import {
   Activity,
   Bot as BotIcon,
   BrainCircuit,
+  Coins,
   History,
   LayoutDashboard,
   LogOut,
@@ -24,6 +25,7 @@ import { cn } from "@/lib/utils";
 
 const NAV_ITEMS = [
   { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
+  { href: "/dashboard/instruments", label: "Instruments", icon: Coins },
   { href: "/dashboard/live", label: "Live Trading", icon: Activity },
   { href: "/dashboard/bots", label: "Bots & Backtest", icon: BotIcon },
   { href: "/dashboard/trades", label: "Trade History", icon: History },
@@ -104,7 +106,7 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
             <div>
               <div className="text-sm font-bold tracking-tight text-white">SCALPER</div>
               <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                BTC/USD Non-Custodial
+                Multi-Asset Non-Custodial
               </div>
             </div>
           </div>
