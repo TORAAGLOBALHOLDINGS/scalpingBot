@@ -197,7 +197,7 @@ class StudioExperiment(UUIDPk, Timestamps, Base):
     feature_importances: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
     artifact_uri: Mapped[str | None] = mapped_column(Text)
     artifact_sha256: Mapped[str | None] = mapped_column(String(64))
-    code_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v0.3.0")
+    code_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v0.3.1")
     logs: Mapped[list[Any]] = mapped_column(default=list, nullable=False)
     resource_usage: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
     error: Mapped[str | None] = mapped_column(Text)
@@ -241,7 +241,7 @@ class StudioRegisteredModel(UUIDPk, Timestamps, Base):
     trading_metrics: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
     artifact_uri: Mapped[str] = mapped_column(Text, nullable=False)
     artifact_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    code_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v0.3.0")
+    code_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v0.3.1")
     trained_at: Mapped[datetime] = mapped_column(nullable=False)
     lifecycle_stage: Mapped[ModelLifecycleStage] = mapped_column(
         str_enum(ModelLifecycleStage, "model_lifecycle_stage"),
