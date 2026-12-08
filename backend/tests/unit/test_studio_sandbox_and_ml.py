@@ -318,3 +318,147 @@ def test_chronological_hpo_walk_forward_and_psi_drift() -> None:
     psi_shifted = compute_psi_from_quintiles(base_col + 2.5, quintiles)
     assert psi_same < 0.02
     assert psi_shifted > 0.25
+
+
+@pytest.mark.asyncio
+async def test_scheduled_studio_monitoring_cadence_and_edge_triggered_alerts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from datetime import UTC, datetime, timedelta
+    from typing import Any
+
+    from scalper.db.models import StudioDeployment, StudioMonitoringAlertConfig
+    from scalper.domain.enums import DeploymentStatus, TradingMode
+    from scalper.studio import monitoring as mon_mod
+
+    user_id = uuid.uuid4()
+    dep_id = uuid.uuid4()
+    t0 = datetime(2026, 12, 8, 20, 0, tzinfo=UTC)
+
+    dep = StudioDeployment(
+        id=dep_id,
+        user_id=user_id,
+        registered_model_id=uuid.uuid4(),
+        name="ETH Paper Soak",
+        exchange="coinbase",
+        symbol="ETH/USD",
+        mode=TradingMode.PAPER,
+        status=DeploymentStatus.ACTIVE,
+        inference_frequency="1m",
+        capital_allocation_quote=Decimal("1000"),
+    )
+    cfg = StudioMonitoringAlertConfig(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        deployment_id=dep_id,
+        active_breaches=[],
+        last_evaluated_at=None,
+    )
+
+    class _FakeScalarResult:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = items
+
+        def scalars(self) -> list[Any]:
+            return self._items
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.added: list[Any] = []
+            self.call_idx = 0
+
+        async def execute(self, _stmt: Any) -> _FakeScalarResult:
+            self.call_idx += 1
+            if self.call_idx % 2 == 1:
+                return _FakeScalarResult([dep])
+            return _FakeScalarResult([cfg])
+
+        def add(self, obj: Any) -> None:
+            self.added.append(obj)
+
+    dispatched_events: list[Any] = []
+
+    class _FakeNotifier:
+        async def notify_user(self, _db: Any, *, user_id: Any, event: Any) -> dict[str, bool]:
+            _ = user_id
+            dispatched_events.append(event)
+            return {"email": True, "webhook": False}
+
+    next_breaches: list[dict[str, Any]] = [
+        {
+            "code": "feature_drift_exceeded",
+            "severity": "high",
+            "message": "Max feature PSI (0.420) exceeded threshold (0.250).",
+        }
+    ]
+    next_auto_suspended = False
+
+    async def _fake_eval(
+        _db: Any, *, user_id: Any, deployment_id: Any, now: datetime | None = None
+    ) -> dict[str, Any]:
+        _ = (user_id, deployment_id)
+        cfg.active_breaches = list(next_breaches)
+        cfg.last_evaluated_at = now
+        return {
+            "drift": {"max_feature_psi": 0.42, "prediction_psi": 0.11},
+            "telemetry": {"mean_confidence": 0.34},
+            "alerts": {
+                "active_breaches": list(next_breaches),
+                "auto_suspended": next_auto_suspended,
+            },
+        }
+
+    monkeypatch.setattr(mon_mod, "evaluate_deployment_monitoring", _fake_eval)
+    fake_db = _FakeSession()
+    notifier = _FakeNotifier()
+
+    # 1. First evaluation: newly entered breach -> dispatches 1 alert
+    s1 = await mon_mod.run_scheduled_studio_monitoring(
+        fake_db,  # type: ignore[arg-type]
+        min_interval_s=900,
+        now=t0,
+        notifier=notifier,  # type: ignore[arg-type]
+    )
+    assert s1.evaluated == 1
+    assert s1.breached_deployments == 1
+    assert s1.alerts_dispatched == 1
+    assert len(dispatched_events) == 1
+    assert dispatched_events[0].severity == "warning"
+
+    # 2. 5 minutes later (< 900s): throttled / skipped
+    s2 = await mon_mod.run_scheduled_studio_monitoring(
+        fake_db,  # type: ignore[arg-type]
+        min_interval_s=900,
+        now=t0 + timedelta(minutes=5),
+        notifier=notifier,  # type: ignore[arg-type]
+    )
+    assert s2.evaluated == 0
+    assert s2.skipped_recent == 1
+    assert len(dispatched_events) == 1
+
+    # 3. 16 minutes later (>= 900s) with SAME breach active -> no duplicate spam
+    s3 = await mon_mod.run_scheduled_studio_monitoring(
+        fake_db,  # type: ignore[arg-type]
+        min_interval_s=900,
+        now=t0 + timedelta(minutes=16),
+        notifier=notifier,  # type: ignore[arg-type]
+    )
+    assert s3.evaluated == 1
+    assert s3.breached_deployments == 1
+    assert s3.alerts_dispatched == 0
+    assert len(dispatched_events) == 1
+
+    # 4. 32 minutes later with auto_suspended=True -> dispatches critical suspension alert
+    next_auto_suspended = True
+    s4 = await mon_mod.run_scheduled_studio_monitoring(
+        fake_db,  # type: ignore[arg-type]
+        min_interval_s=900,
+        now=t0 + timedelta(minutes=32),
+        notifier=notifier,  # type: ignore[arg-type]
+    )
+    assert s4.evaluated == 1
+    assert s4.auto_suspended == 1
+    assert s4.alerts_dispatched == 1
+    assert len(dispatched_events) == 2
+    assert dispatched_events[1].severity == "critical"

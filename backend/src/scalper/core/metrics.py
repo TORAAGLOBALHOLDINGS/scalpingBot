@@ -73,3 +73,27 @@ WORKER_UP = Gauge(
     "scalper_worker_up",
     "1 when the background maintenance worker loop is active",
 )
+
+STUDIO_MONITORING_EVALUATIONS = Counter(
+    "scalper_studio_monitoring_evaluations_total",
+    "Scheduled Studio deployment PSI monitoring evaluations",
+    ["outcome"],
+)
+
+STUDIO_MONITORING_BREACHES = Counter(
+    "scalper_studio_monitoring_breaches_total",
+    "Studio deployment PSI and telemetry alert breaches",
+    ["code", "severity"],
+)
+
+STUDIO_DEPLOYMENT_FEATURE_PSI = Gauge(
+    "scalper_studio_deployment_max_feature_psi",
+    "Latest max feature PSI for active Studio deployment",
+    ["deployment_id", "symbol"],
+)
+
+STUDIO_DEPLOYMENT_PREDICTION_PSI = Gauge(
+    "scalper_studio_deployment_prediction_psi",
+    "Latest prediction PSI for active Studio deployment",
+    ["deployment_id", "symbol"],
+)

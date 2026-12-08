@@ -1,11 +1,13 @@
 """Background maintenance worker runtime.
 
-Periodic idempotent tasks (no order placement):
+     Periodic idempotent tasks (no order placement):
 1. ``resolve_predictions``: Score pending ``AIPrediction`` rows whose triple-barrier horizon
    has elapsed against finalized 1m candles.
 2. ``gap_repair``: Detect and repair missing recent 1m candles from Coinbase REST.
 3. ``retention_cleanup``: Prune expired/revoked ``UserSession`` rows and raw high-frequency
    ``MarketTrade`` / ``OrderbookSnapshot`` rows past configured retention windows.
+4. ``studio_monitoring``: Evaluate 24h PSI feature/prediction drift & inference telemetry across
+   ACTIVE Studio deployments on a 15-minute cadence and dispatch edge-triggered breach alerts.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from scalper.db.models import MarketTrade, OrderbookSnapshot, UserSession
 from scalper.exchanges.registry import get_spec
 from scalper.marketdata.backfill import Backfiller
 from scalper.ml.inference import resolve_pending_predictions
+from scalper.studio.monitoring import run_scheduled_studio_monitoring
 from scalper.worker.jobs import process_pending_jobs
 
 log = get_logger("worker")
@@ -79,7 +82,8 @@ async def _drop_timescale_chunks_if_hypertable(
     dropped = (
         await db.execute(
             text(
-                "SELECT count(*) FROM drop_chunks( CAST(:tbl AS regclass), older_than => :cutoff )"
+                "SELECT count(*) FROM drop_chunks( "
+                "CAST(:tbl AS regclass), older_than => CAST(:cutoff AS timestamptz) )"
             ),
             {"tbl": table_name, "cutoff": cutoff},
         )
@@ -189,9 +193,28 @@ async def run_maintenance_cycle(
         if count:
             log.info("worker_async_jobs_processed", count=count)
 
+    async def _monitor_studio_deployments() -> None:
+        async with sessions() as db:
+            summary = await run_scheduled_studio_monitoring(
+                db,
+                min_interval_s=settings.studio_monitoring_interval_s,
+            )
+            if summary.evaluated > 0:
+                await db.commit()
+                log.info(
+                    "worker_studio_monitoring_done",
+                    evaluated=summary.evaluated,
+                    skipped_recent=summary.skipped_recent,
+                    breached=summary.breached_deployments,
+                    auto_suspended=summary.auto_suspended,
+                    alerts_dispatched=summary.alerts_dispatched,
+                    errors=summary.errors,
+                )
+
     await _timed_job("async_jobs", _drain_jobs)
     await _timed_job("resolve_predictions", _score_predictions)
     await _timed_job("gap_repair", _repair_gaps)
+    await _timed_job("studio_monitoring", _monitor_studio_deployments)
     await _timed_job("retention_cleanup", _cleanup)
 
 
@@ -223,7 +246,8 @@ async def _job_consumer_loop(
         if stop.is_set():
             break
         try:
-            await redis.blpop([WORKER_JOB_QUEUE_KEY], timeout=2)
+            # Keep BLPOP timeout (1s) strictly below Redis socket_timeout (2.0s)
+            await redis.blpop([WORKER_JOB_QUEUE_KEY], timeout=1)
         except Exception:
             try:
                 await asyncio.wait_for(stop.wait(), timeout=2.0)

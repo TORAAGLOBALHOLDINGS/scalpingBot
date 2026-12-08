@@ -317,7 +317,7 @@ class StudioMonitoringAlertConfig(UUIDPk, Timestamps, Base):
     )
     max_feature_psi: Mapped[Decimal] = mapped_column(nullable=False, default=Decimal("0.25"))
     max_prediction_psi: Mapped[Decimal] = mapped_column(nullable=False, default=Decimal("0.25"))
-    min_confidence_mean: Mapped[Decimal] = mapped_column(nullable=False, default=Decimal("0.45"))
+    min_confidence_mean: Mapped[Decimal] = mapped_column(nullable=False, default=Decimal("0.25"))
     max_latency_ms: Mapped[Decimal] = mapped_column(nullable=False, default=Decimal("250.0"))
     max_error_rate: Mapped[Decimal] = mapped_column(nullable=False, default=Decimal("0.05"))
     auto_suspend_on_breach: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

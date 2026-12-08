@@ -13,6 +13,7 @@ import math
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -23,8 +24,17 @@ import numpy.typing as npt
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from scalper.core.audit import record_audit
 from scalper.core.errors import AppError
+from scalper.core.logging import get_logger
+from scalper.core.metrics import (
+    STUDIO_DEPLOYMENT_FEATURE_PSI,
+    STUDIO_DEPLOYMENT_PREDICTION_PSI,
+    STUDIO_MONITORING_BREACHES,
+    STUDIO_MONITORING_EVALUATIONS,
+)
 from scalper.core.money import plain
+from scalper.core.notifications import NotificationDispatcher, NotificationEvent
 from scalper.db.models import (
     AIPrediction,
     Bot,
@@ -40,6 +50,18 @@ from scalper.marketdata import store
 from scalper.risk import kill_switch as ks
 from scalper.studio.algorithms import deserialize_studio_artifact
 from scalper.studio.feature_engineering import build_studio_feature_matrix
+
+log = get_logger("studio.monitoring")
+
+
+@dataclass(frozen=True, slots=True)
+class StudioMonitoringSweepSummary:
+    evaluated: int
+    skipped_recent: int
+    breached_deployments: int
+    auto_suspended: int
+    alerts_dispatched: int
+    errors: int
 
 
 def compute_psi_from_quintiles(
@@ -74,6 +96,7 @@ async def evaluate_deployment_monitoring(
     *,
     user_id: uuid.UUID,
     deployment_id: uuid.UUID,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     dep = (
         await db.execute(
@@ -105,8 +128,8 @@ async def evaluate_deployment_monitoring(
         db.add(alert_cfg)
         await db.flush()
 
-    now = datetime.now(UTC)
-    window_start = now - timedelta(hours=24)
+    now_ts = now or datetime.now(UTC)
+    window_start = now_ts - timedelta(hours=24)
 
     # 1. Load live artifact & measure inference latency + recent feature/prediction drift
     inference_errors = 0
@@ -324,7 +347,7 @@ async def evaluate_deployment_monitoring(
         dep.logs = [
             *list(dep.logs),
             (
-                f"[{now.isoformat()}] Auto-suspended by Model Monitoring alert breach "
+                f"[{now_ts.isoformat()}] Auto-suspended by Model Monitoring alert breach "
                 f"({breaches[0]['code']}). Independent RiskEngine controls remain active."
             ),
         ]
@@ -398,11 +421,184 @@ async def evaluate_deployment_monitoring(
             "active_breaches": breaches,
             "auto_suspended": auto_suspended,
         },
-        "evaluated_at": now.isoformat(),
+        "evaluated_at": now_ts.isoformat(),
     }
+
+    STUDIO_DEPLOYMENT_FEATURE_PSI.labels(str(dep.id), dep.symbol).set(max_feat_psi)
+    STUDIO_DEPLOYMENT_PREDICTION_PSI.labels(str(dep.id), dep.symbol).set(pred_psi)
 
     alert_cfg.active_breaches = breaches
     alert_cfg.latest_snapshot = snapshot
-    alert_cfg.last_evaluated_at = now
+    alert_cfg.last_evaluated_at = now_ts
     await db.flush()
     return snapshot
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+async def run_scheduled_studio_monitoring(
+    db: AsyncSession,
+    *,
+    min_interval_s: int = 900,
+    now: datetime | None = None,
+    notifier: NotificationDispatcher | None = None,
+) -> StudioMonitoringSweepSummary:
+    """Periodic worker sweep across all ACTIVE Studio deployments with edge-triggered alerts."""
+    current = _as_utc(now) if now is not None else datetime.now(UTC)
+    dispatcher = notifier or NotificationDispatcher()
+
+    active_deps = list(
+        (
+            await db.execute(
+                select(StudioDeployment)
+                .where(StudioDeployment.status == DeploymentStatus.ACTIVE)
+                .order_by(StudioDeployment.created_at.asc())
+            )
+        ).scalars()
+    )
+    if not active_deps:
+        return StudioMonitoringSweepSummary(0, 0, 0, 0, 0, 0)
+
+    dep_ids = [d.id for d in active_deps]
+    cfg_rows = list(
+        (
+            await db.execute(
+                select(StudioMonitoringAlertConfig).where(
+                    StudioMonitoringAlertConfig.deployment_id.in_(dep_ids)
+                )
+            )
+        ).scalars()
+    )
+    cfg_by_dep = {c.deployment_id: c for c in cfg_rows}
+
+    evaluated = 0
+    skipped_recent = 0
+    breached_deployments = 0
+    auto_suspended_count = 0
+    alerts_dispatched = 0
+    errors = 0
+
+    for dep in active_deps:
+        cfg = cfg_by_dep.get(dep.id)
+        if cfg is not None and cfg.last_evaluated_at is not None:
+            elapsed_s = (current - _as_utc(cfg.last_evaluated_at)).total_seconds()
+            if elapsed_s < min_interval_s:
+                skipped_recent += 1
+                continue
+
+        prev_codes = {
+            str(b.get("code"))
+            for b in ((cfg.active_breaches if cfg is not None else None) or [])
+            if isinstance(b, dict) and b.get("code")
+        }
+
+        try:
+            snap = await evaluate_deployment_monitoring(
+                db,
+                user_id=dep.user_id,
+                deployment_id=dep.id,
+                now=current,
+            )
+        except Exception as exc:
+            errors += 1
+            STUDIO_MONITORING_EVALUATIONS.labels("error").inc()
+            log.warning(
+                "studio_monitoring_sweep_item_failed",
+                deployment_id=str(dep.id),
+                error=repr(exc),
+            )
+            continue
+
+        evaluated += 1
+        curr_breaches: list[dict[str, Any]] = list(snap["alerts"]["active_breaches"])
+        auto_suspended = bool(snap["alerts"]["auto_suspended"])
+
+        if curr_breaches:
+            breached_deployments += 1
+            STUDIO_MONITORING_EVALUATIONS.labels("breach").inc()
+        else:
+            STUDIO_MONITORING_EVALUATIONS.labels("ok").inc()
+
+        if auto_suspended:
+            auto_suspended_count += 1
+
+        new_breaches = [b for b in curr_breaches if str(b.get("code")) not in prev_codes]
+        for b in new_breaches:
+            STUDIO_MONITORING_BREACHES.labels(
+                str(b.get("code", "unknown")),
+                str(b.get("severity", "medium")),
+            ).inc()
+
+        if new_breaches or auto_suspended:
+            action = (
+                "studio.monitoring.auto_suspended"
+                if auto_suspended
+                else "studio.monitoring.breach_detected"
+            )
+            record_audit(
+                db,
+                action=action,
+                user_id=dep.user_id,
+                entity_type="studio_deployment",
+                entity_id=dep.id,
+                details={
+                    "deployment_name": dep.name,
+                    "symbol": dep.symbol,
+                    "mode": dep.mode.value,
+                    "new_breaches": [b["code"] for b in new_breaches],
+                    "max_feature_psi": snap["drift"]["max_feature_psi"],
+                    "prediction_psi": snap["drift"]["prediction_psi"],
+                    "auto_suspended": auto_suspended,
+                },
+            )
+            has_critical = auto_suspended or any(
+                b.get("severity") == "critical" for b in (new_breaches or curr_breaches)
+            )
+            sev = "critical" if has_critical else "warning"
+            title = (
+                f"Studio Deployment '{dep.name}' ({dep.symbol}) Auto-Suspended on Drift Breach"
+                if auto_suspended
+                else f"Studio Model Drift / Telemetry Alert: '{dep.name}' ({dep.symbol})"
+            )
+            report_items = new_breaches or curr_breaches
+            bullets = "\n".join(f"- [{b['severity'].upper()}] {b['message']}" for b in report_items)
+            msg = (
+                f"Scheduled Studio Model Monitoring detected {len(report_items)} alert breach(es) "
+                f"on {dep.mode.value.upper()} deployment '{dep.name}' ({dep.symbol}):\n\n"
+                f"{bullets}\n\n"
+                f"Max Feature PSI: {snap['drift']['max_feature_psi']:.4f} | "
+                f"Prediction PSI: {snap['drift']['prediction_psi']:.4f} | "
+                f"Mean Confidence: {snap['telemetry']['mean_confidence']:.4f}\n"
+                "Independent pre-trade RiskEngine & KillSwitch protections remain strictly active."
+            )
+            res = await dispatcher.notify_user(
+                db,
+                user_id=dep.user_id,
+                event=NotificationEvent(
+                    event_type="studio_model_monitoring_breach",
+                    title=title,
+                    message=msg,
+                    severity=sev,
+                    bot_id=dep.bot_id,
+                    details={
+                        "deployment_id": str(dep.id),
+                        "symbol": dep.symbol,
+                        "mode": dep.mode.value,
+                        "auto_suspended": auto_suspended,
+                        "breaches": report_items,
+                    },
+                ),
+            )
+            if res.get("email") or res.get("webhook"):
+                alerts_dispatched += 1
+
+    return StudioMonitoringSweepSummary(
+        evaluated=evaluated,
+        skipped_recent=skipped_recent,
+        breached_deployments=breached_deployments,
+        auto_suspended=auto_suspended_count,
+        alerts_dispatched=alerts_dispatched,
+        errors=errors,
+    )

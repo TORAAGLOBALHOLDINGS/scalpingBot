@@ -480,12 +480,21 @@ async def create_studio_deployment(
     db.add(dep)
     await db.flush()
 
+    hp_dict = ((model.training_params or {}).get("hyperparams")) or {}
+    mon_base = hp_dict.get("monitoring_baseline") or {}
+    val_conf_raw = mon_base.get("val_confidence_mean")
+    if isinstance(val_conf_raw, (int, float)) and float(val_conf_raw) > 0:
+        cal_floor = min(0.45, max(0.20, round(float(val_conf_raw) * 0.75, 4)))
+        default_min_conf = Decimal(str(cal_floor))
+    else:
+        default_min_conf = Decimal("0.25")
+
     alert_cfg = StudioMonitoringAlertConfig(
         user_id=user_id,
         deployment_id=dep.id,
         max_feature_psi=Decimal("0.25"),
         max_prediction_psi=Decimal("0.25"),
-        min_confidence_mean=Decimal("0.45"),
+        min_confidence_mean=default_min_conf,
         max_latency_ms=Decimal("250.0"),
         max_error_rate=Decimal("0.05"),
         auto_suspend_on_breach=False,

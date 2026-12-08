@@ -135,6 +135,7 @@ class Settings(BaseSettings):
     studio_sandbox_timeout_s: float = Field(default=8.0, ge=1.0, le=60.0)
     studio_sandbox_max_mem_mb: int = Field(default=384, ge=64, le=4096)
     studio_max_hpo_trials: int = Field(default=30, ge=2, le=200)
+    studio_monitoring_interval_s: int = Field(default=900, ge=30, le=86400)
     mlflow_tracking_uri: str | None = None
     genai_provider: str = "grounded_local"
     genai_api_key: SecretStr | None = None
