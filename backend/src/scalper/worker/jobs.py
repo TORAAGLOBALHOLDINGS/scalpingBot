@@ -23,6 +23,7 @@ from scalper.marketdata import store
 from scalper.ml.labeling import LabelSpec
 from scalper.ml.registry import register_trained_model
 from scalper.ml.training import TrainingConfig, train_model
+from scalper.studio.experiments import JOB_TYPE_STUDIO_EXPERIMENT, execute_studio_experiment
 
 log = get_logger("worker.jobs")
 
@@ -262,15 +263,15 @@ async def process_pending_jobs(
                 )
             ).scalars()
         )
-        job_ids = list(
+        job_rows = list(
             (
                 await db.execute(
-                    select(BackgroundJob.id)
+                    select(BackgroundJob.id, BackgroundJob.job_type, BackgroundJob.payload)
                     .where(BackgroundJob.status == RunStatus.PENDING)
                     .order_by(BackgroundJob.created_at.asc())
                     .limit(limit)
                 )
-            ).scalars()
+            ).all()
         )
 
     for run_id in bt_ids:
@@ -283,10 +284,16 @@ async def process_pending_jobs(
             processed += 1
             log.warning("worker_backtest_job_failed", run_id=str(run_id), error=repr(exc))
 
-    for job_id in job_ids:
-        async with sessions() as db:
-            job = await process_retrain_job(db, job_id, settings=settings)
-            if job is not None:
+    for job_id, j_type, j_payload in job_rows:
+        if j_type == JOB_TYPE_STUDIO_EXPERIMENT:
+            exp_id_raw = (j_payload or {}).get("experiment_id")
+            if exp_id_raw:
+                await execute_studio_experiment(sessions, uuid.UUID(str(exp_id_raw)), settings)
                 processed += 1
+        else:
+            async with sessions() as db:
+                job = await process_retrain_job(db, job_id, settings=settings)
+                if job is not None:
+                    processed += 1
 
     return processed

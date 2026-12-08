@@ -23,6 +23,7 @@ from scalper.api.routers import (
     market,
     risk,
     stream,
+    studio,
     trading,
     users,
 )
@@ -47,7 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Scalper API",
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
         # Interactive docs only outside production.
         docs_url=None if s.is_production else "/api/docs",
@@ -77,6 +78,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(trading.router)
     app.include_router(backtests.router)
     app.include_router(ai.router)
+    app.include_router(studio.router)
     app.include_router(stream.router)
     return app
 

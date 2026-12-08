@@ -49,6 +49,8 @@ from scalper.db.models import (
     Order,
     Position,
     StrategySignal,
+    StudioDeployment,
+    StudioExperiment,
     Trade,
     User,
     UserSession,
@@ -468,6 +470,8 @@ async def delete_my_account(
         await db.execute(delete(Bot).where(Bot.id.in_(user_bot_ids)))
     if acct_ids:
         await db.execute(delete(ExchangeAccount).where(ExchangeAccount.id.in_(acct_ids)))
+    await db.execute(delete(StudioDeployment).where(StudioDeployment.user_id == locked_user.id))
+    await db.execute(delete(StudioExperiment).where(StudioExperiment.user_id == locked_user.id))
     await db.flush()
 
     deleted_user_id = locked_user.id

@@ -12,6 +12,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -30,6 +31,7 @@ const NAV_ITEMS = [
   { href: "/dashboard/bots", label: "Bots & Backtest", icon: BotIcon },
   { href: "/dashboard/trades", label: "Trade History", icon: History },
   { href: "/dashboard/ai", label: "AI Insights", icon: BrainCircuit },
+  { href: "/dashboard/studio", label: "AI Trading Studio", icon: Sparkles },
   { href: "/dashboard/settings", label: "Settings", icon: Settings },
 ];
 

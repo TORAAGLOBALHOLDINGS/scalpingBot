@@ -195,3 +195,41 @@ class InstrumentTradingStatus(StrEnum):
     PAPER_ONLY = "paper_only"
     M15 = "15m"
     H1 = "1h"
+
+
+class StrategyCreationMethod(StrEnum):
+    VISUAL = "visual"
+    PYTHON = "python"
+    GENAI = "genai"
+
+
+class StudioValidationStatus(StrEnum):
+    DRAFT = "draft"
+    VALIDATED = "validated"
+    TESTED = "tested"
+    INVALID = "invalid"
+
+
+class ModelLifecycleStage(StrEnum):
+    DRAFT = "draft"
+    TRAINING = "training"
+    EVALUATED = "evaluated"
+    REGISTERED = "registered"
+    APPROVED = "approved"
+    DEPLOYED = "deployed"
+    ARCHIVED = "archived"
+
+
+class ModelApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class DeploymentStatus(StrEnum):
+    PENDING_VALIDATION = "pending_validation"
+    ACTIVE = "active"
+    PAUSED = "paused"
+    STOPPED = "stopped"
+    ROLLED_BACK = "rolled_back"
+    FAILED = "failed"
