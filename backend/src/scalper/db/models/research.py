@@ -100,3 +100,27 @@ class BacktestTrade(UUIDPk, CreatedAt, Base):
         str_enum(ExitReason, "exit_reason"), nullable=False
     )
     ai_probability: Mapped[Decimal | None]
+
+
+class BackgroundJob(UUIDPk, Timestamps, Base):
+    __tablename__ = "background_jobs"
+    __table_args__ = (
+        Index("ix_background_jobs_status_created", "status", "created_at"),
+        Index("ix_background_jobs_user_created", "user_id", "created_at"),
+    )
+
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    job_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[RunStatus] = mapped_column(
+        str_enum(RunStatus, "run_status"), default=RunStatus.PENDING, nullable=False
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
+    result: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
+    model_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("model_versions.id", ondelete="SET NULL"), nullable=True
+    )
+    error: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]

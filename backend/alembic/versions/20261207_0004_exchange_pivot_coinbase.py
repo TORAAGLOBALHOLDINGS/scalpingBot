@@ -7,6 +7,7 @@ Create Date: 2026-12-07
 
 See docs/adr/ADR-001-exchange-selection.md.
 """
+
 from collections.abc import Sequence
 
 import sqlalchemy as sa
@@ -23,7 +24,9 @@ MODE_TABLES = ["bots", "strategy_signals", "orders", "positions", "trades", "tra
 
 def upgrade() -> None:
     # --- exchange environment: testnet/mainnet -> sandbox/production -------------
-    op.drop_constraint(op.f("ck_exchange_accounts_exchange_environment"), "exchange_accounts", type_="check")
+    op.drop_constraint(
+        op.f("ck_exchange_accounts_exchange_environment"), "exchange_accounts", type_="check"
+    )
     op.execute(
         "UPDATE exchange_accounts SET environment = CASE environment "
         "WHEN 'testnet' THEN 'sandbox' WHEN 'mainnet' THEN 'production' ELSE environment END"
@@ -44,7 +47,9 @@ def upgrade() -> None:
 
     # --- exchange account permission/scope/fees ---------------------------------
     op.alter_column("exchange_accounts", "withdraw_enabled", new_column_name="transfer_enabled")
-    op.add_column("exchange_accounts", sa.Column("portfolio_id", sa.String(length=64), nullable=True))
+    op.add_column(
+        "exchange_accounts", sa.Column("portfolio_id", sa.String(length=64), nullable=True)
+    )
     op.add_column(
         "exchange_accounts",
         sa.Column(
@@ -64,16 +69,26 @@ def upgrade() -> None:
         sa.Column("available", sa.Numeric(precision=38, scale=18), nullable=False),
         sa.Column("hold", sa.Numeric(precision=38, scale=18), nullable=False),
         sa.Column("id", sa.UUID(), nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.CheckConstraint("available >= 0 AND hold >= 0", name=op.f("ck_exchange_balance_snapshots_non_negative")),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.text("now()"),
+            nullable=False,
+        ),
+        sa.CheckConstraint(
+            "available >= 0 AND hold >= 0", name=op.f("ck_exchange_balance_snapshots_non_negative")
+        ),
         sa.ForeignKeyConstraint(
-            ["exchange_account_id"], ["exchange_accounts.id"],
+            ["exchange_account_id"],
+            ["exchange_accounts.id"],
             name=op.f("fk_exchange_balance_snapshots_exchange_account_id_exchange_accounts"),
             ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_exchange_balance_snapshots")),
         sa.UniqueConstraint(
-            "exchange_account_id", "fetched_at", "asset",
+            "exchange_account_id",
+            "fetched_at",
+            "asset",
             name=op.f("uq_exchange_balance_snapshots_exchange_account_id_fetched_at_asset"),
         ),
     )
@@ -93,7 +108,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index("ix_balance_snapshots_account_asset_time", table_name="exchange_balance_snapshots")
+    op.drop_index(
+        "ix_balance_snapshots_account_asset_time", table_name="exchange_balance_snapshots"
+    )
     op.drop_table("exchange_balance_snapshots")
     op.drop_column("exchange_accounts", "fee_tier")
     op.drop_column("exchange_accounts", "portfolio_id")
@@ -104,7 +121,9 @@ def downgrade() -> None:
         op.create_check_constraint(
             op.f(f"ck_{table}_trading_mode"), table, "mode IN ('paper', 'testnet', 'live')"
         )
-    op.drop_constraint(op.f("ck_exchange_accounts_exchange_environment"), "exchange_accounts", type_="check")
+    op.drop_constraint(
+        op.f("ck_exchange_accounts_exchange_environment"), "exchange_accounts", type_="check"
+    )
     op.execute(
         "UPDATE exchange_accounts SET environment = CASE environment "
         "WHEN 'sandbox' THEN 'testnet' WHEN 'production' THEN 'mainnet' ELSE environment END"

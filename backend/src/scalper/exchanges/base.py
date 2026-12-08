@@ -126,6 +126,7 @@ class ExchangeOrderRequest:
     quantity: Decimal
     price: Decimal | None = None
     time_in_force: TimeInForce | None = None
+    post_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)

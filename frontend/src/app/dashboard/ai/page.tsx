@@ -24,6 +24,7 @@ import type {
   ModelStatusResponse,
   ModelVersionInfo,
   PredictionsResponse,
+  RetrainJobResponse,
 } from "@/lib/types";
 import { fmtDateTime, fmtPct, fmtSignedUsd, pnlColorClass } from "@/lib/utils";
 
@@ -383,7 +384,8 @@ function ModelDeepInspector({ model }: { model: ModelVersionInfo }) {
               <span className="font-mono text-[11px] text-slate-400">
                 Label: TP {String(model.label_spec?.take_profit_pct ?? "—")}% / SL{" "}
                 {String(model.label_spec?.stop_loss_pct ?? "—")}% /{" "}
-                {String(model.label_spec?.horizon_bars ?? "—")}m
+                {String(model.label_spec?.horizon_bars ?? "—")}x
+                {String(model.label_spec?.candle_interval ?? "1m")}
               </span>
             </div>
 
@@ -427,14 +429,17 @@ export default function AIInsightsPage() {
   const [retrainMsg, setRetrainMsg] = useState<string | null>(null);
 
   // Admin retrain inputs
+  const [candleInterval, setCandleInterval] = useState<"1m" | "5m">("1m");
   const [lookbackDays, setLookbackDays] = useState("30");
   const [algorithm, setAlgorithm] = useState<"xgboost" | "logreg">("xgboost");
   const [calibration, setCalibration] = useState<"auto" | "isotonic" | "sigmoid">("auto");
   const [tpPct, setTpPct] = useState("0.30");
   const [slPct, setSlPct] = useState("0.20");
   const [horizonBars, setHorizonBars] = useState("15");
-  const [threshold, setThreshold] = useState("0.35");
-  const [candidateOnly, setCandidateOnly] = useState(false);
+  const [makerFeeRate, setMakerFeeRate] = useState("0.0000");
+  const [takerFeeRate, setTakerFeeRate] = useState("0.0005");
+  const [threshold, setThreshold] = useState("0.55");
+  const [candidateOnly, setCandidateOnly] = useState(true);
 
   const loadAi = useCallback(async (preferModelId?: string) => {
     setError(null);
@@ -487,23 +492,46 @@ export default function AIInsightsPage() {
     setRetrainMsg(null);
     setRetraining(true);
     try {
-      // POST /api/ai/retrain returns ModelVersionOut directly
-      const trained = await apiFetch<ModelVersionInfo>("/api/ai/retrain", {
+      // POST /api/ai/retrain returns 202 RetrainJobResponse (or direct ModelVersionInfo in mocks)
+      const submitted = await apiFetch<RetrainJobResponse | ModelVersionInfo>("/api/ai/retrain", {
         method: "POST",
         body: JSON.stringify({
           symbol: "BTC/USD",
-          candle_interval: "1m",
+          candle_interval: candleInterval,
           lookback_days: Number(lookbackDays),
           algorithm,
           calibration,
           take_profit_pct: tpPct,
           stop_loss_pct: slPct,
           horizon_bars: Number(horizonBars),
+          maker_fee_rate: makerFeeRate,
+          taker_fee_rate: takerFeeRate,
           confidence_threshold: threshold,
           candidate_only: candidateOnly,
           auto_promote: true,
         }),
       });
+      let trained: ModelVersionInfo | null = null;
+      if ("job_id" in submitted) {
+        let job = submitted;
+        for (
+          let poll = 0;
+          (job.status === "pending" || job.status === "running") && poll < 300;
+          poll += 1
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          job = await apiFetch<RetrainJobResponse>(`/api/ai/jobs/${job.job_id}`);
+        }
+        if (job.status === "failed") {
+          throw new Error(job.error || "Model training job failed.");
+        }
+        if (!job.model_version) {
+          throw new Error("Model training is still queued in worker; refresh in a moment.");
+        }
+        trained = job.model_version;
+      } else {
+        trained = submitted;
+      }
       const promoted = trained.status === "active";
       const testAuc = (trained.metrics?.test as FoldMetricsView | undefined)?.roc_auc;
       setRetrainMsg(
@@ -561,9 +589,9 @@ export default function AIInsightsPage() {
           <div className="flex items-center gap-2.5">
             <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
             <span>
-              <strong>Walk-Forward Training in Progress:</strong> Building 20-feature streaming
-              matrix ({lookbackDays}d BTC/USD 1m), fitting {algorithm.toUpperCase()} +{" "}
-              {calibration} calibration, and running purged out-of-sample promotion gate…
+              <strong>Walk-Forward Training in Progress:</strong> Building 19-feature streaming
+              matrix ({lookbackDays}d BTC/USD {candleInterval}), fitting {algorithm.toUpperCase()} +{" "}
+              {calibration} calibration, and running purged net-of-fee promotion gate…
             </span>
           </div>
           <span className="font-mono font-semibold text-sky-300">
@@ -695,20 +723,35 @@ export default function AIInsightsPage() {
           <CardContent>
             <form onSubmit={handleRetrain} className="space-y-4">
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="space-y-1.5">
-                  <label htmlFor="ml-days" className="text-xs font-medium text-slate-300">
-                    Lookback Window (Days)
-                  </label>
-                  <Input
-                    id="ml-days"
-                    type="number"
-                    min="1"
-                    max="365"
-                    step="1"
-                    value={lookbackDays}
-                    onChange={(e) => setLookbackDays(e.target.value)}
-                    className="font-mono"
-                  />
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1.5">
+                    <label htmlFor="ml-int" className="text-xs font-medium text-slate-300">
+                      Candle
+                    </label>
+                    <Select
+                      id="ml-int"
+                      value={candleInterval}
+                      onChange={(e) => setCandleInterval(e.target.value as "1m" | "5m")}
+                    >
+                      <option value="1m">1m</option>
+                      <option value="5m">5m</option>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="ml-days" className="text-xs font-medium text-slate-300">
+                      Days
+                    </label>
+                    <Input
+                      id="ml-days"
+                      type="number"
+                      min="1"
+                      max="365"
+                      step="1"
+                      value={lookbackDays}
+                      onChange={(e) => setLookbackDays(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
                 </div>
 
                 <div className="space-y-1.5">
@@ -790,19 +833,51 @@ export default function AIInsightsPage() {
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label htmlFor="ml-hor" className="text-xs font-medium text-slate-300">
-                    Horizon (1m Bars)
-                  </label>
-                  <Input
-                    id="ml-hor"
-                    type="number"
-                    min="2"
-                    max="240"
-                    value={horizonBars}
-                    onChange={(e) => setHorizonBars(e.target.value)}
-                    className="font-mono"
-                  />
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="space-y-1.5">
+                    <label htmlFor="ml-hor" className="text-xs font-medium text-slate-300">
+                      Horizon
+                    </label>
+                    <Input
+                      id="ml-hor"
+                      type="number"
+                      min="2"
+                      max="240"
+                      value={horizonBars}
+                      onChange={(e) => setHorizonBars(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="ml-maker-fee" className="text-xs font-medium text-slate-300">
+                      Maker Fee
+                    </label>
+                    <Input
+                      id="ml-maker-fee"
+                      type="number"
+                      min="0"
+                      max="0.05"
+                      step="0.0001"
+                      value={makerFeeRate}
+                      onChange={(e) => setMakerFeeRate(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="ml-taker-fee" className="text-xs font-medium text-slate-300">
+                      Taker Fee
+                    </label>
+                    <Input
+                      id="ml-taker-fee"
+                      type="number"
+                      min="0"
+                      max="0.05"
+                      step="0.0001"
+                      value={takerFeeRate}
+                      onChange={(e) => setTakerFeeRate(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
                 </div>
 
                 <div className="flex items-end">

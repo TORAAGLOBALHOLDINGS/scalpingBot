@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, Request
 from sqlalchemy import select
@@ -27,6 +28,13 @@ SettingsDep = Annotated[Settings, Depends(get_settings)]
 DbSession = Annotated[AsyncSession, Depends(session_scope)]
 
 
+def get_redis_dep() -> Any:
+    return get_redis()
+
+
+RedisDep = Annotated[Any, Depends(get_redis_dep)]
+
+
 @dataclass(frozen=True, slots=True)
 class RequestContext:
     ip: str | None
@@ -34,9 +42,27 @@ class RequestContext:
     request_id: str | None
 
 
+def sanitize_client_ip(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    if candidate == "testclient":
+        return "127.0.0.1"
+    # Strip optional IPv6 zone index (%eth0) before parsing.
+    if "%" in candidate:
+        candidate = candidate.split("%", 1)[0]
+    try:
+        normalized = ipaddress.ip_address(candidate).compressed
+    except ValueError:
+        return None
+    return normalized if len(normalized) <= 45 else None
+
+
 def get_request_context(request: Request) -> RequestContext:
     return RequestContext(
-        ip=request.client.host if request.client else None,
+        ip=sanitize_client_ip(request.client.host if request.client else None),
         user_agent=(request.headers.get("user-agent") or "")[:512] or None,
         request_id=getattr(request.state, "request_id", None),
     )
@@ -149,7 +175,7 @@ VerifiedUser = Annotated[User, Depends(require_verified_user)]
 
 
 def require_role(*roles: UserRole):  # type: ignore[no-untyped-def]
-    async def _check(user: CurrentUser) -> User:
+    async def _check(user: VerifiedUser) -> User:
         if user.role not in roles:
             raise ApiError(403, "forbidden", "Insufficient permissions")
         return user

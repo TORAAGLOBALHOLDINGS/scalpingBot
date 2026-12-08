@@ -19,6 +19,13 @@ Token = Annotated[
     str, StringConstraints(min_length=16, max_length=256, pattern=r"^[A-Za-z0-9_\-]+$")
 ]
 TotpCode = Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^\d{6}$")]
+MfaOrRecoveryCode = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        pattern=r"^(\d{6}|[A-Za-z0-9]{4}-?[A-Za-z0-9]{4})$",
+    ),
+]
 DisplayName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 
 
@@ -35,7 +42,7 @@ class RegisterRequest(StrictModel):
 class LoginRequest(StrictModel):
     email: Email
     password: LoginPassword
-    totp_code: TotpCode | None = None
+    totp_code: MfaOrRecoveryCode | None = None
 
 
 class TokenRequest(StrictModel):
@@ -54,6 +61,7 @@ class ResetPasswordRequest(StrictModel):
 class ChangePasswordRequest(StrictModel):
     current_password: LoginPassword
     new_password: Password
+    totp_code: MfaOrRecoveryCode | None = None
 
 
 class MfaCodeRequest(StrictModel):
@@ -61,6 +69,11 @@ class MfaCodeRequest(StrictModel):
 
 
 class MfaDisableRequest(StrictModel):
+    password: LoginPassword
+    code: MfaOrRecoveryCode
+
+
+class MfaRegenerateRequest(StrictModel):
     password: LoginPassword
     code: TotpCode
 
@@ -74,6 +87,10 @@ class MessageResponse(BaseModel):
     message: str
 
 
+class MfaEnableResponse(MessageResponse):
+    recovery_codes: list[str] = Field(default_factory=list)
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -83,6 +100,7 @@ class UserOut(BaseModel):
     role: UserRole
     email_verified: bool
     mfa_enabled: bool
+    mfa_recovery_codes_remaining: int = 0
     created_at: datetime
     last_login_at: datetime | None
     preferences: dict[str, Any]
@@ -96,6 +114,7 @@ class UserOut(BaseModel):
             role=user.role,
             email_verified=user.email_verified_at is not None,
             mfa_enabled=user.mfa_enabled,
+            mfa_recovery_codes_remaining=len(getattr(user, "mfa_recovery_hashes", None) or []),
             created_at=user.created_at,
             last_login_at=user.last_login_at,
             preferences=user.preferences or {},

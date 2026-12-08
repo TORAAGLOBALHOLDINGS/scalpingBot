@@ -16,8 +16,22 @@ from scalper.core.config import Settings
 from scalper.core.errors import AppError
 from scalper.core.ids import uuid7
 from scalper.core.logging import get_logger
-from scalper.db.models import ApiCredential, Bot, ExchangeAccount, ExchangeBalanceSnapshot, User
-from scalper.domain.enums import BotStatus, ExchangeAccountStatus, ExchangeEnvironment
+from scalper.db.models import (
+    ApiCredential,
+    Bot,
+    ExchangeAccount,
+    ExchangeBalanceSnapshot,
+    Order,
+    Position,
+    User,
+)
+from scalper.domain.enums import (
+    BotStatus,
+    ExchangeAccountStatus,
+    ExchangeEnvironment,
+    PositionStatus,
+    TradingMode,
+)
 from scalper.exchanges.base import (
     AccountAdapterFactory,
     Balance,
@@ -29,6 +43,7 @@ from scalper.exchanges.base import (
     assess_permissions,
 )
 from scalper.exchanges.registry import UnsupportedExchange, get_spec
+from scalper.execution.state_machine import OPEN_STATES
 from scalper.security.crypto import KeyRing
 
 log = get_logger("exchanges")
@@ -339,9 +354,34 @@ class ExchangeAccountService:
                 )
             )
         ).first()
-        if active_bot is not None:
+        open_live_exposure = (
+            await self.db.execute(
+                select(Position.id)
+                .join(Bot, Bot.id == Position.bot_id)
+                .where(
+                    Bot.exchange_account_id == acct.id,
+                    Position.mode == TradingMode.LIVE,
+                    Position.status != PositionStatus.CLOSED,
+                )
+                .limit(1)
+            )
+        ).first()
+        open_live_order = (
+            await self.db.execute(
+                select(Order.id)
+                .where(
+                    Order.exchange_account_id == acct.id,
+                    Order.mode == TradingMode.LIVE,
+                    Order.state.in_(list(OPEN_STATES)),
+                )
+                .limit(1)
+            )
+        ).first()
+        if active_bot is not None or open_live_exposure is not None or open_live_order is not None:
             raise AppError(
-                409, "account_in_use", "Stop all bots using this account before disconnecting"
+                409,
+                "account_in_use",
+                "Stop all bots and close/cancel live positions and orders before disconnecting",
             )
         cred = (
             await self.db.execute(

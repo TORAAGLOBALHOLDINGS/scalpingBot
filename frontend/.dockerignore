@@ -1,0 +1,13 @@
+node_modules
+.next
+out
+coverage
+playwright-report
+test-results
+.pnpm-store
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.git

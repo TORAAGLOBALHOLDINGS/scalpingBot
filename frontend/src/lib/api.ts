@@ -45,22 +45,81 @@ export async function ensureCsrfToken(): Promise<string | null> {
 }
 
 let refreshInFlight: Promise<boolean> | null = null;
+let lastRefreshSucceededAt = 0;
+const REFRESH_DEDUPE_MS = 3_000;
+const AUTH_CHANNEL_NAME = "scalper-auth";
+export const SESSION_EXPIRED_EVENT = "scalper:session-expired";
+
+function broadcastAuthEvent(type: "refreshed" | "expired"): void {
+  if (typeof window === "undefined") return;
+  if (type === "expired") {
+    window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+  }
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+      ch.postMessage({ type, ts: Date.now() });
+      ch.close();
+    } catch {
+      // BroadcastChannel unavailable
+    }
+  }
+}
+
+if (typeof window !== "undefined" && typeof BroadcastChannel !== "undefined") {
+  try {
+    const ch = new BroadcastChannel(AUTH_CHANNEL_NAME);
+    ch.onmessage = (ev: MessageEvent<{ type?: string; ts?: number }>) => {
+      if (ev.data?.type === "refreshed" && typeof ev.data.ts === "number") {
+        lastRefreshSucceededAt = Math.max(lastRefreshSucceededAt, ev.data.ts);
+      } else if (ev.data?.type === "expired") {
+        window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
+      }
+    };
+  } catch {
+    // ignore in restricted environments
+  }
+}
+
+async function runSingleRefresh(): Promise<boolean> {
+  if (Date.now() - lastRefreshSucceededAt < REFRESH_DEDUPE_MS) {
+    return true;
+  }
+  try {
+    const csrf = await ensureCsrfToken();
+    const headers: Record<string, string> = {};
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+    const res = await fetch(`${API_BASE}/api/auth/refresh`, {
+      method: "POST",
+      credentials: "include",
+      headers,
+    });
+    if (res.ok) {
+      lastRefreshSucceededAt = Date.now();
+      broadcastAuthEvent("refreshed");
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function __resetAuthRefreshStateForTests(): void {
+  refreshInFlight = null;
+  lastRefreshSucceededAt = 0;
+}
 
 async function tryRefreshSession(): Promise<boolean> {
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = (async () => {
     try {
-      const csrf = await ensureCsrfToken();
-      const headers: Record<string, string> = {};
-      if (csrf) headers["X-CSRF-Token"] = csrf;
-      const res = await fetch(`${API_BASE}/api/auth/refresh`, {
-        method: "POST",
-        credentials: "include",
-        headers,
-      });
-      return res.ok;
-    } catch {
-      return false;
+      const locks =
+        typeof navigator !== "undefined" && "locks" in navigator ? navigator.locks : undefined;
+      if (locks?.request) {
+        return await locks.request("scalper-auth-refresh", async () => runSingleRefresh());
+      }
+      return await runSingleRefresh();
     } finally {
       refreshInFlight = null;
     }
@@ -105,6 +164,7 @@ export async function apiFetch<T>(
     if (refreshed) {
       return apiFetch<T>(path, init, false);
     }
+    broadcastAuthEvent("expired");
   }
 
   if (!res.ok) {

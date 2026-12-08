@@ -1,6 +1,6 @@
 "use client";
 
-import { Filter, History, RefreshCw } from "lucide-react";
+import { Download, Filter, History, RefreshCw } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { ErrorBanner, HypotheticalBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -25,6 +25,7 @@ export default function TradeHistoryPage() {
   const [botFilter, setBotFilter] = useState<string>("");
   const [outcomeFilter, setOutcomeFilter] = useState<string>("");
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const loadTrades = useCallback(async () => {
@@ -53,6 +54,40 @@ export default function TradeHistoryPage() {
     void loadTrades();
   }, [loadTrades]);
 
+  const handleExportCsv = async () => {
+    setError(null);
+    setExporting(true);
+    try {
+      const usp = new URLSearchParams({ limit: "2000" });
+      if (modeFilter) usp.set("mode", modeFilter);
+      if (botFilter) usp.set("bot_id", botFilter);
+      if (outcomeFilter) usp.set("outcome", outcomeFilter);
+
+      const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
+      const res = await fetch(`${apiBase}/api/trades/export.csv?${usp.toString()}`, {
+        method: "GET",
+        credentials: "include",
+      });
+      if (!res.ok) {
+        throw new Error(`CSV export failed (${res.status})`);
+      }
+      const csvText = await res.text();
+      const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `scalper_trades_${modeFilter || "all"}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to export trades CSV.");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const totalNet = trades.reduce((acc, t) => acc + Number(t.net_pnl || 0), 0);
   const totalGross = trades.reduce((acc, t) => acc + Number(t.gross_pnl || 0), 0);
   const totalFees = trades.reduce((acc, t) => acc + Number(t.fees_quote || 0), 0);
@@ -72,10 +107,22 @@ export default function TradeHistoryPage() {
             attribution.
           </p>
         </div>
-        <Button size="sm" variant="secondary" onClick={() => void loadTrades()} disabled={loading}>
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            data-testid="export-trades-csv-btn"
+            onClick={() => void handleExportCsv()}
+            disabled={exporting}
+          >
+            <Download className="h-3.5 w-3.5" />
+            {exporting ? "Exporting…" : "Export CSV"}
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => void loadTrades()} disabled={loading}>
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </Button>
+        </div>
       </div>
 
       <HypotheticalBanner mode={bannerMode} />

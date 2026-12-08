@@ -22,6 +22,7 @@ export interface User {
   role: "user" | "admin";
   email_verified: boolean;
   mfa_enabled: boolean;
+  mfa_recovery_codes_remaining?: number;
   preferences: Record<string, unknown>;
   created_at: string;
 }
@@ -59,6 +60,51 @@ export interface BalancesResponse {
 export interface MfaSetupResponse {
   secret: string;
   otpauth_uri: string;
+}
+
+export interface MfaEnableResponse {
+  message: string;
+  recovery_codes: string[];
+}
+
+export interface RiskProfile {
+  max_daily_loss_quote: string | null;
+  max_total_exposure_quote: string | null;
+  current_exposure_quote: string;
+  realized_pnl_today_quote: string;
+}
+
+export interface AdminOverview {
+  checked_at: string;
+  app_env: string;
+  live_trading_enabled: boolean;
+  engine_alive: boolean;
+  engine_heartbeat_at: string | null;
+  worker_alive: boolean;
+  worker_heartbeat_at: string | null;
+  engine_leases: Record<string, string | null>;
+  global_kill_switch_active: boolean;
+  global_kill_switch_reason: string | null;
+  users_total: number;
+  users_verified: number;
+  users_mfa_enabled: number;
+  bots_total: number;
+  bots_by_status: Record<string, number>;
+  bots_by_mode: Record<string, number>;
+  jobs_by_status: Record<string, number>;
+  active_model_version: string | null;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  user_id: string | null;
+  action: string;
+  entity_type: string | null;
+  entity_id: string | null;
+  ip_address: string | null;
+  request_id: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface PredictionsResponse {
@@ -465,6 +511,16 @@ export interface AIPredictionItem {
   passed: boolean;
   realized_label: number | null;
   realized_at: string | null;
+}
+
+export interface RetrainJobResponse {
+  job_id: string;
+  status: "pending" | "running" | "completed" | "failed";
+  error: string | null;
+  model_version: ModelVersionInfo | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
 }
 
 export interface BacktestDetail {

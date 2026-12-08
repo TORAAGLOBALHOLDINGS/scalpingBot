@@ -1,0 +1,405 @@
+"""Shared base runner for ``PAPER``, ``SANDBOX``, and ``LIVE`` bot execution.
+
+Consolidates strategy/feature synchronization, hot-reload warmup replay, stale maker-entry
+TTL expiration, open-order cancellation, intratrade daily-loss / max-drawdown circuit
+breakers, market-state snapshotting, and active ML predictor refresh.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from scalper.accounting.fees import FeeModel
+from scalper.core.config import get_settings
+from scalper.core.logging import get_logger
+from scalper.core.notifications import NotificationDispatcher, NotificationEvent
+from scalper.db.models import Bot, BotConfig, Order, Position, RiskEvent, Strategy, Trade, User
+from scalper.domain.enums import (
+    BotStatus,
+    ExitReason,
+    OrderState,
+    OrderType,
+    PositionStatus,
+    RiskResult,
+    Side,
+    TradingMode,
+)
+from scalper.exchanges.base import ExchangeError, ProductRules
+from scalper.execution.order_manager import OrderManager
+from scalper.execution.state_machine import OPEN_STATES
+from scalper.marketdata import store
+from scalper.marketdata.health import FeedHealth
+from scalper.marketdata.orderbook import OrderBook
+from scalper.ml.bundle import LoadedModel
+from scalper.ml.features import OnlineFeatureExtractor
+from scalper.ml.registry import load_active_model
+from scalper.risk.engine import RiskEngine
+from scalper.risk.models import AccountState, MarketState, RiskLimits
+from scalper.strategies.base import ExitSignal, MarketContext
+from scalper.strategies.base import Strategy as StrategyImpl
+from scalper.strategies.ema_scalper import EmaScalperParams, TradeSettings
+from scalper.strategies.features import FeatureConfig
+from scalper.strategies.registry import get_strategy
+
+log = get_logger("execution.base_runner")
+
+
+class BaseBotRunner:
+    """Common state and risk/lifecycle primitives shared by paper, sandbox, and live runners."""
+
+    def __init__(
+        self,
+        *,
+        bot_id: uuid.UUID,
+        user_id: uuid.UUID,
+        symbol: str,
+        mode: TradingMode,
+        exchange_account_id: uuid.UUID | None,
+        rules: ProductRules,
+        book: OrderBook,
+        health: FeedHealth,
+        fees: FeeModel,
+        orders: OrderManager,
+        predictor: LoadedModel | None = None,
+    ) -> None:
+        self.bot_id = bot_id
+        self.user_id = user_id
+        self.symbol = symbol
+        self.mode = mode
+        self.exchange_account_id = exchange_account_id
+        self.rules = rules
+        self.book = book
+        self.health = health
+        self.fees = fees
+        self.orders = orders
+        self.risk = RiskEngine()
+        self.strategy_code = "ema_scalper"
+        self._config_id: uuid.UUID | None = None
+        self._candle_interval = "1m"
+        self._entry_liquidity = "taker"
+        self._maker_entry_ttl_bars = 1
+        self._strategy: StrategyImpl | None = None
+        self._extractor: OnlineFeatureExtractor | None = None
+        self._feature_cfg: FeatureConfig | None = None
+        self._limits: RiskLimits | None = None
+        self._last_ctx: MarketContext | None = None
+        self._last_ml_vec: tuple[float, ...] | None = None
+        self._predictor: LoadedModel | None = predictor
+        self._pinned_predictor = predictor is not None
+        self._notifier = NotificationDispatcher()
+
+    async def _after_orders_canceled(self, db: AsyncSession, count: int) -> None:
+        """Hook for subclasses (e.g. PaperBotRunner) to persist simulated wallet updates."""
+
+    async def cancel_all_open_orders(
+        self,
+        db: AsyncSession,
+        *,
+        reason: str = "bot stopped",
+        side: Side | None = None,
+    ) -> int:
+        stmt = select(Order).where(Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES)))
+        if side is not None:
+            stmt = stmt.where(Order.side == side)
+        rows = list((await db.execute(stmt)).scalars())
+        canceled = 0
+        for ord_row in rows:
+            try:
+                await self.orders.cancel(
+                    db, ord_row, strategy_code=self.strategy_code, reason=reason
+                )
+                canceled += 1
+            except (TimeoutError, ExchangeError) as exc:
+                log.warning(
+                    "runner_cancel_order_failed",
+                    bot_id=str(self.bot_id),
+                    order_id=str(ord_row.id),
+                    error=repr(exc),
+                )
+        if canceled:
+            await self._after_orders_canceled(db, canceled)
+        return canceled
+
+    async def _expire_stale_entry_orders(self, db: AsyncSession, *, now: datetime) -> int:
+        bar_delta = timedelta(minutes=5 if self._candle_interval == "5m" else 1)
+        max_age = bar_delta * max(1, self._maker_entry_ttl_bars)
+        open_buys = list(
+            (
+                await db.execute(
+                    select(Order).where(
+                        Order.bot_id == self.bot_id,
+                        Order.side == Side.BUY,
+                        Order.type == OrderType.LIMIT,
+                        Order.state.in_([OrderState.ACCEPTED, OrderState.PARTIALLY_FILLED]),
+                    )
+                )
+            ).scalars()
+        )
+        expired = 0
+        for ord_row in open_buys:
+            ref_ts = ord_row.accepted_at or ord_row.submitted_at or ord_row.created_at
+            if ref_ts is not None and (now - ref_ts) >= max_age:
+                try:
+                    await self.orders.cancel(
+                        db,
+                        ord_row,
+                        strategy_code=self.strategy_code,
+                        reason=f"maker entry TTL expired ({self._maker_entry_ttl_bars} bars)",
+                    )
+                    expired += 1
+                except (TimeoutError, ExchangeError) as exc:
+                    log.warning(
+                        "runner_expire_entry_cancel_failed",
+                        bot_id=str(self.bot_id),
+                        order_id=str(ord_row.id),
+                        error=repr(exc),
+                    )
+        if expired:
+            await self._after_orders_canceled(db, expired)
+        return expired
+
+    async def _check_intratrade_circuit_breaker(
+        self,
+        db: AsyncSession,
+        *,
+        bot: Bot | None,
+        acc_state: AccountState,
+        bid: Decimal,
+    ) -> ExitSignal | None:
+        assert self._limits is not None
+        day_pnl = acc_state.realized_pnl_today + acc_state.unrealized_pnl
+        dd = (
+            (acc_state.peak_equity_quote - acc_state.equity_quote)
+            / acc_state.peak_equity_quote
+            * Decimal(100)
+            if acc_state.peak_equity_quote > 0
+            else Decimal(0)
+        )
+        check_name: str | None = None
+        msg: str | None = None
+        if day_pnl <= -self._limits.max_daily_loss_quote:
+            check_name = "daily_loss"
+            msg = f"intratrade day P&L {day_pnl} <= -{self._limits.max_daily_loss_quote}"
+        elif dd >= self._limits.max_drawdown_pct:
+            check_name = "max_drawdown"
+            msg = f"intratrade drawdown {dd:.2f}% >= {self._limits.max_drawdown_pct}%"
+        if check_name is None or msg is None:
+            return None
+
+        target_bot = bot or await db.get(Bot, self.bot_id)
+        if target_bot is not None and target_bot.status is BotStatus.RUNNING:
+            target_bot.status = BotStatus.HALTED
+            target_bot.status_reason = msg[:255]
+            db.add(
+                RiskEvent(
+                    bot_id=self.bot_id,
+                    user_id=self.user_id,
+                    check_name=check_name,
+                    result=RiskResult.HALT,
+                    message=msg[:512],
+                    details={"day_pnl": str(day_pnl), "drawdown_pct": str(dd)},
+                )
+            )
+            await db.flush()
+            await self._notifier.notify_user(
+                db,
+                user_id=self.user_id,
+                event=NotificationEvent(
+                    event_type="bot_halted",
+                    title=f"Bot '{target_bot.name}' halted by {check_name}",
+                    message=msg,
+                    bot_id=self.bot_id,
+                    details={"check": check_name, "mode": self.mode.value},
+                ),
+            )
+        return ExitSignal(self.symbol, ExitReason.MANUAL, bid, msg)
+
+    async def _check_account_risk_profile(
+        self,
+        db: AsyncSession,
+        *,
+        proposed_notional_quote: Decimal,
+        now: datetime,
+    ) -> str | None:
+        """Enforce cross-bot account-wide daily loss and exposure limits for ``self.user_id``."""
+        user = await db.get(User, self.user_id)
+        if user is None or not isinstance(user.preferences, dict):
+            return None
+        raw_rp = user.preferences.get("risk_profile")
+        if not isinstance(raw_rp, dict):
+            return None
+
+        def _dec(key: str) -> Decimal | None:
+            v = raw_rp.get(key)
+            if v is None or v == "":
+                return None
+            try:
+                d = Decimal(str(v))
+                return d if d > 0 else None
+            except (InvalidOperation, ValueError):
+                return None
+
+        max_daily_loss = _dec("max_daily_loss_quote")
+        max_exposure = _dec("max_total_exposure_quote")
+        if max_daily_loss is None and max_exposure is None:
+            return None
+
+        if max_daily_loss is not None:
+            day_start = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+            realized_today = Decimal(
+                (
+                    await db.execute(
+                        select(func.coalesce(func.sum(Trade.net_pnl), Decimal(0)))
+                        .join(Bot, Bot.id == Trade.bot_id)
+                        .where(
+                            Bot.user_id == self.user_id,
+                            Trade.mode == self.mode,
+                            Trade.exit_time >= day_start,
+                        )
+                    )
+                ).scalar_one()
+            )
+            if realized_today <= -max_daily_loss:
+                return (
+                    f"account daily loss {realized_today} <= -{max_daily_loss} "
+                    f"across {self.mode.value} bots"
+                )
+
+        if max_exposure is not None:
+            pos_exposure = Decimal(
+                (
+                    await db.execute(
+                        select(func.coalesce(func.sum(Position.cost_basis_quote), Decimal(0)))
+                        .join(Bot, Bot.id == Position.bot_id)
+                        .where(
+                            Bot.user_id == self.user_id,
+                            Position.mode == self.mode,
+                            Position.status != PositionStatus.CLOSED,
+                        )
+                    )
+                ).scalar_one()
+            )
+            open_buy_orders = list(
+                (
+                    await db.execute(
+                        select(Order)
+                        .join(Bot, Bot.id == Order.bot_id)
+                        .where(
+                            Bot.user_id == self.user_id,
+                            Order.mode == self.mode,
+                            Order.side == Side.BUY,
+                            Order.state.in_(list(OPEN_STATES)),
+                        )
+                    )
+                ).scalars()
+            )
+            resting_buy_quote = sum(
+                (
+                    (o.price or o.expected_price or Decimal(0))
+                    * max(Decimal(0), o.quantity - o.filled_qty)
+                    for o in open_buy_orders
+                ),
+                Decimal(0),
+            )
+            total_after = pos_exposure + resting_buy_quote + proposed_notional_quote
+            if total_after > max_exposure:
+                return (
+                    f"account total exposure {total_after:.2f} > {max_exposure:.2f} "
+                    f"across {self.mode.value} bots"
+                )
+        return None
+
+    async def _has_open_orders(self, db: AsyncSession) -> bool:
+        row = (
+            await db.execute(
+                select(Order.id)
+                .where(Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES)))
+                .limit(1)
+            )
+        ).first()
+        return row is not None
+
+    def _build_market_state_with_depth(self, *, now: datetime, depth: int = 50) -> MarketState:
+        snap = self.health.snapshot(now)
+        return MarketState(
+            feed_live=bool(snap["live"]),
+            book=self.book.top(),
+            asks=self.book.asks(depth) if self.book.initialized else [],
+            bids=self.book.bids(depth) if self.book.initialized else [],
+            rules=self.rules,
+            now=now,
+        )
+
+    async def _sync_strategy_and_extractor(
+        self,
+        db: AsyncSession,
+        bot: Bot,
+        *,
+        expected_slippage_bps: Decimal,
+        force: bool = False,
+    ) -> None:
+        if bot.active_config_id is None:
+            raise ValueError(f"bot {bot.id} has no active_config_id")
+        if not force and self._config_id == bot.active_config_id and self._strategy is not None:
+            return
+        cfg = await db.get(BotConfig, bot.active_config_id)
+        if cfg is None:
+            raise ValueError(f"BotConfig {bot.active_config_id} not found")
+        strat_row = await db.get(Strategy, bot.strategy_id)
+        self.strategy_code = strat_row.code if strat_row is not None else "ema_scalper"
+
+        spec = get_strategy(self.strategy_code)
+        params = EmaScalperParams.model_validate(cfg.strategy_params or {})
+        trade_settings = TradeSettings(
+            take_profit_pct=cfg.take_profit_pct,
+            stop_loss_pct=cfg.stop_loss_pct,
+            max_spread_bps=cfg.max_spread_bps,
+            expected_slippage_bps=expected_slippage_bps,
+            fees=self.fees,
+            max_hold=(
+                timedelta(minutes=cfg.max_hold_minutes)
+                if cfg.max_hold_minutes is not None
+                else None
+            ),
+        )
+        self._strategy = spec.create(cfg.strategy_params or {}, trade_settings)
+        feat_cfg = params.feature_config()
+        need_rebuild = (
+            self._extractor is None
+            or self._candle_interval != cfg.candle_interval
+            or self._feature_cfg != feat_cfg
+        )
+        prev_bars = self._extractor.bars if self._extractor is not None else 0
+        if need_rebuild:
+            self._extractor = OnlineFeatureExtractor(self.symbol, feat_cfg)
+            if prev_bars > 0:
+                recent = await store.latest_candles(
+                    db,
+                    get_settings().md_exchange,
+                    self.symbol,
+                    cfg.candle_interval,
+                    max(180, self._extractor.warmup_bars + 20),
+                )
+                for c in recent:
+                    self._last_ml_vec = self._extractor.step(c)
+        self._feature_cfg = feat_cfg
+        self._candle_interval = cfg.candle_interval
+        self._entry_liquidity = params.entry_liquidity
+        self._maker_entry_ttl_bars = params.maker_entry_ttl_bars
+        self._limits = RiskLimits.from_bot_config(cfg)
+        self._config_id = cfg.id
+
+    async def _refresh_predictor(self, db: AsyncSession) -> None:
+        if self._pinned_predictor:
+            return
+        try:
+            active = await load_active_model(db, get_settings().ml_default_model_name)
+            self._predictor = active[1] if active is not None else None
+        except Exception as exc:
+            log.warning("runner_load_active_model_failed", mode=self.mode.value, error=repr(exc))
+            self._predictor = None

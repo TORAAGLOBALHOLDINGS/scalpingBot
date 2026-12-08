@@ -17,9 +17,43 @@ def test_live_trading_rejected_outside_production(env: AppEnv) -> None:
         Settings(_env_file=None, app_env=env, live_trading_enabled=True)  # type: ignore[call-arg]
 
 
-def test_production_rejects_placeholder_secrets() -> None:
+@pytest.mark.parametrize("env", [AppEnv.PRODUCTION, AppEnv.SANDBOX, AppEnv.PAPER])
+def test_non_local_envs_reject_placeholder_secrets(env: AppEnv) -> None:
     with pytest.raises(ValidationError, match="strong secret"):
-        Settings(_env_file=None, app_env=AppEnv.PRODUCTION, cookie_secure=True)  # type: ignore[call-arg]
+        Settings(_env_file=None, app_env=env, cookie_secure=True)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("env", [AppEnv.PRODUCTION, AppEnv.SANDBOX, AppEnv.PAPER])
+def test_non_local_envs_reject_non_b64_master_key_and_insecure_cookies(env: AppEnv) -> None:
+    with pytest.raises(ValidationError, match="cookie_secure"):
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            app_env=env,
+            jwt_secret=STRONG,
+            credentials_master_key=B64_KEY,
+            cookie_secure=False,
+        )
+    with pytest.raises(ValidationError, match="base64"):
+        Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            app_env=env,
+            jwt_secret=STRONG,
+            credentials_master_key=STRONG,
+            cookie_secure=True,
+        )
+
+
+def test_sandbox_and_paper_with_strong_secrets_succeed() -> None:
+    for env in (AppEnv.SANDBOX, AppEnv.PAPER):
+        s = Settings(  # type: ignore[call-arg]
+            _env_file=None,
+            app_env=env,
+            jwt_secret=STRONG,
+            credentials_master_key=B64_KEY,
+            cookie_secure=True,
+        )
+        assert s.allows_dev_secrets is False
+        assert s.live_trading_enabled is False
 
 
 def test_production_requires_smtp() -> None:

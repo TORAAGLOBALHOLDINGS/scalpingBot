@@ -2,8 +2,8 @@
 FROM node:22-bookworm-slim AS deps
 RUN corepack enable
 WORKDIR /app
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml* ./
-RUN pnpm install --frozen-lockfile || pnpm install
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
 
 FROM node:22-bookworm-slim AS builder
 RUN corepack enable

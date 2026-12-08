@@ -211,4 +211,115 @@ describe("AIInsightsPage admin retrain & metrics visualization", () => {
     expect(inspector).toHaveTextContent("atr_pct");
     expect(inspector).toHaveTextContent("27.06%");
   });
+
+  it("polls 202 Accepted background retrain jobs via GET /api/ai/jobs/{job_id} until completed", async () => {
+    const user = userEvent.setup();
+    let models: Array<typeof TRAINED_MODEL_V2> = [];
+    let jobPolls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.endsWith("/api/ai/retrain") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              job_id: "job-123",
+              status: "pending",
+              error: null,
+              model_version: null,
+              created_at: "2026-12-08T00:00:00Z",
+              started_at: null,
+              finished_at: null,
+            }),
+            { status: 202 }
+          );
+        }
+        if (url.endsWith("/api/ai/jobs/job-123")) {
+          jobPolls += 1;
+          models = [TRAINED_MODEL_V2];
+          return new Response(
+            JSON.stringify({
+              job_id: "job-123",
+              status: "completed",
+              error: null,
+              model_version: TRAINED_MODEL_V2,
+              created_at: "2026-12-08T00:00:00Z",
+              started_at: "2026-12-08T00:00:01Z",
+              finished_at: "2026-12-08T00:00:03Z",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/ai/model-status")) {
+          return new Response(
+            JSON.stringify({
+              role_note: "Decision-support filter only",
+              active_model: models[0] ?? null,
+              latest_version: models[0] ?? null,
+              market_regime: {
+                symbol: "BTC/USD",
+                data_available: true,
+                trend: "uptrend",
+                volatility_regime: "normal",
+                atr_pct: 0.08,
+                realized_vol_1h: 0.42,
+                rsi_14: 58.2,
+                latest_model_confidence: "0.34",
+                as_of: "2026-12-08T00:00:03Z",
+              },
+              recent_prediction_stats: {
+                total_predictions: 0,
+                realized_count: 0,
+                recent_accuracy: null,
+                passed_precision: null,
+                empirical_win_rate: null,
+                brier_score: null,
+                mean_probability: null,
+              },
+              risk_warnings: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/ai/predictions")) {
+          return new Response(
+            JSON.stringify({
+              items: [],
+              stats: {
+                total_predictions: 0,
+                realized_count: 0,
+                recent_accuracy: null,
+                passed_precision: null,
+                empirical_win_rate: null,
+                brier_score: null,
+                mean_probability: null,
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/ai/models")) {
+          return new Response(JSON.stringify(models), { status: 200 });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      })
+    );
+
+    render(<AIInsightsPage />);
+
+    const trainBtn = await screen.findByTestId("train-model-btn");
+    await user.click(trainBtn);
+
+    await waitFor(
+      () => {
+        expect(jobPolls).toBeGreaterThanOrEqual(1);
+        expect(
+          screen.getByText(/Trained btc_scalper_meta v2 \(ACTIVE · Test ROC-AUC 0\.5695\)/i)
+        ).toBeInTheDocument();
+      },
+      { timeout: 4000 }
+    );
+  });
 });

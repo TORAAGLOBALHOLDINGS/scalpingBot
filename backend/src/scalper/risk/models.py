@@ -88,6 +88,7 @@ class OrderIntent:
     quantity: Decimal
     price_ref: Decimal
     order_type: OrderType = OrderType.MARKET
+    post_only: bool = False
     signal_present: bool = True
     ai_probability: Decimal | None = None
     ai_model_available: bool = False

@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 JWT_TTL_SECONDS = 120
+JWT_NBF_LEEWAY_SECONDS = 5
 
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 # ECDSA keys: "organizations/{org}/apiKeys/{key}"; Ed25519 keys: bare key id (UUID).
@@ -44,11 +45,12 @@ class CoinbaseSigner:
 
     def _token(self, payload_extra: dict[str, str], now: int | None) -> str:
         issued = int(time.time()) if now is None else now
+        nbf = max(0, issued - JWT_NBF_LEEWAY_SECONDS) if now is None else issued
         payload: dict[str, object] = {
             "sub": self.key_name,
             "iss": "cdp",
-            "nbf": issued,
-            "exp": issued + JWT_TTL_SECONDS,
+            "nbf": nbf,
+            "exp": nbf + JWT_TTL_SECONDS,
             **payload_extra,
         }
         headers = {"kid": self.key_name, "nonce": secrets.token_hex(16), "typ": "JWT"}

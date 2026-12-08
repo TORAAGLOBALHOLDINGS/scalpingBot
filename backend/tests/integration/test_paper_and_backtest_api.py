@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import select
 
 from scalper.accounting.fees import FeeModel
+from scalper.backtest.service import process_backtest_run
 from scalper.db.models import Bot, Order, OrderEvent, Position
 from scalper.domain.enums import (
     BotStatus,
@@ -554,7 +555,18 @@ async def test_backtests_api_execution_persistence_and_isolation(api: ApiHarness
     )
     assert too_short.status_code == 422
 
-    # Full window with low-fee tier executes, persists trades, and marks hypothetical=True
+    # >90-day range rejected upfront -> 422 range_too_large
+    too_wide = await api.client.post(
+        "/api/backtests",
+        json={
+            "data_start": bars[0].open_time.isoformat(),
+            "data_end": (bars[0].open_time + timedelta(days=95)).isoformat(),
+        },
+    )
+    assert too_wide.status_code == 422
+    assert too_wide.json()["error"]["code"] == "range_too_large"
+
+    # Full window enqueues async worker job (202 Accepted), keeping /health/live non-blocking!
     r = await api.client.post(
         "/api/backtests",
         json={
@@ -571,9 +583,19 @@ async def test_backtests_api_execution_persistence_and_isolation(api: ApiHarness
             "stop_loss_pct": "0.20",
         },
     )
-    assert r.status_code == 201, r.text
-    bt = r.json()
-    run_id = bt["id"]
+    assert r.status_code == 202, r.text
+    queued = r.json()
+    run_id = queued["id"]
+    assert queued["status"] == "pending"
+    assert queued["hypothetical"] is True
+
+    # /health/live responds cleanly while job is queued/processed by worker
+    assert (await api.client.get("/health/live")).status_code == 200
+    await process_backtest_run(api.session, uuid.UUID(run_id))
+
+    fetched = await api.client.get(f"/api/backtests/{run_id}")
+    assert fetched.status_code == 200
+    bt = fetched.json()
     assert bt["hypothetical"] is True
     assert "HYPOTHETICAL" in bt["disclaimer"]
     assert bt["status"] == "completed"
@@ -582,9 +604,6 @@ async def test_backtests_api_execution_persistence_and_isolation(api: ApiHarness
 
     listed = (await api.client.get("/api/backtests")).json()
     assert len(listed) == 1 and listed[0]["id"] == run_id
-
-    fetched = await api.client.get(f"/api/backtests/{run_id}")
-    assert fetched.status_code == 200 and len(fetched.json()["trades"]) == len(bt["trades"])
 
     # Another user gets 404 on quant's backtest
     api.client.cookies.clear()

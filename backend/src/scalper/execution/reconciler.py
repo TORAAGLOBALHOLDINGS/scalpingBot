@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from scalper.core.logging import get_logger
 from scalper.core.metrics import RECONCILIATION_RUNS
 from scalper.core.money import quantize_db
+from scalper.core.notifications import NotificationDispatcher, NotificationEvent
 from scalper.db.models import (
     Bot,
     ExchangeBalanceSnapshot,
@@ -211,7 +212,7 @@ class ExchangeReconciler:
                 balance_drift_halted=False,
             )
 
-        bal_view = self._extract_and_snapshot_balances(db, raw_balances, current)
+        bal_view = await self._extract_and_snapshot_balances(db, raw_balances, current)
         halted, drift_msg = await self._check_base_position_drift(db, bal_view)
         await db.commit()
         RECONCILIATION_RUNS.labels("true", "true" if halted else "false").inc()
@@ -223,7 +224,7 @@ class ExchangeReconciler:
             drift_message=drift_msg,
         )
 
-    def _extract_and_snapshot_balances(
+    async def _extract_and_snapshot_balances(
         self,
         db: AsyncSession,
         balances: list[Balance],
@@ -237,17 +238,30 @@ class ExchangeReconciler:
             (self.rules.quote_asset.upper(), q),
             (self.rules.base_asset.upper(), b),
         ):
-            avail = item.available if item is not None else Decimal(0)
-            hold = item.hold if item is not None else Decimal(0)
-            db.add(
-                ExchangeBalanceSnapshot(
-                    exchange_account_id=self.exchange_account_id,
-                    fetched_at=fetched_at,
-                    asset=asset_name,
-                    available=quantize_db(avail),
-                    hold=quantize_db(hold),
+            avail = quantize_db(item.available if item is not None else Decimal(0))
+            hold = quantize_db(item.hold if item is not None else Decimal(0))
+            existing = (
+                await db.execute(
+                    select(ExchangeBalanceSnapshot).where(
+                        ExchangeBalanceSnapshot.exchange_account_id == self.exchange_account_id,
+                        ExchangeBalanceSnapshot.fetched_at == fetched_at,
+                        ExchangeBalanceSnapshot.asset == asset_name,
+                    )
                 )
-            )
+            ).scalar_one_or_none()
+            if existing is not None:
+                existing.available = avail
+                existing.hold = hold
+            else:
+                db.add(
+                    ExchangeBalanceSnapshot(
+                        exchange_account_id=self.exchange_account_id,
+                        fetched_at=fetched_at,
+                        asset=asset_name,
+                        available=avail,
+                        hold=hold,
+                    )
+                )
 
         return ExchangeBalanceView(
             available_quote=q.available if q is not None else Decimal(0),
@@ -303,5 +317,19 @@ class ExchangeReconciler:
         if bot is not None and bot.mode is TradingMode.LIVE:
             bot.status = BotStatus.HALTED
             bot.status_reason = msg[:255]
+        await NotificationDispatcher().notify_user(
+            db,
+            user_id=self.user_id,
+            event=NotificationEvent(
+                event_type="balance_drift_halt",
+                title="Live bot halted due to Coinbase balance drift",
+                message=msg,
+                bot_id=self.bot_id,
+                details={
+                    "exchange_base_total": str(bal_view.total_base),
+                    "ledger_open_base": str(expected_dec),
+                },
+            ),
+        )
         log.error("live_balance_drift_halt", bot_id=str(self.bot_id), detail=msg)
         return True, msg

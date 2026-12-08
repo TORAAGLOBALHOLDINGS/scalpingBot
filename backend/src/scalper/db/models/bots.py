@@ -50,6 +50,10 @@ class Bot(UUIDPk, Timestamps, Base):
             "mode = 'paper' OR exchange_account_id IS NOT NULL",
             name="exchange_required_for_non_paper",
         ),
+        CheckConstraint(
+            "peak_equity_quote IS NULL OR peak_equity_quote >= 0",
+            name="peak_equity_nonneg",
+        ),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -78,6 +82,7 @@ class Bot(UUIDPk, Timestamps, Base):
     )
     live_confirmed_at: Mapped[datetime | None]
     live_confirmed_ip: Mapped[str | None] = mapped_column(String(45))
+    peak_equity_quote: Mapped[Decimal | None]
     started_at: Mapped[datetime | None]
     stopped_at: Mapped[datetime | None]
 

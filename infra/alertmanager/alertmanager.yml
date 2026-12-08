@@ -1,0 +1,33 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: scalper-ops-default
+  group_by: ["alertname", "severity"]
+  group_wait: 10s
+  group_interval: 2m
+  repeat_interval: 1h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: scalper-ops-critical
+      group_wait: 5s
+      repeat_interval: 30m
+
+inhibit_rules:
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal: ["alertname"]
+
+receivers:
+  - name: scalper-ops-default
+    webhook_configs:
+      - url: "http://api:8000/health/live"
+        send_resolved: true
+
+  - name: scalper-ops-critical
+    webhook_configs:
+      - url: "http://api:8000/health/live"
+        send_resolved: true

@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from scalper.accounting.fees import FeeModel, Liquidity, round_trip_cost
 from scalper.core.config import Settings
 from scalper.core.errors import AppError
 from scalper.core.money import plain, quantize_db
@@ -37,11 +38,13 @@ from scalper.db.models import (
     BotConfig,
     ExchangeAccount,
     ExchangeBalanceSnapshot,
+    ModelVersion,
     Order,
 )
 from scalper.domain.enums import (
     ExchangeAccountStatus,
     ExchangeEnvironment,
+    ModelStatus,
     TradingMode,
 )
 from scalper.exchanges.base import (
@@ -56,6 +59,7 @@ from scalper.exchanges.service import FIELD_KEY, FIELD_SECRET
 from scalper.execution.state_machine import UNRESOLVED_STATES
 from scalper.risk import kill_switch as ks
 from scalper.security.crypto import KeyRing
+from scalper.strategies.ema_scalper import EmaScalperParams
 
 LIVE_CONFIRMATION_PHRASE = "I UNDERSTAND LIVE TRADING RISKS"
 MIN_PREFLIGHT_QUOTE_USD = Decimal("10")
@@ -241,6 +245,41 @@ async def run_preflight(
             )
         )
         checks.append(PreflightCheck("risk_config", sane, msg))
+        if cfg.use_ai_filter:
+            active_mv = (
+                await db.execute(
+                    select(ModelVersion).where(
+                        ModelVersion.name == settings.ml_default_model_name,
+                        ModelVersion.status == ModelStatus.ACTIVE,
+                    )
+                )
+            ).scalar_one_or_none()
+            if active_mv is None:
+                checks.append(
+                    PreflightCheck(
+                        "ai_model_ready",
+                        False,
+                        "use_ai_filter=true requires an active promoted ML model",
+                    )
+                )
+            else:
+                mv_interval = str((active_mv.label_spec or {}).get("candle_interval", "1m"))
+                aligned = mv_interval == cfg.candle_interval
+                checks.append(
+                    PreflightCheck(
+                        "ai_model_ready",
+                        aligned,
+                        (
+                            f"Active model {active_mv.name} v{active_mv.version} "
+                            f"({mv_interval}) aligned"
+                        )
+                        if aligned
+                        else (
+                            f"Active model v{active_mv.version} trained on {mv_interval} candles "
+                            f"does not match bot candle_interval={cfg.candle_interval}"
+                        ),
+                    )
+                )
 
     # 5. Exchange account + decryption
     if bot.exchange_account_id is None:
@@ -376,6 +415,42 @@ async def run_preflight(
             acct.fee_tier = fee_tier.as_json()
         except ExchangeError:
             fee_tier = None
+
+        if cfg is not None and fee_tier is not None:
+            params = EmaScalperParams.model_validate(cfg.strategy_params or {})
+            if params.stop_mode == "pct":
+                fees = FeeModel(fee_tier.maker_rate, fee_tier.taker_rate)
+                entry_liq = (
+                    Liquidity.MAKER if params.entry_liquidity == "maker" else Liquidity.TAKER
+                )
+                rt = round_trip_cost(
+                    fees,
+                    spread_bps=Decimal("1"),
+                    slippage_bps=Decimal("2"),
+                    entry=entry_liq,
+                    exit_=Liquidity.TAKER,
+                )
+                edge_mult = Decimal(str(params.min_edge_multiple))
+                required_tp_pct = rt.total * Decimal(100) * edge_mult
+                required_disp = required_tp_pct.quantize(Decimal("0.01"))
+                viable = cfg.take_profit_pct >= required_tp_pct
+                tier_label = fee_tier.tier_name or "exchange fee tier"
+                checks.append(
+                    PreflightCheck(
+                        "fee_edge_viability",
+                        viable,
+                        (
+                            f"TP {plain(cfg.take_profit_pct)}% >= required {plain(required_disp)}% "
+                            f"({plain(edge_mult)}x round-trip cost on {tier_label})"
+                        )
+                        if viable
+                        else (
+                            f"TP {plain(cfg.take_profit_pct)}% is below minimum viable "
+                            f"{plain(required_disp)}% ({plain(edge_mult)}x round-trip "
+                            f"cost on {tier_label}); cost gate would block 100% of entries"
+                        ),
+                    )
+                )
 
         await db.commit()
     finally:

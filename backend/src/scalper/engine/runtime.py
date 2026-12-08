@@ -18,6 +18,7 @@ from scalper.core.db import dispose_engine, get_sessionmaker
 from scalper.core.logging import configure_logging, get_logger
 from scalper.core.redis import close_redis, get_redis
 from scalper.domain.enums import ExchangeEnvironment
+from scalper.engine.lease import RedisLeaseStore, SymbolLeaseManager
 from scalper.exchanges.base import ProductRules
 from scalper.exchanges.registry import get_spec
 from scalper.exchanges.rules import default_product_rules
@@ -53,9 +54,12 @@ async def run_engine(settings: Settings, stop: asyncio.Event) -> None:
     writer = BatchWriter(sessions, spec.id)
     publisher = RedisPublisher(get_redis())
 
-    # Startup: make sure recent history exists before going live (strategies need warm-up).
-    if settings.md_startup_backfill_hours:
+    async def _startup_backfill() -> None:
+        if not settings.md_startup_backfill_hours:
+            return
         for symbol in settings.md_symbols:
+            if stop.is_set():
+                break
             try:
                 n = await backfiller.detect_and_repair(
                     symbol, timedelta(hours=settings.md_startup_backfill_hours)
@@ -80,6 +84,11 @@ async def run_engine(settings: Settings, stop: asyncio.Event) -> None:
     finally:
         await catalog.close()
 
+    lease_mgr = SymbolLeaseManager(
+        RedisLeaseStore(get_redis()),
+        ttl_ms=settings.engine_lease_ttl_ms,
+        fail_open_on_error=not settings.engine_require_lease,
+    )
     services: list[MarketDataService] = []
     supervisors: list[BotSupervisor] = []
     for symbol in settings.md_symbols:
@@ -93,11 +102,13 @@ async def run_engine(settings: Settings, stop: asyncio.Event) -> None:
             book=svc.book,
             health=svc.health,
             rules=rules_by_symbol[symbol],
+            lease_manager=lease_mgr,
         )
         svc.listener = sup
         services.append(svc)
         supervisors.append(sup)
 
+    backfill_task = asyncio.create_task(_startup_backfill(), name="md-startup-backfill")
     tasks = [
         asyncio.create_task(writer.run(stop), name="md-writer"),
         asyncio.create_task(_engine_heartbeat(stop), name="engine-heartbeat"),
@@ -114,7 +125,8 @@ async def run_engine(settings: Settings, stop: asyncio.Event) -> None:
                 raise t.exception()  # type: ignore[misc]
     finally:
         stop.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        backfill_task.cancel()
+        await asyncio.gather(*tasks, backfill_task, return_exceptions=True)
         await adapter.close()
 
 

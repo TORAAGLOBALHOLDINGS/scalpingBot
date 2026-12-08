@@ -9,6 +9,7 @@ image ships it) market-data tables become hypertables with compression and
 retention policies. Without it they remain ordinary indexed tables, which is
 functionally correct but slower at scale.
 """
+
 from collections.abc import Sequence
 
 from alembic import op

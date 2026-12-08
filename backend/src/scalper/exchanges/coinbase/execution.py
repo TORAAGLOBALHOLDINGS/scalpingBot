@@ -159,7 +159,7 @@ class CoinbaseExecutionAdapter:
             "product_id": to_exchange_symbol(req.symbol),
             "side": "BUY" if req.side is Side.BUY else "SELL",
             "order_configuration": build_order_configuration(
-                req, self.rules, post_only=self._post_only_limits
+                req, self.rules, post_only=req.post_only or self._post_only_limits
             ),
         }
         data = await self._client.post("/orders/preview", body)
@@ -189,7 +189,7 @@ class CoinbaseExecutionAdapter:
             "product_id": to_exchange_symbol(req.symbol),
             "side": "BUY" if req.side is Side.BUY else "SELL",
             "order_configuration": build_order_configuration(
-                req, self.rules, post_only=self._post_only_limits
+                req, self.rules, post_only=req.post_only or self._post_only_limits
             ),
         }
         data = await self._client.post("/orders", body)
@@ -285,19 +285,29 @@ class CoinbaseExecutionAdapter:
                 order_obj = None
 
         if order_obj is None:
-            resp = await self._client.get(
-                "/orders/historical/batch",
-                {
+            cursor: str | None = None
+            for _ in range(10):
+                params: dict[str, Any] = {
                     "product_ids": self.rules.exchange_symbol,
                     "limit": 100,
-                },
-            )
-            for candidate in resp.get("orders") or []:
-                if str(candidate.get("client_order_id") or "") == client_order_id:
-                    order_obj = candidate
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                resp = await self._client.get("/orders/historical/batch", params)
+                for candidate in resp.get("orders") or []:
+                    if str(candidate.get("client_order_id") or "") == client_order_id:
+                        order_obj = candidate
+                        break
+                    if (
+                        exchange_order_id
+                        and str(candidate.get("order_id") or "") == exchange_order_id
+                    ):
+                        order_obj = candidate
+                        break
+                if order_obj is not None:
                     break
-                if exchange_order_id and str(candidate.get("order_id") or "") == exchange_order_id:
-                    order_obj = candidate
+                cursor = resp.get("cursor") or None
+                if not cursor or not resp.get("has_next", True):
                     break
 
         if order_obj is None:
@@ -399,8 +409,23 @@ class SandboxPreviewExecutionAdapter:
         if existing is not None:
             return existing
         # Validate against Coinbase preview first; raises ExchangeRejected / ExchangeUnavailable
-        # before any simulated fill can occur.
-        await self.previewer.preview_order(req)
+        # before any simulated fill can occur. On SELL exits, because SANDBOX mode never purchased
+        # real base asset on Coinbase, allow simulated PaperExchange exit when Coinbase rejects
+        # solely due to real-account base balance (PREVIEW_INSUFFICIENT_FUND).
+        try:
+            await self.previewer.preview_order(req)
+        except ExchangeRejected as exc:
+            msg_upper = str(exc).upper()
+            if req.side is Side.SELL and (
+                "INSUFFICIENT_FUND" in msg_upper or "INSUFFICIENT FUNDS" in msg_upper
+            ):
+                log.debug(
+                    "sandbox_sell_preview_virtual_base_bypass",
+                    client_order_id=req.client_order_id,
+                    detail=str(exc)[:200],
+                )
+            else:
+                raise
         return await self.paper.submit_order(req)
 
     async def cancel_order(

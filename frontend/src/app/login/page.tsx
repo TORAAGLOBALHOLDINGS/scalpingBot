@@ -121,17 +121,16 @@ export default function LoginPage() {
               {showMfa ? (
                 <div className="space-y-1.5">
                   <label htmlFor="totp" className="text-xs font-medium text-slate-300">
-                    6-Digit Authenticator Code (TOTP)
+                    6-Digit Authenticator Code or Recovery Code (XXXX-XXXX)
                   </label>
                   <Input
                     id="totp"
                     type="text"
-                    inputMode="numeric"
-                    pattern="\d{6}"
-                    maxLength={6}
+                    pattern="(\d{6}|[A-Za-z0-9]{4}-?[A-Za-z0-9]{4})"
+                    maxLength={9}
                     value={totpCode}
                     onChange={(e) => setTotpCode(e.target.value)}
-                    placeholder="123456"
+                    placeholder="123456 or A1B2-C3D4"
                     className="font-mono tracking-widest"
                   />
                 </div>
@@ -141,7 +140,7 @@ export default function LoginPage() {
                   onClick={() => setShowMfa(true)}
                   className="text-xs text-slate-400 hover:text-slate-200"
                 >
-                  Have 2FA enabled? Enter TOTP code
+                  Have 2FA enabled? Enter TOTP or recovery code
                 </button>
               )}
 

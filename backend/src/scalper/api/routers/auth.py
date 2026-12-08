@@ -21,6 +21,7 @@ from scalper.api.deps import (
     Mailer,
     ReqCtx,
     SettingsDep,
+    VerifiedUser,
     enforce_limit,
 )
 from scalper.api.schemas.auth import (
@@ -29,6 +30,8 @@ from scalper.api.schemas.auth import (
     MessageResponse,
     MfaCodeRequest,
     MfaDisableRequest,
+    MfaEnableResponse,
+    MfaRegenerateRequest,
     MfaSetupResponse,
     RegisterRequest,
     ResetPasswordRequest,
@@ -166,24 +169,35 @@ async def reset_password(
 
 
 @router.post("/mfa/setup", response_model=MfaSetupResponse)
-async def mfa_setup(user: CurrentUser, svc: Service, limiter: Limiter) -> MfaSetupResponse:
+async def mfa_setup(user: VerifiedUser, svc: Service, limiter: Limiter) -> MfaSetupResponse:
     await enforce_limit(limiter, rl.MFA_USER, str(user.id))
     secret, uri = await svc.mfa_setup(user)
     return MfaSetupResponse(secret=secret, otpauth_uri=uri)
 
 
-@router.post("/mfa/enable", response_model=MessageResponse)
+@router.post("/mfa/enable", response_model=MfaEnableResponse)
 async def mfa_enable(
-    body: MfaCodeRequest, user: CurrentUser, svc: Service, limiter: Limiter
-) -> MessageResponse:
+    body: MfaCodeRequest, user: VerifiedUser, svc: Service, limiter: Limiter
+) -> MfaEnableResponse:
     await enforce_limit(limiter, rl.MFA_USER, str(user.id))
-    await svc.mfa_enable(user, body.code)
-    return MessageResponse(message="MFA enabled")
+    recovery_codes = await svc.mfa_enable(user, body.code)
+    return MfaEnableResponse(message="MFA enabled", recovery_codes=recovery_codes)
+
+
+@router.post("/mfa/recovery-codes", response_model=MfaEnableResponse)
+async def mfa_regenerate_recovery_codes(
+    body: MfaRegenerateRequest, user: VerifiedUser, svc: Service, limiter: Limiter
+) -> MfaEnableResponse:
+    await enforce_limit(limiter, rl.MFA_USER, str(user.id))
+    recovery_codes = await svc.mfa_regenerate_recovery_codes(user, body.password, body.code)
+    return MfaEnableResponse(
+        message="MFA recovery codes regenerated", recovery_codes=recovery_codes
+    )
 
 
 @router.post("/mfa/disable", response_model=MessageResponse)
 async def mfa_disable(
-    body: MfaDisableRequest, user: CurrentUser, svc: Service, limiter: Limiter
+    body: MfaDisableRequest, user: VerifiedUser, svc: Service, limiter: Limiter
 ) -> MessageResponse:
     await enforce_limit(limiter, rl.MFA_USER, str(user.id))
     await svc.mfa_disable(user, body.password, body.code)

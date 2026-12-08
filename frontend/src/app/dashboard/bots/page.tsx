@@ -10,6 +10,7 @@ import {
   XCircle,
 } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
+import { EquityCurveChart } from "@/components/equity-curve-chart";
 import { ErrorBanner, HypotheticalBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -307,7 +308,7 @@ export default function BotsAndBacktestPage() {
     setStatusMsg(null);
     setBusy(true);
     try {
-      const run = await apiFetch<BacktestDetail>("/api/backtests", {
+      let run = await apiFetch<BacktestDetail>("/api/backtests", {
         method: "POST",
         body: JSON.stringify({
           symbol: "BTC/USD",
@@ -334,11 +335,28 @@ export default function BotsAndBacktestPage() {
           max_trades_per_day: Number(maxTradesPerDay),
         }),
       });
+      for (
+        let poll = 0;
+        (run.status === "pending" || run.status === "running") && poll < 180;
+        poll += 1
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        run = await apiFetch<BacktestDetail>(`/api/backtests/${run.id}`);
+      }
+      if (run.status === "failed") {
+        throw new Error(run.error || "Backtest worker job failed.");
+      }
       setActiveBacktest(run);
-      setBacktests((prev) => [run, ...prev]);
+      setBacktests((prev) => [run, ...prev.filter((item) => item.id !== run.id)]);
       setStatusMsg("Completed chronological net-after-cost backtest (HYPOTHETICAL).");
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Backtest execution failed.");
+      setError(
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "Backtest execution failed."
+      );
     } finally {
       setBusy(false);
     }
@@ -346,6 +364,42 @@ export default function BotsAndBacktestPage() {
 
   const isRunning = botDetail?.status === "running" || botDetail?.status === "starting";
   const phraseMatches = confirmPhrase.trim() === LIVE_CONFIRMATION_PHRASE && ackLossRisk;
+
+  // Live round-trip cost & minimum viable TP% calculator (min_edge_multiple = 1.5x)
+  const selectedAccount = accounts.find((a) => a.id === exchangeAccountId) ?? null;
+  const activeFeeTier = selectedAccount?.fee_tier ?? preflight?.fee_tier ?? null;
+  const estMakerRate = activeFeeTier
+    ? Number(activeFeeTier.maker_rate)
+    : mode === "paper"
+      ? Number(btMakerFee || 0.004)
+      : 0.006;
+  const estTakerRate = activeFeeTier
+    ? Number(activeFeeTier.taker_rate)
+    : mode === "paper"
+      ? Number(btTakerFee || 0.006)
+      : 0.012;
+  const estTierLabel = activeFeeTier?.tier_name
+    ? `${activeFeeTier.tier_name} (${(estMakerRate * 100).toFixed(2)}% / ${(estTakerRate * 100).toFixed(2)}%)`
+    : mode === "paper"
+      ? `Paper / Backtest Assumption (${(estMakerRate * 100).toFixed(2)}% / ${(estTakerRate * 100).toFixed(2)}%)`
+      : "Coinbase Retail Entry Tier (0.60% / 1.20%)";
+  const entryRatePct = (entryLiquidity === "maker" ? estMakerRate : estTakerRate) * 100;
+  const exitRatePct = estTakerRate * 100;
+  const frictionPct = 0.03; // 1 bps spread + 2 bps exit slippage
+  const roundTripCostPct = entryRatePct + exitRatePct + frictionPct;
+  const minViableTpPct = roundTripCostPct * 1.5;
+  const currentTpNum = Number(tpPct) || 0;
+  const isTpViable = currentTpNum >= minViableTpPct - 1e-6;
+
+  const applyViableTargetPreset = () => {
+    const recommendedTp = Math.max(0.3, Math.ceil((minViableTpPct + 0.05) * 20) / 20);
+    const recommendedSl = Math.max(0.2, Math.round(recommendedTp * 0.58 * 20) / 20);
+    if (recommendedTp >= 1.0) {
+      setCandleInterval("5m");
+    }
+    setTpPct(recommendedTp.toFixed(2));
+    setSlPct(recommendedSl.toFixed(2));
+  };
 
   return (
     <div className="space-y-6">
@@ -669,6 +723,40 @@ export default function BotsAndBacktestPage() {
               </div>
             </div>
 
+            <div
+              data-testid="fee-viability-banner"
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3.5 text-xs ${
+                isTpViable
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+              }`}
+            >
+              <div className="space-y-1">
+                <div className="font-semibold">
+                  Fee-Tier Cost Viability ({estTierLabel})
+                </div>
+                <div className="font-mono text-[11px] opacity-90">
+                  Est. Round-Trip Cost: <strong>{roundTripCostPct.toFixed(2)}%</strong> · Min Viable
+                  TP (1.5x): <strong>{minViableTpPct.toFixed(2)}%</strong> · Configured TP:{" "}
+                  <strong>{currentTpNum.toFixed(2)}%</strong>{" "}
+                  {isTpViable
+                    ? "— Viable net-positive edge target."
+                    : "— Below 1.5x round-trip cost; strategy cost gate & preflight will block entries."}
+                </div>
+              </div>
+              {!isTpViable && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-testid="apply-viable-tp-btn"
+                  onClick={applyViableTargetPreset}
+                >
+                  Apply Viable Target ({Math.max(0.3, Math.ceil((minViableTpPct + 0.05) * 20) / 20).toFixed(2)}% TP)
+                </Button>
+              )}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-border bg-elevated/50 p-3.5">
               <label className="flex items-center gap-2.5 text-xs text-slate-200">
                 <input
@@ -987,27 +1075,38 @@ export default function BotsAndBacktestPage() {
                 <Badge variant="amber">HYPOTHETICAL</Badge>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 font-mono text-xs sm:grid-cols-4 lg:grid-cols-7">
+              <div className="grid grid-cols-2 gap-3 font-mono text-xs sm:grid-cols-4 lg:grid-cols-8">
                 <div>
                   <div className="text-[11px] text-slate-400">Trades</div>
                   <div className="text-sm font-bold text-white">
-                    {String(activeBacktest.metrics.total_trades ?? 0)}
+                    {String(
+                      activeBacktest.metrics.trade_count ??
+                        activeBacktest.metrics.total_trades ??
+                        0
+                    )}
                   </div>
                 </div>
                 <div>
                   <div className="text-[11px] text-slate-400">Net P&amp;L</div>
                   <div
                     className={`text-sm font-bold ${pnlColorClass(
-                      activeBacktest.metrics.net_profit as string | undefined
+                      (activeBacktest.metrics.net_pnl ??
+                        activeBacktest.metrics.net_profit) as string | undefined
                     )}`}
                   >
-                    {fmtSignedUsd(activeBacktest.metrics.net_profit as string | undefined)}
+                    {fmtSignedUsd(
+                      (activeBacktest.metrics.net_pnl ??
+                        activeBacktest.metrics.net_profit) as string | undefined
+                    )}
                   </div>
                 </div>
                 <div>
                   <div className="text-[11px] text-slate-400">Gross P&amp;L</div>
                   <div className="text-sm text-slate-200">
-                    {fmtSignedUsd(activeBacktest.metrics.gross_profit as string | undefined)}
+                    {fmtSignedUsd(
+                      (activeBacktest.metrics.gross_pnl ??
+                        activeBacktest.metrics.gross_profit) as string | undefined
+                    )}
                   </div>
                 </div>
                 <div>
@@ -1033,12 +1132,31 @@ export default function BotsAndBacktestPage() {
                   </div>
                 </div>
                 <div>
+                  <div className="text-[11px] text-slate-400">Daily Sharpe</div>
+                  <div className="text-sm text-slate-200">
+                    {activeBacktest.metrics.sharpe_ratio != null
+                      ? Number(activeBacktest.metrics.sharpe_ratio).toFixed(2)
+                      : "—"}
+                  </div>
+                </div>
+                <div>
                   <div className="text-[11px] text-slate-400">Max Drawdown</div>
                   <div className="text-sm text-rose-300">
                     {fmtPct(activeBacktest.metrics.max_drawdown_pct as string | undefined)}
                   </div>
                 </div>
               </div>
+
+              {activeBacktest.equity_curve && activeBacktest.equity_curve.length > 0 && (
+                <EquityCurveChart
+                  title="Hypothetical Backtest Equity Curve (Net of Fees & Slippage)"
+                  points={activeBacktest.equity_curve.map((pt) => ({
+                    label: pt.ts ? pt.ts.slice(0, 16).replace("T", " ") : "",
+                    value: Number(pt.equity || 0),
+                    drawdownPct: Number(pt.drawdown_pct || 0),
+                  }))}
+                />
+              )}
             </div>
           )}
 
@@ -1067,17 +1185,19 @@ export default function BotsAndBacktestPage() {
                         {bt.data_end.slice(0, 10)}
                       </td>
                       <td className="py-2 pr-3 text-right text-slate-200">
-                        {String(bt.metrics.total_trades ?? 0)}
+                        {String(bt.metrics.trade_count ?? bt.metrics.total_trades ?? 0)}
                       </td>
                       <td className="py-2 pr-3 text-right text-slate-400">
                         {fmtUsd(bt.metrics.total_fees as string | undefined)}
                       </td>
                       <td
                         className={`py-2 text-right font-semibold ${pnlColorClass(
-                          bt.metrics.net_profit as string | undefined
+                          (bt.metrics.net_pnl ?? bt.metrics.net_profit) as string | undefined
                         )}`}
                       >
-                        {fmtSignedUsd(bt.metrics.net_profit as string | undefined)}
+                        {fmtSignedUsd(
+                          (bt.metrics.net_pnl ?? bt.metrics.net_profit) as string | undefined
+                        )}
                       </td>
                     </tr>
                   ))}

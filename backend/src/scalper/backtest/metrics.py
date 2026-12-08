@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -179,7 +179,7 @@ def compute_metrics(
         if pt.drawdown_pct > max_dd_pct:
             max_dd_pct = pt.drawdown_pct
 
-    sharpe, sortino = _risk_adjusted_ratios(curve, candle_interval)
+    sharpe, sortino = _risk_adjusted_ratios(curve, starting_equity)
     exposure = (
         quantize_db(Decimal(bars_in_position) / Decimal(evaluated_bars) * Decimal(100))
         if evaluated_bars > 0
@@ -230,22 +230,36 @@ def downsample_curve(curve: list[EquityPoint], max_points: int = 500) -> list[di
 
 
 def _risk_adjusted_ratios(
-    curve: list[EquityPoint], candle_interval: str
+    curve: list[EquityPoint], starting_equity: Decimal
 ) -> tuple[float | None, float | None]:
-    """Statistical ratio math (float allowed here; never touches accounting ledger)."""
-    if len(curve) < 3:
+    """Annualized daily Sharpe & Sortino ratios (``sqrt(365)`` over UTC calendar days).
+
+    Computing bar-to-bar ratios on 1m bars and multiplying by ``sqrt(525600)`` wildly distorts
+    Sharpe when 95%+ of bars are flat. Instead, aggregate the equity curve to end-of-day UTC
+    equity and require at least 3 daily return observations before reporting annualized ratios.
+    """
+    if len(curve) < 3 or starting_equity <= 0:
         return None, None
-    equities = [float(p.equity) for p in curve]
-    rets = [(b - a) / a for a, b in itertools.pairwise(equities) if a > 0]
-    if len(rets) < 2:
+
+    eod_by_day: dict[date, float] = {}
+    for pt in curve:
+        eod_by_day[pt.ts.date()] = float(pt.equity)
+
+    if len(eod_by_day) < 3:
         return None, None
+
+    ordered_equities = [float(starting_equity), *(eod_by_day[d] for d in sorted(eod_by_day))]
+    rets = [(b - a) / a for a, b in itertools.pairwise(ordered_equities) if a > 0]
+    if len(rets) < 3:
+        return None, None
+
     mean = sum(rets) / len(rets)
     var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
     stdev = math.sqrt(var)
-    ann = math.sqrt(BARS_PER_YEAR.get(candle_interval, 365 * 24 * 60))
-    sharpe = (mean / stdev * ann) if stdev > 1e-15 else None
+    ann = math.sqrt(365.0)
+    sharpe = (mean / stdev * ann) if stdev > 1e-12 else None
 
     downside_sq = [min(0.0, r) ** 2 for r in rets]
     down_stdev = math.sqrt(sum(downside_sq) / len(rets))
-    sortino = (mean / down_stdev * ann) if down_stdev > 1e-15 else None
+    sortino = (mean / down_stdev * ann) if down_stdev > 1e-12 else None
     return sharpe, sortino

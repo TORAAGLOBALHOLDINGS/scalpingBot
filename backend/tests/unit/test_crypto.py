@@ -102,9 +102,11 @@ def test_from_settings_accepts_b64_key() -> None:
     assert kr.current_version == 1
 
 
-def test_dev_passphrase_is_derived_outside_production() -> None:
-    s = Settings(_env_file=None, app_env=AppEnv.LOCAL)  # type: ignore[call-arg]
-    KeyRing.from_settings(s)  # placeholder passphrase allowed in dev
+def test_dev_passphrase_is_derived_via_hkdf_in_local_and_test_only() -> None:
+    s_local = Settings(_env_file=None, app_env=AppEnv.LOCAL)  # type: ignore[call-arg]
+    kr = KeyRing.from_settings(s_local)
+    tok = kr.seal_text("u1", "mfa_secret", "TOTPSECRET")
+    assert kr.open_text("u1", "mfa_secret", tok) == "TOTPSECRET"
 
 
 def test_production_requires_real_b64_key() -> None:

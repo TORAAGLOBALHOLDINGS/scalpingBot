@@ -64,6 +64,7 @@ class EmaScalperParams(BaseModel):
     max_book_age_seconds: float = Field(5.0, gt=0, le=60)
     min_edge_multiple: float = Field(1.5, ge=1.0, le=10)
     entry_liquidity: Literal["taker", "maker"] = "taker"
+    maker_entry_ttl_bars: int = Field(1, ge=1, le=20)
     stop_mode: Literal["pct", "atr"] = "pct"
     tp_atr_mult: float = Field(2.0, gt=0, le=20)
     sl_atr_mult: float = Field(1.5, gt=0, le=20)

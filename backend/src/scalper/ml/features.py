@@ -2,7 +2,8 @@
 
 Train/inference parity & anti-leakage guarantees:
 1. ``OnlineFeatureExtractor`` consumes closed candles in strictly increasing ``open_time``
-   order and emits a 20-dimensional scale-invariant feature vector using ONLY bars ``<= t``.
+   order and emits a 19-dimensional scale-invariant OHLCV+time feature vector using ONLY
+   bars ``<= t`` (free of REST-vs-WS ``taker_buy_volume`` train/serve skew).
 2. ``extract_feature_matrix`` calls ``OnlineFeatureExtractor.step`` bar-by-bar, guaranteeing
    zero divergence between offline training features and live/paper/backtest inference.
 """
@@ -21,7 +22,7 @@ import numpy.typing as npt
 from scalper.marketdata.models import Candle
 from scalper.strategies.features import FeatureConfig, FeatureEngine
 
-FEATURE_SET_VERSION = "v1"
+FEATURE_SET_VERSION = "v2"
 
 FEATURE_NAMES: tuple[str, ...] = (
     "ema_spread_pct",
@@ -41,7 +42,6 @@ FEATURE_NAMES: tuple[str, ...] = (
     "body_to_range",
     "upper_wick_ratio",
     "lower_wick_ratio",
-    "taker_buy_ratio",
     "hour_sin",
     "hour_cos",
 )
@@ -165,11 +165,6 @@ class OnlineFeatureExtractor:
             upper_wick_ratio = 0.0
             lower_wick_ratio = 0.0
 
-        if candle.taker_buy_volume is not None and v > 1e-12:
-            taker_buy_ratio = min(1.0, max(0.0, float(candle.taker_buy_volume) / v))
-        else:
-            taker_buy_ratio = 0.5
-
         ts = candle.close_time
         frac_hour = ts.hour + ts.minute / 60.0
         angle = 2.0 * math.pi * frac_hour / 24.0
@@ -194,7 +189,6 @@ class OnlineFeatureExtractor:
             _finite(body_to_range),
             _finite(upper_wick_ratio),
             _finite(lower_wick_ratio),
-            _finite(taker_buy_ratio, 0.5),
             _finite(hour_sin),
             _finite(hour_cos),
         )

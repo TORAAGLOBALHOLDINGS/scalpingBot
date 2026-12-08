@@ -13,22 +13,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from scalper.accounting.fees import FeeModel, Liquidity
 from scalper.accounting.pnl import unrealized_long
-from scalper.core.config import get_settings
 from scalper.core.logging import get_logger
 from scalper.db.models import (
     Bot,
-    BotConfig,
     Order,
     OrderFill,
     PaperSession,
-    Strategy,
+    RiskEvent,
     StrategySignal,
 )
 from scalper.domain.enums import (
     BotStatus,
+    ExitReason,
     OrderEventSource,
     OrderType,
     PositionStatus,
+    RiskResult,
     Side,
     SignalOutcome,
     SignalType,
@@ -38,6 +38,7 @@ from scalper.domain.enums import (
 from scalper.exchanges.base import ExchangeFill, ExecutionAdapter, ProductRules
 from scalper.exchanges.coinbase.execution import OrderPreviewer, SandboxPreviewExecutionAdapter
 from scalper.exchanges.rules import round_limit_price
+from scalper.execution.base_runner import BaseBotRunner
 from scalper.execution.ledger import get_active_position, ledger_account_stats
 from scalper.execution.order_manager import (
     DuplicateOrderError,
@@ -50,25 +51,19 @@ from scalper.marketdata.health import FeedHealth
 from scalper.marketdata.models import Candle, TradeEvent
 from scalper.marketdata.orderbook import OrderBook
 from scalper.ml.bundle import LoadedModel
-from scalper.ml.features import OnlineFeatureExtractor
-from scalper.ml.inference import record_prediction, resolve_pending_predictions
-from scalper.ml.registry import load_active_model
+from scalper.ml.inference import record_prediction
 from scalper.paper.exchange import PaperExchange, PaperSlippageConfig
 from scalper.paper.session import PaperWallet, ensure_paper_session, persist_wallet
 from scalper.risk import kill_switch as ks
-from scalper.risk.engine import RiskEngine
-from scalper.risk.models import AccountState, IntentPurpose, MarketState, OrderIntent, RiskLimits
+from scalper.risk.models import AccountState, IntentPurpose, MarketState, OrderIntent
 from scalper.risk.recorder import record_decision
 from scalper.risk.sizing import size_entry
 from scalper.strategies.base import MarketContext, PositionView
-from scalper.strategies.base import Strategy as StrategyImpl
-from scalper.strategies.ema_scalper import EmaScalperParams, TradeSettings
-from scalper.strategies.registry import get_strategy
 
 log = get_logger("paper.runner")
 
 
-class PaperBotRunner:
+class PaperBotRunner(BaseBotRunner):
     """Drives one ``PAPER`` or ``SANDBOX`` (Coinbase order-preview + simulated fills) bot."""
 
     def __init__(
@@ -91,20 +86,12 @@ class PaperBotRunner:
             raise ValueError(f"PaperBotRunner supports PAPER or SANDBOX, got {mode}")
         if mode is TradingMode.SANDBOX and (previewer is None or exchange_account_id is None):
             raise ValueError("SANDBOX mode requires both previewer and exchange_account_id")
-        self.bot_id = bot_id
-        self.user_id = user_id
-        self.symbol = symbol
-        self.mode = mode
-        self.exchange_account_id = exchange_account_id
-        self.rules = rules
-        self.book = book
-        self.health = health
-        self.fees = fees or FeeModel.from_fee_tier(None)
+        resolved_fees = fees or FeeModel.from_fee_tier(None)
         self.slippage_cfg = PaperSlippageConfig(extra_slippage_bps=extra_slippage_bps)
         self.wallet = PaperWallet(quote_asset=rules.quote_asset, base_asset=rules.base_asset)
         self.exchange = PaperExchange(
             rules=rules,
-            fees=self.fees,
+            fees=resolved_fees,
             wallet=self.wallet,
             book_provider=lambda: self.book,
             slippage=self.slippage_cfg,
@@ -114,23 +101,24 @@ class PaperBotRunner:
             if previewer is not None
             else self.exchange
         )
-        self.orders = OrderManager(
+        orders = OrderManager(
             exec_adapter,
             rules,
             event_source=OrderEventSource.PAPER,
         )
-        self.risk = RiskEngine()
-        self.strategy_code = "ema_scalper"
-        self._config_id: uuid.UUID | None = None
-        self._candle_interval = "1m"
-        self._entry_liquidity = "taker"
-        self._strategy: StrategyImpl | None = None
-        self._extractor: OnlineFeatureExtractor | None = None
-        self._limits: RiskLimits | None = None
-        self._last_ctx: MarketContext | None = None
-        self._last_ml_vec: tuple[float, ...] | None = None
-        self._predictor: LoadedModel | None = predictor
-        self._pinned_predictor = predictor is not None
+        super().__init__(
+            bot_id=bot_id,
+            user_id=user_id,
+            symbol=symbol,
+            mode=mode,
+            exchange_account_id=exchange_account_id,
+            rules=rules,
+            book=book,
+            health=health,
+            fees=resolved_fees,
+            orders=orders,
+            predictor=predictor,
+        )
         self._session_id: uuid.UUID | None = None
 
     async def recover(self, db: AsyncSession, *, warmup_candles: Sequence[Candle] = ()) -> None:
@@ -245,9 +233,13 @@ class PaperBotRunner:
         await self._apply_passive_updates(db, self.exchange.on_book(ts))
 
         bot = await db.get(Bot, self.bot_id)
-        if bot is None or bot.status is not BotStatus.RUNNING:
+        if bot is None or bot.status not in {BotStatus.RUNNING, BotStatus.HALTED}:
             return None
         await self._sync_config(db, bot)
+        if bot.status is BotStatus.HALTED:
+            await self.cancel_all_open_orders(
+                db, reason="bot halted: canceling resting entry orders", side=Side.BUY
+            )
         return await self._maybe_exit(db, bot=bot, ctx=self._last_ctx, now=ts)
 
     async def on_candle(
@@ -270,16 +262,20 @@ class PaperBotRunner:
         ctx = self._extractor.engine.context(top, feed_live=bool(snap["live"]), now=ts)
         self._last_ctx = ctx
 
-        # Score any past AI predictions whose triple-barrier horizon has now elapsed.
-        try:
-            await resolve_pending_predictions(
-                db, symbol=self.symbol, interval=self._candle_interval, now=ts
-            )
-        except Exception as exc:
-            log.debug("paper_resolve_predictions_failed", error=repr(exc))
-
-        if bot.status is not BotStatus.RUNNING:
+        if bot.status not in {BotStatus.RUNNING, BotStatus.HALTED}:
+            await self.cancel_all_open_orders(db, reason=f"bot {bot.status.value}")
             return None
+
+        if bot.status is BotStatus.HALTED:
+            await self.cancel_all_open_orders(
+                db, reason="bot halted: canceling resting entry orders", side=Side.BUY
+            )
+            pos = await get_active_position(db, self.bot_id, self.symbol)
+            if pos is not None:
+                return await self._maybe_exit(db, bot=bot, ctx=ctx, now=ts, pos=pos)
+            return None
+
+        await self._expire_stale_entry_orders(db, now=ts)
 
         # 1. Check exits first if a position is open.
         pos = await get_active_position(db, self.bot_id, self.symbol)
@@ -375,6 +371,7 @@ class PaperBotRunner:
             quantity=qty,
             price_ref=ref_px,
             order_type=order_type,
+            post_only=is_maker_entry,
             signal_present=True,
             ai_probability=ai_prob,
             ai_model_available=ai_avail,
@@ -399,6 +396,25 @@ class PaperBotRunner:
             await db.commit()
             return None
 
+        acct_risk_err = await self._check_account_risk_profile(
+            db, proposed_notional_quote=sizing.quantity * ref_px, now=ts
+        )
+        if acct_risk_err is not None:
+            sig_row.outcome = SignalOutcome.RISK_REJECTED
+            db.add(
+                RiskEvent(
+                    bot_id=self.bot_id,
+                    user_id=self.user_id,
+                    signal_id=sig_row.id,
+                    check_name="account_risk_profile",
+                    result=RiskResult.REJECT,
+                    message=acct_risk_err[:512],
+                    details={"mode": self.mode.value},
+                )
+            )
+            await db.commit()
+            return None
+
         sig_row.outcome = SignalOutcome.ACTED
         await db.flush()
         try:
@@ -413,6 +429,7 @@ class PaperBotRunner:
                     quantity=sizing.quantity,
                     price=limit_px,
                     time_in_force=TimeInForce.GTC if is_maker_entry else TimeInForce.IOC,
+                    post_only=is_maker_entry,
                     expected_price=ref_px,
                     purpose=IntentPurpose.ENTRY,
                     strategy_code=self.strategy_code,
@@ -461,8 +478,26 @@ class PaperBotRunner:
             take_profit_price=active_pos.take_profit_price or Decimal("999999999"),
         )
         exit_sig = self._strategy.evaluate_exit(ctx, view, top.best_bid, now)
+        acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
+        if exit_sig is None:
+            exit_sig = await self._check_intratrade_circuit_breaker(
+                db, bot=bot, acc_state=acc_state, bid=top.best_bid
+            )
         if exit_sig is None:
             return None
+
+        canceled_buys = await self.cancel_all_open_orders(
+            db, reason="canceling residual buy before exit", side=Side.BUY
+        )
+        if canceled_buys:
+            active_pos = await get_active_position(db, self.bot_id, self.symbol)
+            if (
+                active_pos is None
+                or active_pos.status is not PositionStatus.OPEN
+                or active_pos.quantity <= 0
+            ):
+                return None
+            acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
 
         sig_row = StrategySignal(
             bot_id=self.bot_id,
@@ -480,7 +515,6 @@ class PaperBotRunner:
         db.add(sig_row)
         await db.flush()
 
-        acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
         mkt_state = self._build_market_state(now=now)
         ks_state = await ks.kill_switch_state(db, self.user_id, self.bot_id)
         intent = OrderIntent(
@@ -532,21 +566,57 @@ class PaperBotRunner:
         await db.commit()
         return res
 
-    async def cancel_all_open_orders(self, db: AsyncSession, *, reason: str = "bot stopped") -> int:
-        rows = list(
-            (
-                await db.execute(
-                    select(Order).where(
-                        Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES))
-                    )
-                )
-            ).scalars()
+    async def _after_orders_canceled(self, db: AsyncSession, count: int) -> None:
+        if count > 0:
+            await self._save_wallet(db)
+            await db.commit()
+
+    async def flatten_open_position(
+        self,
+        db: AsyncSession,
+        *,
+        reason: ExitReason = ExitReason.MANUAL,
+        now: datetime | None = None,
+    ) -> OrderResult | None:
+        _ = now
+        bot = await db.get(Bot, self.bot_id)
+        if bot is not None:
+            await self._sync_config(db, bot)
+        await self.cancel_all_open_orders(
+            db, reason="canceling open orders before manual flatten", side=Side.BUY
         )
-        for o in rows:
-            await self.orders.cancel(db, o, strategy_code=self.strategy_code, reason=reason)
-        await self._save_wallet(db)
+        active_pos = await get_active_position(db, self.bot_id, self.symbol)
+        if (
+            active_pos is None
+            or active_pos.status is not PositionStatus.OPEN
+            or active_pos.quantity <= 0
+        ):
+            return None
+        top = self.book.top()
+        ref_bid = top.best_bid if top is not None else (active_pos.avg_entry_price or Decimal(0))
+        if ref_bid <= 0:
+            return None
+        res = await self.orders.submit(
+            db,
+            OrderSubmission(
+                bot_id=self.bot_id,
+                mode=self.mode,
+                symbol=self.symbol,
+                side=Side.SELL,
+                order_type=OrderType.MARKET,
+                quantity=active_pos.quantity,
+                expected_price=ref_bid,
+                purpose=IntentPurpose.EXIT,
+                exit_reason=reason,
+                strategy_code=self.strategy_code,
+                position_id=active_pos.id,
+                exchange_account_id=self.exchange_account_id,
+                time_in_force=TimeInForce.IOC,
+            ),
+        )
+        await self._save_wallet(db, mark_price=top.mid if top else ref_bid)
         await db.commit()
-        return len(rows)
+        return res
 
     async def _apply_passive_updates(
         self, db: AsyncSession, updates: Sequence[object]
@@ -574,16 +644,6 @@ class PaperBotRunner:
             await self._save_wallet(db, mark_price=top.mid if top else None)
             await db.commit()
         return results
-
-    async def _has_open_orders(self, db: AsyncSession) -> bool:
-        row = (
-            await db.execute(
-                select(Order.id)
-                .where(Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES)))
-                .limit(1)
-            )
-        ).first()
-        return row is not None
 
     async def _build_account_state(
         self, db: AsyncSession, *, mark_price: Decimal, now: datetime
@@ -623,59 +683,17 @@ class PaperBotRunner:
         )
 
     def _build_market_state(self, *, now: datetime) -> MarketState:
-        snap = self.health.snapshot(now)
-        depth = self.slippage_cfg.book_depth_levels
-        return MarketState(
-            feed_live=bool(snap["live"]),
-            book=self.book.top(),
-            asks=self.book.asks(depth) if self.book.initialized else [],
-            bids=self.book.bids(depth) if self.book.initialized else [],
-            rules=self.rules,
-            now=now,
+        return self._build_market_state_with_depth(
+            now=now, depth=self.slippage_cfg.book_depth_levels
         )
 
     async def _sync_config(self, db: AsyncSession, bot: Bot, *, force: bool = False) -> None:
-        if bot.active_config_id is None:
-            raise ValueError(f"bot {bot.id} has no active_config_id")
-        if not force and self._config_id == bot.active_config_id and self._strategy is not None:
-            return
-        cfg = await db.get(BotConfig, bot.active_config_id)
-        if cfg is None:
-            raise ValueError(f"BotConfig {bot.active_config_id} not found")
-        strat_row = await db.get(Strategy, bot.strategy_id)
-        self.strategy_code = strat_row.code if strat_row is not None else "ema_scalper"
-
-        spec = get_strategy(self.strategy_code)
-        params = EmaScalperParams.model_validate(cfg.strategy_params or {})
-        trade_settings = TradeSettings(
-            take_profit_pct=cfg.take_profit_pct,
-            stop_loss_pct=cfg.stop_loss_pct,
-            max_spread_bps=cfg.max_spread_bps,
+        await self._sync_strategy_and_extractor(
+            db,
+            bot,
             expected_slippage_bps=self.slippage_cfg.extra_slippage_bps,
-            fees=self.fees,
-            max_hold=(
-                timedelta(minutes=cfg.max_hold_minutes)
-                if cfg.max_hold_minutes is not None
-                else None
-            ),
+            force=force,
         )
-        self._strategy = spec.create(cfg.strategy_params or {}, trade_settings)
-        if self._extractor is None or self._candle_interval != cfg.candle_interval:
-            self._extractor = OnlineFeatureExtractor(self.symbol, params.feature_config())
-        self._candle_interval = cfg.candle_interval
-        self._entry_liquidity = params.entry_liquidity
-        self._limits = RiskLimits.from_bot_config(cfg)
-        self._config_id = cfg.id
-
-    async def _refresh_predictor(self, db: AsyncSession) -> None:
-        if self._pinned_predictor:
-            return
-        try:
-            active = await load_active_model(db, get_settings().ml_default_model_name)
-            self._predictor = active[1] if active is not None else None
-        except Exception as exc:
-            log.warning("paper_load_active_model_failed", error=repr(exc))
-            self._predictor = None
 
     async def _save_wallet(self, db: AsyncSession, *, mark_price: Decimal | None = None) -> None:
         if mark_price is not None and mark_price > 0:

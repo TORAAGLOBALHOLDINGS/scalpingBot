@@ -10,7 +10,8 @@ import {
   Wallet,
 } from "lucide-react";
 import Link from "next/link";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { EquityCurveChart } from "@/components/equity-curve-chart";
 import { ErrorBanner, HypotheticalBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -107,10 +108,33 @@ export default function DashboardOverviewPage() {
     }
   };
 
-  const paperUsd = perf?.paper_balances?.USD ?? null;
-  const paperBtc = perf?.paper_balances?.BTC ?? null;
-  const liveUsd = exchangeBalances?.balances.find((b) => b.asset === "USD")?.total ?? null;
-  const liveBtc = exchangeBalances?.balances.find((b) => b.asset === "BTC")?.total ?? null;
+  const paperUsd = perf?.paper_balances?.USD_total ?? perf?.paper_balances?.USD ?? null;
+  const paperUsdAvail = perf?.paper_balances?.USD_available ?? paperUsd;
+  const paperBtc = perf?.paper_balances?.BTC_total ?? perf?.paper_balances?.BTC ?? null;
+  const liveUsdRow = exchangeBalances?.balances.find((b) => b.asset === "USD");
+  const liveBtcRow = exchangeBalances?.balances.find((b) => b.asset === "BTC");
+  const liveUsd = liveUsdRow?.total ?? null;
+  const liveUsdAvail = liveUsdRow?.available ?? null;
+  const liveBtc = liveBtcRow?.total ?? null;
+
+  const cumulativeDailyCurve = useMemo(() => {
+    if (!perf || perf.daily_series.length === 0) return [];
+    const byDay = new Map<string, number>();
+    for (const row of perf.daily_series) {
+      byDay.set(row.day, (byDay.get(row.day) ?? 0) + Number(row.net_pnl || 0));
+    }
+    const sortedDays = Array.from(byDay.entries()).sort(([a], [b]) => a.localeCompare(b));
+    let running = 0;
+    let peak = 0;
+    return sortedDays.map(([day, net]) => {
+      running += net;
+      if (running > peak) peak = running;
+      return {
+        label: day,
+        value: Number(running.toFixed(2)),
+      };
+    });
+  }, [perf]);
 
   return (
     <div className="space-y-6">
@@ -177,7 +201,8 @@ export default function DashboardOverviewPage() {
               {mode === "live" ? fmtUsd(liveUsd) : fmtUsd(paperUsd)}
             </div>
             <div className="font-mono text-xs text-slate-400">
-              BTC Held: {mode === "live" ? fmtBtc(liveBtc) : fmtBtc(paperBtc)}
+              Avail USD: {mode === "live" ? fmtUsd(liveUsdAvail) : fmtUsd(paperUsdAvail)} · BTC:{" "}
+              {mode === "live" ? fmtBtc(liveBtc) : fmtBtc(paperBtc)}
             </div>
             {mode === "live" && accounts.length === 0 && (
               <div className="pt-1 text-[11px] text-amber-300">
@@ -361,7 +386,14 @@ export default function DashboardOverviewPage() {
             {mode === "live" ? "Exchange Verified" : "Hypothetical Simulation"}
           </Badge>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-4">
+          {cumulativeDailyCurve.length > 0 && (
+            <EquityCurveChart
+              points={cumulativeDailyCurve}
+              title={`Cumulative Net-After-Cost P&L (${mode.toUpperCase()})`}
+              signedValues
+            />
+          )}
           {!perf || perf.daily_series.length === 0 ? (
             <p className="py-6 text-center text-xs text-slate-400">
               No closed trades recorded yet for {mode} mode.

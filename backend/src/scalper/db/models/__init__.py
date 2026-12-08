@@ -5,7 +5,7 @@ from scalper.db.models.bots import Bot, BotConfig, KillSwitch, Strategy
 from scalper.db.models.exchange import ApiCredential, ExchangeAccount, ExchangeBalanceSnapshot
 from scalper.db.models.identity import AuditLog, EmailToken, User, UserSession
 from scalper.db.models.market import Candle, DataGap, MarketTrade, OrderbookSnapshot
-from scalper.db.models.research import BacktestRun, BacktestTrade, PaperSession
+from scalper.db.models.research import BackgroundJob, BacktestRun, BacktestTrade, PaperSession
 from scalper.db.models.signals import AIPrediction, ModelVersion, RiskEvent, StrategySignal
 from scalper.db.models.trading import (
     Order,
@@ -20,6 +20,7 @@ __all__ = [
     "AIPrediction",
     "ApiCredential",
     "AuditLog",
+    "BackgroundJob",
     "BacktestRun",
     "BacktestTrade",
     "Base",

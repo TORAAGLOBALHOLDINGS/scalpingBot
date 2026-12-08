@@ -89,6 +89,7 @@ class Settings(BaseSettings):
     # HTTP
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
     cookie_secure: bool = True
+    trusted_proxies: str = "127.0.0.1"
 
     # Trading safety
     live_trading_enabled: bool = False
@@ -114,6 +115,18 @@ class Settings(BaseSettings):
     retention_market_trades_days: int = Field(default=30, ge=1, le=3650)
     retention_orderbook_days: int = Field(default=90, ge=1, le=3650)
     retention_sessions_days: int = Field(default=30, ge=1, le=3650)
+
+    # Real-time SSE bounds & caching (Batch 3)
+    sse_max_streams_per_user: int = Field(default=3, ge=1, le=20)
+    sse_min_interval_ms: int = Field(default=1000, ge=50, le=10000)
+    sse_auth_recheck_seconds: float = Field(default=15.0, ge=0.05, le=300.0)
+    sse_cache_ttl_ms: int = Field(default=2000, ge=100, le=30000)
+
+    # SaaS tenant quotas & engine lease HA (Batch 4)
+    max_bots_per_user: int = Field(default=10, ge=1, le=100)
+    max_concurrent_backtests_per_user: int = Field(default=2, ge=1, le=20)
+    engine_lease_ttl_ms: int = Field(default=15000, ge=1000, le=120000)
+    engine_require_lease: bool = False
 
     @model_validator(mode="after")
     def _enforce_safety(self) -> Settings:
@@ -143,27 +156,32 @@ class Settings(BaseSettings):
 
         if self.live_trading_enabled and self.app_env is not AppEnv.PRODUCTION:
             raise ValueError("live_trading_enabled may only be true when app_env=production")
-        if self.app_env is AppEnv.PRODUCTION:
+        if not self.allows_dev_secrets:
             for name in ("jwt_secret", "credentials_master_key"):
                 value: SecretStr = getattr(self, name)
                 if (
                     value.get_secret_value() == _DEV_PLACEHOLDER
                     or len(value.get_secret_value()) < 32
                 ):
-                    raise ValueError(f"{name} must be set to a strong secret in production")
+                    raise ValueError(f"{name} must be set to a strong secret in {self.app_env}")
             if not self.cookie_secure:
-                raise ValueError("cookie_secure must be true in production")
+                raise ValueError(f"cookie_secure must be true in {self.app_env}")
             if not _is_b64_key(self.credentials_master_key.get_secret_value()):
                 raise ValueError(
-                    "credentials_master_key must be base64-encoded 32 random bytes in production"
+                    "credentials_master_key must be base64-encoded 32 random bytes "
+                    f"in {self.app_env}"
                 )
-            if self.email_backend != "smtp":
-                raise ValueError("email_backend must be smtp in production")
+        if self.app_env is AppEnv.PRODUCTION and self.email_backend != "smtp":
+            raise ValueError("email_backend must be smtp in production")
         return self
 
     @property
     def is_production(self) -> bool:
         return self.app_env is AppEnv.PRODUCTION
+
+    @property
+    def allows_dev_secrets(self) -> bool:
+        return self.app_env in {AppEnv.LOCAL, AppEnv.TEST}
 
 
 @lru_cache(maxsize=1)

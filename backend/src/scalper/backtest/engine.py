@@ -106,6 +106,37 @@ class BacktestConfig:
             "execution_timing": "next_bar_open",
         }
 
+    @classmethod
+    def from_stored_json(cls, config: dict[str, Any], costs: dict[str, Any]) -> BacktestConfig:
+        max_hold_raw = config.get("max_hold_minutes", 45)
+        return cls(
+            symbol=str(config.get("symbol", "BTC/USD")),
+            candle_interval=str(config.get("candle_interval", "1m")),
+            strategy_code=str(config.get("strategy_code", "ema_scalper")),
+            strategy_version=int(config.get("strategy_version", 1)),
+            strategy_params=dict(config.get("strategy_params") or {}),
+            initial_equity=Decimal(str(costs.get("initial_equity", "10000"))),
+            maker_fee_rate=Decimal(str(costs.get("maker_fee_rate", DEFAULT_MAKER_RATE))),
+            taker_fee_rate=Decimal(str(costs.get("taker_fee_rate", DEFAULT_TAKER_RATE))),
+            assumed_spread_bps=Decimal(str(costs.get("assumed_spread_bps", "1"))),
+            slippage_bps=Decimal(str(costs.get("slippage_bps", "2"))),
+            capital_per_trade_pct=Decimal(str(config.get("capital_per_trade_pct", "10"))),
+            max_position_quote=Decimal(str(config.get("max_position_quote", "2000"))),
+            max_open_positions=int(config.get("max_open_positions", 1)),
+            take_profit_pct=Decimal(str(config.get("take_profit_pct", "0.6"))),
+            stop_loss_pct=Decimal(str(config.get("stop_loss_pct", "0.35"))),
+            max_daily_loss_quote=Decimal(str(config.get("max_daily_loss_quote", "200"))),
+            max_drawdown_pct=Decimal(str(config.get("max_drawdown_pct", "10"))),
+            max_spread_bps=Decimal(str(config.get("max_spread_bps", "10"))),
+            max_slippage_bps=Decimal(str(config.get("max_slippage_bps", "10"))),
+            min_ai_confidence=Decimal(str(config.get("min_ai_confidence", "0.55"))),
+            use_ai_filter=bool(config.get("use_ai_filter", False)),
+            max_trades_per_day=int(config.get("max_trades_per_day", 30)),
+            loss_streak_cooldown_n=int(config.get("loss_streak_cooldown_n", 3)),
+            cooldown_minutes=int(config.get("cooldown_minutes", 30)),
+            max_hold_minutes=int(max_hold_raw) if max_hold_raw is not None else None,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class BacktestResult:

@@ -43,6 +43,7 @@ from scalper.exchanges.base import (
     ExchangeOrderUpdate,
     ExchangeRejected,
     ExchangeUnavailable,
+    FeeTier,
     KeyPermissions,
 )
 from scalper.exchanges.coinbase.execution import OrderPreview
@@ -307,8 +308,18 @@ async def test_triple_gated_live_trading_enforcement(
     )
     assert r_low_bal.status_code == 409
 
-    # Restore $5,000 USD balance -> all 3 gates pass!
+    # Restore $5,000 USD balance: retail fee tier (0.40% maker / 0.60% taker = 1.03% cost) vs
+    # 0.60% TP is caught by Gate 3c (fee_edge_viability) before wasting capital on blocked trades!
     api.exchange.balances = [Balance("USD", D("5000.00"), D("0")), Balance("BTC", D("0"), D("0"))]
+    r_fee_blocked = await api.client.post(
+        f"/api/bots/{bot_id}/confirm-live",
+        json={"confirmation_phrase": LIVE_CONFIRMATION_PHRASE, "acknowledge_loss_risk": True},
+    )
+    assert r_fee_blocked.status_code == 409
+    assert "fee_edge_viability" in r_fee_blocked.text
+
+    # Viable fee tier for 0.60% TP -> all 3 gates pass!
+    api.exchange.fee = FeeTier(D("0.0000"), D("0.0004"), "VIP")
     r_ok = await api.client.post(
         f"/api/bots/{bot_id}/confirm-live",
         json={"confirmation_phrase": LIVE_CONFIRMATION_PHRASE, "acknowledge_loss_risk": True},
@@ -332,6 +343,7 @@ async def test_live_runner_user_ws_fills_timeout_grace_reconcile_and_balance_dri
     monkeypatch.setattr(settings, "live_trading_enabled", True)
 
     await api.signup_verified("liveexec@example.com")
+    api.exchange.fee = FeeTier(D("0.0000"), D("0.0004"), "VIP")
     acct_id = await _connect_account(api, "cb-exec")
     r_bot = await api.client.post(
         "/api/bots",
@@ -530,3 +542,240 @@ async def test_live_runner_user_ws_fills_timeout_grace_reconcile_and_balance_dri
         ).scalars()
     )
     assert len(drift_events) == 1 and drift_events[0].result is RiskResult.HALT
+
+
+async def test_live_stop_cancels_exchange_orders_persists_peak_equity_and_blocks_shared_account(
+    api: ApiHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scalper.api.routers.bots import get_live_execution_adapter_factory
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "app_env", AppEnv.PRODUCTION)
+    monkeypatch.setattr(settings, "live_trading_enabled", True)
+
+    await api.signup_verified("livesafety@example.com")
+    api.exchange.fee = FeeTier(D("0.0000"), D("0.0004"), "VIP")
+    acct_id = await _connect_account(api, "cb-safety")
+
+    exec_adapter = FakeLiveExecutionAdapter()
+    assert hasattr(api.app, "dependency_overrides")
+    api.app.dependency_overrides[get_live_execution_adapter_factory] = lambda: (  # type: ignore[attr-defined]
+        lambda env, k, s, rules, live_on: exec_adapter
+    )
+    try:
+        r_b1 = await api.client.post(
+            "/api/bots",
+            json={
+                "name": "live-bot-1",
+                "mode": "sandbox",
+                "exchange_account_id": str(acct_id),
+                "take_profit_pct": "0.30",
+                "stop_loss_pct": "0.20",
+                "use_ai_filter": False,
+            },
+        )
+        b1_id = uuid.UUID(r_b1.json()["id"])
+        await api.client.post(
+            f"/api/bots/{b1_id}/confirm-live",
+            json={"confirmation_phrase": LIVE_CONFIRMATION_PHRASE, "acknowledge_loss_risk": True},
+        )
+        assert (await api.client.post(f"/api/bots/{b1_id}/start")).status_code == 200
+
+        # Second LIVE bot sharing the same exchange_account_id is blocked with 409!
+        r_b2 = await api.client.post(
+            "/api/bots",
+            json={
+                "name": "live-bot-2",
+                "mode": "sandbox",
+                "exchange_account_id": str(acct_id),
+                "use_ai_filter": False,
+            },
+        )
+        b2_id = uuid.UUID(r_b2.json()["id"])
+        await api.client.post(
+            f"/api/bots/{b2_id}/confirm-live",
+            json={"confirmation_phrase": LIVE_CONFIRMATION_PHRASE, "acknowledge_loss_risk": True},
+        )
+        r_dup_start = await api.client.post(f"/api/bots/{b2_id}/start")
+        assert r_dup_start.status_code == 409
+        assert r_dup_start.json()["error"]["code"] == "exchange_account_in_use"
+
+        # Submit a resting GTC maker entry on live-bot-1 and verify peak_equity_quote persistence
+        uid = uuid.UUID((await api.client.get("/api/users/me")).json()["id"])
+        acct_adapter = FakeAccountAdapter(
+            SAFE_PERMS,
+            [Balance("USD", D("6200"), D("0")), Balance("BTC", D("0"), D("0"))],
+            None,
+        )
+        ob = OrderBook("BTC/USD")
+        ob.apply_snapshot(
+            [
+                BookLevel(BookSide.BID, D("49999"), D("5")),
+                BookLevel(BookSide.ASK, D("50000"), D("5")),
+            ],
+            NOW,
+        )
+        health = FeedHealth("BTC/USD")
+        health.on_connected(NOW)
+        health.on_live(NOW)
+        health.on_message(NOW, NOW)
+        health.last_book_update_at = NOW
+        runner = LiveBotRunner(
+            bot_id=b1_id,
+            user_id=uid,
+            exchange_account_id=acct_id,
+            symbol="BTC/USD",
+            rules=RULES,
+            book=ob,
+            health=health,
+            execution_adapter=exec_adapter,
+            account_adapter=acct_adapter,
+            fees=FeeModel(D("0.0000"), D("0.0004")),
+            live_trading_enabled=True,
+        )
+        await runner.recover(api.session)
+        await runner._build_account_state(api.session, mark_price=D("50000"), now=NOW)
+        await api.session.commit()
+
+        # Simulate engine restart with lower equity ($6,000) -> peak_equity_quote ($6,200) survives!
+        acct_adapter.balances = [Balance("USD", D("6000"), D("0")), Balance("BTC", D("0"), D("0"))]
+        runner_restarted = LiveBotRunner(
+            bot_id=b1_id,
+            user_id=uid,
+            exchange_account_id=acct_id,
+            symbol="BTC/USD",
+            rules=RULES,
+            book=ob,
+            health=health,
+            execution_adapter=exec_adapter,
+            account_adapter=acct_adapter,
+            fees=FeeModel(D("0.0000"), D("0.0004")),
+            live_trading_enabled=True,
+        )
+        await runner_restarted.recover(api.session)
+        acc_after = await runner_restarted._build_account_state(
+            api.session, mark_price=D("50000"), now=NOW
+        )
+        assert acc_after.peak_equity_quote == D("6200")
+
+        # Place resting GTC entry order -> stop_bot cancels it on the live exchange adapter!
+        sub_res = await runner_restarted.orders.submit(
+            api.session,
+            OrderSubmission(
+                bot_id=b1_id,
+                mode=TradingMode.LIVE,
+                symbol="BTC/USD",
+                side=Side.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=D("0.01"),
+                price=D("49999"),
+                time_in_force=None,
+                post_only=True,
+                expected_price=D("49999"),
+                purpose=IntentPurpose.ENTRY,
+                strategy_code="ema_scalper",
+                exchange_account_id=acct_id,
+            ),
+        )
+        assert sub_res.order.state is OrderState.ACCEPTED
+        ord_id = sub_res.order.id
+        r_stop = await api.client.post(f"/api/bots/{b1_id}/stop", json={})
+        assert r_stop.status_code == 200
+        api.session.expire_all()
+        stopped_ord = await api.session.get(Order, ord_id)
+        assert stopped_ord is not None and stopped_ord.state is OrderState.CANCELED
+    finally:
+        api.app.dependency_overrides.pop(get_live_execution_adapter_factory, None)  # type: ignore[attr-defined]
+
+
+async def test_halted_bot_continues_protective_reduce_only_stop_loss_monitoring(
+    api: ApiHarness,
+) -> None:
+    await api.signup_verified("haltprotect@example.com")
+    r_bot = await api.client.post(
+        "/api/bots",
+        json={
+            "name": "halt-protect-paper",
+            "mode": "paper",
+            "take_profit_pct": "1.50",
+            "stop_loss_pct": "0.50",
+            "use_ai_filter": False,
+        },
+    )
+    assert r_bot.status_code == 201
+    bot_id = uuid.UUID(r_bot.json()["id"])
+    assert (
+        await api.client.post(
+            f"/api/bots/{bot_id}/start",
+            json={"maker_fee_rate": "0.0000", "taker_fee_rate": "0.0004"},
+        )
+    ).status_code == 200
+    uid = uuid.UUID((await api.client.get("/api/users/me")).json()["id"])
+
+    ob = OrderBook("BTC/USD")
+    health = FeedHealth("BTC/USD")
+    runner = PaperBotRunner(
+        bot_id=bot_id,
+        user_id=uid,
+        symbol="BTC/USD",
+        rules=RULES,
+        book=ob,
+        health=health,
+        fees=FeeModel(D("0.0000"), D("0.0004")),
+    )
+    bars = synthetic_trend_series(80)
+    await runner.recover(api.session, warmup_candles=bars[:60])
+
+    # Open a position during normal RUNNING operation
+    opened = None
+    last_ts = NOW
+    for idx in range(60, len(bars)):
+        b = bars[idx]
+        last_ts = b.open_time + timedelta(minutes=1)
+        ob.apply_snapshot(
+            [
+                BookLevel(BookSide.BID, b.close - D("0.50"), D("5.0")),
+                BookLevel(BookSide.ASK, b.close + D("0.50"), D("5.0")),
+            ],
+            last_ts,
+        )
+        health.on_connected(last_ts)
+        health.on_live(last_ts)
+        health.on_message(last_ts, last_ts)
+        health.last_book_update_at = last_ts
+        health.last_trade_at = last_ts
+        res = await runner.on_candle(api.session, b, now=last_ts)
+        if res is not None and res.position is not None:
+            opened = res
+            break
+
+    assert opened is not None and opened.position is not None
+    stop_px = opened.position.stop_price
+    assert stop_px is not None
+
+    # Engage Emergency Kill Switch -> bot transitions to HALTED while position is still OPEN!
+    r_ks = await api.client.post(
+        "/api/risk/kill-switch",
+        json={"action": "activate", "scope": "user", "reason": "volatility spike"},
+    )
+    assert r_ks.status_code == 200
+    api.session.expire_all()
+    bot_row = await api.session.get(Bot, bot_id)
+    assert bot_row is not None and bot_row.status is BotStatus.HALTED
+
+    # Price drops below stop_price while HALTED -> protective reduce-only stop-loss STILL executes!
+    crash_ts = last_ts + timedelta(seconds=10)
+    ob.apply_snapshot(
+        [
+            BookLevel(BookSide.BID, stop_px - D("50"), D("5.0")),
+            BookLevel(BookSide.ASK, stop_px - D("49"), D("5.0")),
+        ],
+        crash_ts,
+    )
+    health.on_message(crash_ts, crash_ts)
+    health.last_book_update_at = crash_ts
+    exit_res = await runner.on_book(api.session, now=crash_ts)
+    assert exit_res is not None
+    assert exit_res.order.state is OrderState.FILLED
+    assert exit_res.position is not None and exit_res.position.status is PositionStatus.CLOSED
+    assert exit_res.trade is not None

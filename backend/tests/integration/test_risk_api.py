@@ -42,6 +42,7 @@ async def test_user_kill_switch_halts_running_bots_and_blocks_trading(api: ApiHa
         "/api/risk/kill-switch", json={"action": "activate", "reason": "panic"}
     )
     assert r.status_code == 200, r.text
+    assert any("Emergency Kill Switch Activated" in m.subject for m in api.outbox.outbox)
     body = r.json()
     assert body["trading_blocked"] is True and body["kill_switches"][0]["scope"] == "user"
     api.session.expire_all()

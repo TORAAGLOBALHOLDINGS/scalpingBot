@@ -56,6 +56,7 @@ class _PaperOrder:
     fills: list[ExchangeFill] = field(default_factory=list)
     held_quote: Decimal = Decimal(0)
     held_base: Decimal = Decimal(0)
+    post_only: bool = False
 
     @property
     def filled_qty(self) -> Decimal:
@@ -198,6 +199,7 @@ class PaperExchange:
             state=OrderState.ACCEPTED,
             created_at=now,
             updated_at=now,
+            post_only=req.post_only,
         )
 
         if req.order_type is OrderType.MARKET:
@@ -286,8 +288,19 @@ class PaperExchange:
         limit_price = po.price
         max_rate = max(self.fees.maker_rate, self.fees.taker_rate)
 
-        # Check FOK feasibility before mutating wallet holds.
+        # Check FOK / post-only feasibility before mutating wallet holds.
         book = self._book_provider()
+        if po.post_only and book is not None and book.initialized:
+            top = book.top()
+            if top is not None and (
+                (po.side is Side.BUY and top.best_ask is not None and limit_price >= top.best_ask)
+                or (
+                    po.side is Side.SELL
+                    and top.best_bid is not None
+                    and limit_price <= top.best_bid
+                )
+            ):
+                raise ExchangeRejected("post-only limit order would cross the order book")
         if po.time_in_force is TimeInForce.FOK:
             if book is None or not book.initialized:
                 raise ExchangeRejected("FOK cannot fill without live book")

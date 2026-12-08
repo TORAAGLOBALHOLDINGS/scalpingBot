@@ -20,6 +20,15 @@ groups:
           summary: "Scalper FastAPI backend is down"
           description: "Prometheus cannot scrape api:8000/metrics for >1m."
 
+      - alert: ScalperWorkerDown
+        expr: up{job="scalper-worker"} == 0 or absent(up{job="scalper-worker"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Scalper background worker is down"
+          description: "Prometheus cannot scrape worker:9102/metrics for >2m. Queued backtests, ML retraining, gap repair, and retention jobs are stalled."
+
       - alert: MarketDataFeedStale
         expr: scalper_md_feed_live == 0 or scalper_md_last_message_age_seconds > 15
         for: 45s

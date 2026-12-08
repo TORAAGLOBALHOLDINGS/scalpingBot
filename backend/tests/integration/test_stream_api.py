@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 from fakeredis import FakeAsyncRedis
+from sqlalchemy import select
 
+from scalper.api.routers.stream import reset_local_sse_leases
 from scalper.core import db as core_db
+from scalper.core.config import get_settings
 from scalper.core.redis import get_redis
-from scalper.db.models import BotConfig, StrategySignal
+from scalper.db.models import BotConfig, StrategySignal, UserSession
 from scalper.domain.enums import Side, SignalOutcome, SignalType, TradingMode
 from tests.integration.conftest import ApiHarness
 from tests.trading_helpers import NOW
@@ -93,3 +98,48 @@ async def test_signals_and_sse_stream_authenticated_and_tenant_scoped(
     assert snap["book"]["best_bid"] == "50100.00"
     assert snap["latest_signal"]["signal_type"] == "entry"
     assert snap["bots"][0]["name"] == "sse-bot"
+
+    # Verify per-user trading state was cached in Redis
+    uid = uuid.UUID((await api.client.get("/api/users/me")).json()["id"])
+    cached_raw = await fake_redis.get(f"sse:user_snap:{uid}:all")
+    assert cached_raw is not None
+    assert json.loads(cached_raw)["bots"][0]["name"] == "sse-bot"
+
+    # Enforce max 3 concurrent SSE streams per user -> 4th attempt returns 429 too_many_streams!
+    reset_local_sse_leases()
+    lease_key = f"sse:conns:{uid}"
+    now_epoch = time.time()
+    await fake_redis.zadd(lease_key, {"c1": now_epoch, "c2": now_epoch, "c3": now_epoch})
+    r_too_many = await api.client.get("/api/stream?max_events=1")
+    assert r_too_many.status_code == 429
+    assert r_too_many.json()["error"]["code"] == "too_many_streams"
+    await fake_redis.delete(lease_key)
+
+    # Periodic session revocation re-check terminates active SSE stream within recheck window
+    settings = get_settings()
+    monkeypatch.setattr(settings, "sse_min_interval_ms", 50)
+    monkeypatch.setattr(settings, "sse_auth_recheck_seconds", 0.05)
+
+    sess_row = (
+        await api.session.execute(
+            select(UserSession).where(UserSession.user_id == uid, UserSession.revoked_at.is_(None))
+        )
+    ).scalar_one()
+
+    orig_sleep = __import__("asyncio").sleep
+
+    async def _revoke_on_first_sleep(delay: float) -> None:
+        if sess_row.revoked_at is None:
+            sess_row.revoked_at = datetime.now(UTC)
+            sess_row.revoked_reason = "logout"
+            await api.session.flush()
+        await orig_sleep(min(delay, 0.06))
+
+    monkeypatch.setattr("scalper.api.routers.stream.asyncio.sleep", _revoke_on_first_sleep)
+    revoked_sse = await api.client.get("/api/stream?max_events=5&interval_ms=250")
+    assert revoked_sse.status_code == 200
+    assert "event: auth_expired" in revoked_sse.text
+    assert '"reason":"session_revoked"' in revoked_sse.text
+    # Terminated after 1st snapshot + auth_expired instead of emitting all 5 snapshots!
+    snap_events = [ln for ln in revoked_sse.text.splitlines() if ln == "event: snapshot"]
+    assert len(snap_events) == 1

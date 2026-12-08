@@ -33,10 +33,15 @@ services:
 
   migrate:
     <<: *json-logging
+    environment:
+      SCALPER_APP_ENV: production
     networks: [internal]
 
   api:
     <<: *json-logging
+    environment:
+      SCALPER_APP_ENV: production
+      SCALPER_TRUSTED_PROXIES: "${SCALPER_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8,127.0.0.1}"
     networks: [internal, edge, egress]
     deploy:
       resources:
@@ -46,6 +51,8 @@ services:
 
   engine:
     <<: *json-logging
+    environment:
+      SCALPER_APP_ENV: production
     networks: [internal, egress]
     deploy:
       resources:
@@ -55,6 +62,8 @@ services:
 
   worker:
     <<: *json-logging
+    environment:
+      SCALPER_APP_ENV: production
     networks: [internal, egress]
     deploy:
       resources:
@@ -113,6 +122,24 @@ services:
     networks: [internal]
     ports:
       - "127.0.0.1:9090:9090"
+    depends_on:
+      - alertmanager
+
+  alertmanager:
+    image: docker.io/prom/alertmanager:v0.28.0
+    <<: *json-logging
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    command:
+      - "--config.file=/etc/alertmanager/alertmanager.yml"
+      - "--storage.path=/alertmanager"
+    volumes:
+      - ./infra/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    networks: [internal, egress]
+    ports:
+      - "127.0.0.1:9093:9093"
 
   grafana:
     image: docker.io/grafana/grafana-oss:11.5.2
@@ -149,4 +176,5 @@ volumes:
   caddy_data:
   caddy_config:
   prom_data:
+  alertmanager_data:
   grafana_data:

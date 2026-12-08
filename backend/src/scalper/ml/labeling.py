@@ -36,8 +36,12 @@ class LabelSpec:
     take_profit_pct: Decimal = Decimal("0.30")
     stop_loss_pct: Decimal = Decimal("0.20")
     horizon_bars: int = 15
+    candle_interval: str = "1m"
     assumed_spread_bps: Decimal = Decimal("1")
     slippage_bps: Decimal = Decimal("2")
+    maker_fee_rate: Decimal = Decimal("0.0000")
+    taker_fee_rate: Decimal = Decimal("0.0005")
+    entry_liquidity: str = "maker"
     candidate_only: bool = False
 
     def __post_init__(self) -> None:
@@ -45,15 +49,26 @@ class LabelSpec:
             raise ValueError("take_profit_pct and stop_loss_pct must be positive")
         if self.horizon_bars < 1:
             raise ValueError("horizon_bars must be >= 1")
+        if self.maker_fee_rate < 0 or self.taker_fee_rate < 0:
+            raise ValueError("maker_fee_rate and taker_fee_rate must be >= 0")
+        if self.entry_liquidity not in {"maker", "taker"}:
+            raise ValueError("entry_liquidity must be 'maker' or 'taker'")
+        if self.candle_interval not in {"1m", "5m"}:
+            raise ValueError("candle_interval must be '1m' or '5m'")
 
     def to_json(self) -> dict[str, Any]:
         return {
             "take_profit_pct": plain(self.take_profit_pct),
             "stop_loss_pct": plain(self.stop_loss_pct),
             "horizon_bars": self.horizon_bars,
+            "candle_interval": self.candle_interval,
             "assumed_spread_bps": plain(self.assumed_spread_bps),
             "slippage_bps": plain(self.slippage_bps),
+            "maker_fee_rate": plain(self.maker_fee_rate),
+            "taker_fee_rate": plain(self.taker_fee_rate),
+            "entry_liquidity": self.entry_liquidity,
             "candidate_only": self.candidate_only,
+            "net_of_fees": True,
             "tie_rule": "stop_loss_first",
             "entry_timing": "next_bar_open",
         }
@@ -86,12 +101,21 @@ def resolve_triple_barrier(
 
     half_sp = bps(spec.assumed_spread_bps) / Decimal(2)
     slip = bps(spec.slippage_bps)
+    entry_fee_rate = spec.maker_fee_rate if spec.entry_liquidity == "maker" else spec.taker_fee_rate
+    exit_fee_rate = spec.taker_fee_rate
 
     entry_bar = candles[decision_idx + 1]
-    ask_open = entry_bar.open * (Decimal(1) + half_sp)
-    entry_px = ask_open * (Decimal(1) + slip)
+    if spec.entry_liquidity == "taker":
+        ask_open = entry_bar.open * (Decimal(1) + half_sp)
+        entry_px = ask_open * (Decimal(1) + slip)
+    else:
+        entry_px = entry_bar.open
     tp_px = entry_px * (Decimal(1) + spec.take_profit_pct / Decimal(100))
     sl_px = entry_px * (Decimal(1) - spec.stop_loss_pct / Decimal(100))
+
+    entry_cost = entry_px * (Decimal(1) + entry_fee_rate)
+    tp_exit_px = tp_px * (Decimal(1) - slip)
+    tp_net_proceeds = tp_exit_px * (Decimal(1) - exit_fee_rate)
 
     for k in range(decision_idx + 1, end_horizon + 1):
         bar = candles[k]
@@ -103,7 +127,8 @@ def resolve_triple_barrier(
             # Conservative tie-breaker: stop-loss wins if both touched in the same bar.
             return 0, k
         if hit_tp:
-            return 1, k
+            # Positive label requires net-after-fee-and-exit-slippage profitability.
+            return (1 if tp_net_proceeds > entry_cost else 0), k
 
     return 0, end_horizon
 

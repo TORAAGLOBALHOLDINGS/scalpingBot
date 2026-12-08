@@ -39,6 +39,8 @@ from scalper.domain.enums import (
     TradingMode,
 )
 from scalper.exchanges.base import (
+    ExchangeAuthError,
+    ExchangeError,
     ExchangeFill,
     ExchangeOrderRequest,
     ExchangeOrderUpdate,
@@ -83,6 +85,7 @@ class OrderSubmission:
     strategy_code: str
     price: Decimal | None = None
     time_in_force: TimeInForce | None = None
+    post_only: bool = False
     exit_reason: ExitReason | None = None
     signal_id: uuid.UUID | None = None
     position_id: uuid.UUID | None = None
@@ -179,7 +182,9 @@ class OrderManager:
                 reason=msg,
                 ts=now,
             )
-            await reconcile_position_on_order_close(db, order)
+            await reconcile_position_on_order_close(
+                db, order, rules=self.rules, strategy_code=spec.strategy_code
+            )
             await db.commit()
             ORDERS_SUBMITTED.labels(
                 order.mode.value, order.side.value, order.type.value, "local_rejected"
@@ -210,10 +215,11 @@ class OrderManager:
             quantity=order.quantity,
             price=order.price,
             time_in_force=order.time_in_force,
+            post_only=spec.post_only,
         )
         try:
             update = await self.adapter.submit_order(req)
-        except ExchangeRejected as exc:
+        except (ExchangeRejected, ExchangeAuthError) as exc:
             self._transition(
                 db,
                 order,
@@ -222,13 +228,16 @@ class OrderManager:
                 reason=str(exc)[:512],
                 ts=datetime.now(UTC),
             )
-            await reconcile_position_on_order_close(db, order)
+            await reconcile_position_on_order_close(
+                db, order, rules=self.rules, strategy_code=spec.strategy_code
+            )
             await db.commit()
+            label = "auth_rejected" if isinstance(exc, ExchangeAuthError) else "exchange_rejected"
             ORDERS_SUBMITTED.labels(
-                order.mode.value, order.side.value, order.type.value, "exchange_rejected"
+                order.mode.value, order.side.value, order.type.value, label
             ).inc()
             return OrderResult(order=order, position=pos, trade=None)
-        except (TimeoutError, ExchangeUnavailable) as exc:
+        except (TimeoutError, ExchangeUnavailable, ExchangeError) as exc:
             log.warning(
                 "order_submit_unknown",
                 order_id=str(order.id),
@@ -300,6 +309,7 @@ class OrderManager:
                     strategy_code=strategy_code,
                     stop_price=stop_price,
                     take_profit_price=take_profit_price,
+                    rules=self.rules,
                 )
                 if maybe_trade is not None:
                     trade = maybe_trade
@@ -328,7 +338,9 @@ class OrderManager:
             )
 
         if order.state in {OrderState.CANCELED, OrderState.REJECTED, OrderState.EXPIRED}:
-            await reconcile_position_on_order_close(db, order)
+            await reconcile_position_on_order_close(
+                db, order, rules=self.rules, strategy_code=strategy_code
+            )
 
         await db.commit()
         return OrderResult(order=order, position=pos, trade=trade)
@@ -388,7 +400,7 @@ class OrderManager:
                     client_order_id=order.client_order_id,
                     exchange_order_id=order.exchange_order_id,
                 )
-            except (TimeoutError, ExchangeUnavailable) as exc:
+            except (TimeoutError, ExchangeUnavailable, ExchangeError) as exc:
                 log.warning(
                     "order_reconcile_unavailable",
                     order_id=str(order.id),
@@ -438,7 +450,9 @@ class OrderManager:
                         reason="order not found on adapter during reconciliation",
                         ts=current,
                     )
-                await reconcile_position_on_order_close(db, order)
+                await reconcile_position_on_order_close(
+                    db, order, rules=self.rules, strategy_code=strategy_code
+                )
                 await db.commit()
                 pos = await db.get(Position, order.position_id) if order.position_id else None
                 results.append(OrderResult(order=order, position=pos, trade=None))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -15,7 +15,7 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
-from scalper.core.money import plain
+from scalper.core.money import bps, plain
 from scalper.marketdata.models import Candle
 from scalper.ml.bundle import (
     CalibratorSpec,
@@ -63,9 +63,10 @@ class TrainingConfig:
     xgb_colsample_bytree: float = 0.8
     xgb_reg_lambda: float = 2.0
 
-    # Economic evaluation fee assumptions on held-out test window (HYPOTHETICAL)
-    eval_maker_fee_rate: Decimal = Decimal("0.0000")
-    eval_taker_fee_rate: Decimal = Decimal("0.0005")
+    # Economic evaluation fee assumptions on held-out test window (HYPOTHETICAL).
+    # When None, inherits directly from label_spec.{maker_fee_rate,taker_fee_rate}.
+    eval_maker_fee_rate: Decimal | None = None
+    eval_taker_fee_rate: Decimal | None = None
 
     def hyperparams_json(self) -> dict[str, Any]:
         base: dict[str, Any] = {
@@ -152,6 +153,39 @@ def train_model(
     *,
     version: int = 1,
 ) -> TrainingOutput:
+    aligned_spec = (
+        replace(cfg.label_spec, candle_interval=cfg.candle_interval)
+        if cfg.label_spec.candle_interval != cfg.candle_interval
+        else cfg.label_spec
+    )
+    if aligned_spec is not cfg.label_spec:
+        cfg = replace(cfg, label_spec=aligned_spec)
+
+    # Pre-check that take_profit_pct can yield a strictly positive net return after fees/slippage
+    entry_fee = (
+        aligned_spec.maker_fee_rate
+        if aligned_spec.entry_liquidity == "maker"
+        else aligned_spec.taker_fee_rate
+    )
+    exit_fee = aligned_spec.taker_fee_rate
+    slip = bps(aligned_spec.slippage_bps)
+    half_sp = bps(aligned_spec.assumed_spread_bps) / Decimal(2)
+    entry_mult = (
+        (Decimal(1) + half_sp) * (Decimal(1) + slip)
+        if aligned_spec.entry_liquidity == "taker"
+        else Decimal(1)
+    )
+    tp_gross_mult = Decimal(1) + aligned_spec.take_profit_pct / Decimal(100)
+    if entry_mult * tp_gross_mult * (Decimal(1) - slip) * (Decimal(1) - exit_fee) <= entry_mult * (
+        Decimal(1) + entry_fee
+    ):
+        raise ValueError(
+            f"take_profit_pct ({plain(aligned_spec.take_profit_pct)}%) does not cover round-trip "
+            f"fees + exit slippage (entry_fee={plain(entry_fee)}, exit_fee={plain(exit_fee)}, "
+            f"slippage_bps={plain(aligned_spec.slippage_bps)}); increase take_profit_pct or lower "
+            "fee tier assumptions"
+        )
+
     ds = build_labeled_dataset(
         candles,
         cfg.label_spec,
@@ -160,14 +194,22 @@ def train_model(
         strategy_params=cfg.strategy_params,
     )
     embargo = cfg.embargo_bars if cfg.embargo_bars is not None else cfg.label_spec.horizon_bars
-    split = purged_chronological_split(
-        ds.bar_indices,
-        ds.event_end_indices,
-        ds.timestamps,
-        train_frac=cfg.train_frac,
-        val_frac=cfg.val_frac,
-        embargo_bars=embargo,
-    )
+    try:
+        split = purged_chronological_split(
+            ds.bar_indices,
+            ds.event_end_indices,
+            ds.timestamps,
+            train_frac=cfg.train_frac,
+            val_frac=cfg.val_frac,
+            embargo_bars=embargo,
+        )
+    except ValueError as exc:
+        if cfg.label_spec.candidate_only:
+            raise ValueError(
+                f"{exc} (candidate_only=true matched {len(ds.y)} candidate strategy bars; "
+                "backfill a longer lookback window or set candidate_only=false)"
+            ) from exc
+        raise
 
     X_train, y_train = ds.X[split.train_idx], ds.y[split.train_idx]
     X_val, y_val = ds.X[split.val_idx], ds.y[split.val_idx]
@@ -372,13 +414,25 @@ def _run_economic_test(
             net_pnl_lift=Decimal(0),
         )
 
+    maker_fee = (
+        cfg.eval_maker_fee_rate
+        if cfg.eval_maker_fee_rate is not None
+        else cfg.label_spec.maker_fee_rate
+    )
+    taker_fee = (
+        cfg.eval_taker_fee_rate
+        if cfg.eval_taker_fee_rate is not None
+        else cfg.label_spec.taker_fee_rate
+    )
+    params = dict(cfg.strategy_params)
+    params.setdefault("entry_liquidity", cfg.label_spec.entry_liquidity)
     common = dict(
         symbol=cfg.symbol,
         candle_interval=cfg.candle_interval,
         strategy_code=cfg.strategy_code,
-        strategy_params=dict(cfg.strategy_params),
-        maker_fee_rate=cfg.eval_maker_fee_rate,
-        taker_fee_rate=cfg.eval_taker_fee_rate,
+        strategy_params=params,
+        maker_fee_rate=maker_fee,
+        taker_fee_rate=taker_fee,
         assumed_spread_bps=cfg.label_spec.assumed_spread_bps,
         slippage_bps=cfg.label_spec.slippage_bps,
         take_profit_pct=cfg.label_spec.take_profit_pct,

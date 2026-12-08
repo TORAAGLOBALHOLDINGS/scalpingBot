@@ -116,4 +116,69 @@ describe("BotsAndBacktestPage triple-gated live confirmation UI", () => {
       expect(confirmCalls).toBe(1);
     });
   });
+
+  it("warns when take-profit is below 1.5x fee-tier round-trip cost and applies viable target preset", async () => {
+    const user = userEvent.setup();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/bots")) {
+          return new Response(JSON.stringify([SAMPLE_BOT]), { status: 200 });
+        }
+        if (url.endsWith(`/api/bots/${SAMPLE_BOT.id}`)) {
+          return new Response(JSON.stringify(SAMPLE_BOT), { status: 200 });
+        }
+        if (url.includes("/api/backtests")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.endsWith("/api/exchanges")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "acct-1",
+                exchange: "coinbase",
+                environment: "production",
+                label: "Main Coinbase",
+                status: "active",
+                key_hint: "9f2a",
+                can_trade: true,
+                transfer_enabled: false,
+                fee_tier: {
+                  maker_rate: "0.004",
+                  taker_rate: "0.006",
+                  tier_name: "Advanced 1",
+                },
+                last_validated_at: "2026-12-07T00:00:00Z",
+                last_error: null,
+                created_at: "2026-12-07T00:00:00Z",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        throw new Error(`Unhandled fetch ${url}`);
+      })
+    );
+
+    render(<BotsAndBacktestPage />);
+
+    const banner = await screen.findByTestId("fee-viability-banner");
+    await waitFor(() => {
+      expect(banner).toHaveTextContent("Advanced 1");
+      expect(banner).toHaveTextContent("Below 1.5x round-trip cost");
+    });
+
+    const presetBtn = screen.getByTestId("apply-viable-tp-btn");
+    await user.click(presetBtn);
+
+    await waitFor(() => {
+      expect(banner).toHaveTextContent("Viable net-positive edge target");
+    });
+    const tpInput = screen.getByLabelText("Take Profit (%)") as HTMLInputElement;
+    expect(Number(tpInput.value)).toBeGreaterThanOrEqual(1.55);
+    const intervalSelect = screen.getByLabelText("Candle") as HTMLSelectElement;
+    expect(intervalSelect.value).toBe("5m");
+  });
 });

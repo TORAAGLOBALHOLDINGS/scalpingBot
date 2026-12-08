@@ -94,6 +94,14 @@ export default function LiveTradingPage() {
   const activeSignal = snapshot?.latest_signal ?? signals[0] ?? null;
 
   const hasLiveBot = snapshot?.bots.some((b) => b.mode === "live" && b.status === "running");
+  const primaryPos = snapshot?.positions[0] ?? null;
+  const chartOverlay = primaryPos
+    ? {
+        entry: primaryPos.avg_entry_price ? Number(primaryPos.avg_entry_price) : null,
+        stop: primaryPos.stop_price ? Number(primaryPos.stop_price) : null,
+        target: primaryPos.take_profit_price ? Number(primaryPos.take_profit_price) : null,
+      }
+    : null;
 
   return (
     <div className="space-y-6">
@@ -205,6 +213,7 @@ export default function LiveTradingPage() {
             <CandlestickChart
               candles={candles}
               latestCandle={interval === "1m" ? snapshot?.latest_candle : null}
+              priceOverlay={chartOverlay}
               height={410}
             />
           </CardContent>
@@ -312,12 +321,21 @@ export default function LiveTradingPage() {
                 <p className="py-4 text-slate-400">Flat — no open BTC spot position.</p>
               ) : (
                 snapshot.positions.map((pos) => {
-                  const mark = lastPrice ? Number(lastPrice) : null;
+                  const mark = bestBid
+                    ? Number(bestBid)
+                    : lastPrice
+                      ? Number(lastPrice)
+                      : null;
                   const entry = pos.avg_entry_price ? Number(pos.avg_entry_price) : null;
                   const qty = Number(pos.quantity);
-                  const unrealized =
+                  const estTakerExitFeeRate = 0.006;
+                  const grossUnrealized =
                     mark !== null && entry !== null && Number.isFinite(qty)
                       ? (mark - entry) * qty
+                      : null;
+                  const netUnrealized =
+                    mark !== null && entry !== null && Number.isFinite(qty)
+                      ? (mark * (1 - estTakerExitFeeRate) - entry) * qty
                       : null;
                   return (
                     <div
@@ -348,11 +366,19 @@ export default function LiveTradingPage() {
                           <span className="text-emerald-300">{fmtUsd(pos.take_profit_price)}</span>
                         </div>
                       </div>
-                      <div className="flex items-center justify-between border-t border-border pt-2">
-                        <span className="text-[11px] text-slate-400">Est. Unrealized (Gross)</span>
-                        <span className={`font-semibold ${pnlColorClass(unrealized)}`}>
-                          {fmtSignedUsd(unrealized)}
-                        </span>
+                      <div className="space-y-1 border-t border-border pt-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] text-slate-400">
+                            Est. Unrealized (Net of Exit Fee)
+                          </span>
+                          <span className={`font-semibold ${pnlColorClass(netUnrealized)}`}>
+                            {fmtSignedUsd(netUnrealized)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[10px] text-slate-500">
+                          <span>Gross Mark-to-Bid</span>
+                          <span>{fmtSignedUsd(grossUnrealized)}</span>
+                        </div>
                       </div>
                     </div>
                   );

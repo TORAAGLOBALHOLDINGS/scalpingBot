@@ -91,8 +91,19 @@ class AuthService:
             details=dict(details),
         )  # fmt: skip
 
-    async def _user_by_email(self, email: str) -> User | None:
-        return (await self.db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    async def _user_by_email(self, email: str, *, for_update: bool = False) -> User | None:
+        stmt = select(User).where(User.email == email)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return (await self.db.execute(stmt)).scalar_one_or_none()
+
+    async def _lock_user(self, user_id: uuid.UUID) -> User:
+        locked = (
+            await self.db.execute(select(User).where(User.id == user_id).with_for_update())
+        ).scalar_one_or_none()
+        if locked is None or not locked.is_active:
+            raise SESSION_INVALID()
+        return locked
 
     async def _issue_email_token(
         self, user: User, purpose: EmailTokenPurpose, ttl: timedelta
@@ -246,7 +257,7 @@ class AuthService:
             email = normalize_email(email)
         except AppError:
             raise INVALID_CREDENTIALS() from None
-        user = await self._user_by_email(email)
+        user = await self._user_by_email(email, for_update=True)
         now = utcnow()
 
         password_ok = passwords.verify_password(user.password_hash if user else None, password)
@@ -262,13 +273,14 @@ class AuthService:
 
         if user.mfa_enabled:
             if not totp_code:
-                raise AppError(401, "mfa_required", "Enter the code from your authenticator app")
-            secret = self._mfa_secret(user)
-            step = totp.match_totp_step(secret, totp_code, last_used_step=user.mfa_last_step)
-            if step is None:
+                raise AppError(
+                    401,
+                    "mfa_required",
+                    "Enter the code from your authenticator app or a recovery code",
+                )
+            if not self.verify_mfa_challenge(user, totp_code):
                 await self._register_failure(user, "bad_mfa")
                 raise AppError(401, "invalid_mfa_code", "Invalid authentication code")
-            user.mfa_last_step = step
 
         user.failed_login_count = 0
         user.locked_until = None
@@ -372,27 +384,55 @@ class AuthService:
 
     async def reset_password(self, raw_token: str, new_password: str) -> None:
         user = await self._consume_email_token(raw_token, EmailTokenPurpose.RESET_PASSWORD)
-        user.password_hash = passwords.hash_password(new_password)
-        user.failed_login_count = 0
-        user.locked_until = None
-        await self._revoke_sessions(user.id, "password_reset")
-        self._audit("password_reset", user.id)
+        locked_user = await self._lock_user(user.id)
+        if locked_user.email_verified_at is None:
+            # Proving inbox ownership via reset link verifies email and clears unverified MFA.
+            locked_user.email_verified_at = utcnow()
+            locked_user.mfa_enabled = False
+            locked_user.mfa_secret_enc = None
+            locked_user.mfa_last_step = None
+            locked_user.mfa_recovery_hashes = []
+        locked_user.password_hash = passwords.hash_password(new_password)
+        locked_user.failed_login_count = 0
+        locked_user.locked_until = None
+        await self._revoke_sessions(locked_user.id, "password_reset")
+        self._audit("password_reset", locked_user.id)
         await self.db.commit()
         await self._send(
-            user.email,
+            locked_user.email,
             "Your Scalper password was changed",
             "Your password was reset and all sessions were signed out. "
             "If this wasn't you, contact support immediately.",
         )
 
     async def change_password(
-        self, user: User, current_session: UserSession, current: str, new: str
+        self,
+        user: User,
+        current_session: UserSession,
+        current: str,
+        new: str,
+        totp_code: str | None = None,
     ) -> None:
-        if not passwords.verify_password(user.password_hash, current):
+        locked_user = await self._lock_user(user.id)
+        if not passwords.verify_password(locked_user.password_hash, current):
+            await self._register_failure(locked_user, "bad_current_password")
             raise AppError(400, "invalid_password", "Current password is incorrect")
-        user.password_hash = passwords.hash_password(new)
-        await self._revoke_sessions(user.id, "password_changed", except_id=current_session.id)
-        self._audit("password_changed", user.id)
+        if locked_user.mfa_enabled:
+            if not totp_code:
+                raise AppError(
+                    401,
+                    "mfa_required",
+                    "Enter your 6-digit authenticator code or recovery code to change password",
+                )
+            if not self.verify_mfa_challenge(locked_user, totp_code):
+                await self._register_failure(locked_user, "bad_mfa_password_change")
+                raise AppError(400, "invalid_mfa_code", "Invalid authentication code")
+        locked_user.password_hash = passwords.hash_password(new)
+        locked_user.failed_login_count = 0
+        await self._revoke_sessions(
+            locked_user.id, "password_changed", except_id=current_session.id
+        )
+        self._audit("password_changed", locked_user.id)
         await self.db.commit()
 
     # ---------------------------------------------------------------------- MFA
@@ -401,37 +441,89 @@ class AuthService:
             raise AppError(400, "mfa_not_configured", "MFA is not configured")
         return self.keys.open_text(str(user.id), MFA_FIELD, user.mfa_secret_enc)
 
+    def verify_mfa_challenge(self, locked_user: User, code: str) -> bool:
+        """Verify either a 6-digit TOTP code or a single-use recovery code on ``locked_user``."""
+        step = totp.match_totp_step(
+            self._mfa_secret(locked_user), code, last_used_step=locked_user.mfa_last_step
+        )
+        if step is not None:
+            locked_user.mfa_last_step = step
+            return True
+        remaining = totp.consume_recovery_code(code, locked_user.mfa_recovery_hashes or [])
+        if remaining is not None:
+            locked_user.mfa_recovery_hashes = remaining
+            self._audit("mfa_recovery_code_used", locked_user.id, remaining=len(remaining))
+            return True
+        return False
+
     async def mfa_setup(self, user: User) -> tuple[str, str]:
-        if user.mfa_enabled:
+        locked_user = await self._lock_user(user.id)
+        if locked_user.mfa_enabled:
             raise AppError(409, "mfa_already_enabled", "MFA is already enabled")
         secret = totp.new_totp_secret()
-        user.mfa_secret_enc = self.keys.seal_text(str(user.id), MFA_FIELD, secret)
-        user.mfa_last_step = None
-        self._audit("mfa_setup_started", user.id)
+        locked_user.mfa_secret_enc = self.keys.seal_text(str(locked_user.id), MFA_FIELD, secret)
+        locked_user.mfa_last_step = None
+        locked_user.mfa_recovery_hashes = []
+        self._audit("mfa_setup_started", locked_user.id)
         await self.db.commit()
-        return secret, totp.provisioning_uri(secret, user.email)
+        return secret, totp.provisioning_uri(secret, locked_user.email)
 
-    async def mfa_enable(self, user: User, code: str) -> None:
-        if user.mfa_enabled:
+    async def mfa_enable(self, user: User, code: str) -> list[str]:
+        locked_user = await self._lock_user(user.id)
+        if locked_user.mfa_enabled:
             raise AppError(409, "mfa_already_enabled", "MFA is already enabled")
-        step = totp.match_totp_step(self._mfa_secret(user), code)
+        step = totp.match_totp_step(
+            self._mfa_secret(locked_user), code, last_used_step=locked_user.mfa_last_step
+        )
         if step is None:
             raise AppError(400, "invalid_mfa_code", "Invalid authentication code")
-        user.mfa_enabled = True
-        user.mfa_last_step = step
-        self._audit("mfa_enabled", user.id)
+        recovery_codes, recovery_hashes = totp.generate_recovery_codes()
+        locked_user.mfa_enabled = True
+        locked_user.mfa_last_step = step
+        locked_user.mfa_recovery_hashes = recovery_hashes
+        self._audit("mfa_enabled", locked_user.id, recovery_codes_issued=len(recovery_codes))
         await self.db.commit()
+        return recovery_codes
+
+    async def mfa_regenerate_recovery_codes(
+        self, user: User, password: str, code: str
+    ) -> list[str]:
+        locked_user = await self._lock_user(user.id)
+        if not locked_user.mfa_enabled:
+            raise AppError(400, "mfa_not_enabled", "MFA is not enabled")
+        if not passwords.verify_password(locked_user.password_hash, password):
+            await self._register_failure(locked_user, "bad_mfa_regen_password")
+            raise AppError(400, "invalid_password", "Current password is incorrect")
+        step = totp.match_totp_step(
+            self._mfa_secret(locked_user), code, last_used_step=locked_user.mfa_last_step
+        )
+        if step is None:
+            await self._register_failure(locked_user, "bad_mfa_regen_code")
+            raise AppError(400, "invalid_mfa_code", "Invalid authentication code")
+        recovery_codes, recovery_hashes = totp.generate_recovery_codes()
+        locked_user.mfa_last_step = step
+        locked_user.mfa_recovery_hashes = recovery_hashes
+        self._audit(
+            "mfa_recovery_codes_regenerated",
+            locked_user.id,
+            recovery_codes_issued=len(recovery_codes),
+        )
+        await self.db.commit()
+        return recovery_codes
 
     async def mfa_disable(self, user: User, password: str, code: str) -> None:
-        if not user.mfa_enabled:
+        locked_user = await self._lock_user(user.id)
+        if not locked_user.mfa_enabled:
             raise AppError(400, "mfa_not_enabled", "MFA is not enabled")
-        if not passwords.verify_password(user.password_hash, password):
+        if not passwords.verify_password(locked_user.password_hash, password):
+            await self._register_failure(locked_user, "bad_mfa_disable_password")
             raise AppError(400, "invalid_password", "Current password is incorrect")
-        step = totp.match_totp_step(self._mfa_secret(user), code, last_used_step=user.mfa_last_step)
-        if step is None:
+        if not self.verify_mfa_challenge(locked_user, code):
+            await self._register_failure(locked_user, "bad_mfa_disable_code")
             raise AppError(400, "invalid_mfa_code", "Invalid authentication code")
-        user.mfa_enabled = False
-        user.mfa_secret_enc = None
-        user.mfa_last_step = None
-        self._audit("mfa_disabled", user.id)
+        locked_user.mfa_enabled = False
+        locked_user.mfa_secret_enc = None
+        locked_user.mfa_last_step = None
+        locked_user.mfa_recovery_hashes = []
+        self._audit("mfa_disabled", locked_user.id)
         await self.db.commit()

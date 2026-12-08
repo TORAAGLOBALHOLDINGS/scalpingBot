@@ -1,17 +1,22 @@
 "use client";
 
 import {
+  AlertTriangle,
   CheckCircle2,
+  Download,
   KeyRound,
   Laptop,
   Lock,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   UserCog,
 } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
+import { ConfirmDialog } from "@/components/confirm-dialog";
+import { QrCodeSvg } from "@/components/qr-code-svg";
 import { ErrorBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,21 +27,60 @@ import type {
   BalancesResponse,
   ConnectExchangeResponse,
   ExchangeAccount,
+  MfaEnableResponse,
   MfaSetupResponse,
+  RiskProfile,
   SessionInfo,
+  SupportedExchange,
 } from "@/lib/types";
-import { fmtDateTime, fmtPct } from "@/lib/utils";
+import { fmtDateTime, fmtPct, fmtSignedUsd, fmtUsd } from "@/lib/utils";
+
+const DEFAULT_EXCHANGES: SupportedExchange[] = [
+  {
+    id: "coinbase",
+    display_name: "Coinbase Advanced Trade",
+    environments: ["production"],
+    default_symbol: "BTC/USD",
+    credential_fields: [
+      {
+        name: "api_key",
+        label: "CDP API Key Name",
+        help: "organizations/.../apiKeys/...",
+        multiline: false,
+      },
+      {
+        name: "api_secret",
+        label: "CDP ECDSA Private Key",
+        help: "PEM ECDSA or Ed25519 private key (write-only)",
+        multiline: true,
+      },
+    ],
+    setup_instructions: [
+      "Sign in at portal.cdp.coinbase.com -> API keys -> Create API key.",
+      "Enable VIEW and TRADE permissions only. Keep TRANSFER disabled.",
+    ],
+  },
+];
 
 export default function SettingsPage() {
   const { user, refreshUser, logout } = useAuth();
 
-  // Exchange accounts
+  // Exchange accounts & dynamic discovery
+  const [supportedExchanges, setSupportedExchanges] =
+    useState<SupportedExchange[]>(DEFAULT_EXCHANGES);
+  const [exchangeId, setExchangeId] = useState("coinbase");
   const [accounts, setAccounts] = useState<ExchangeAccount[]>([]);
   const [balancesByAcct, setBalancesByAcct] = useState<Record<string, BalancesResponse>>({});
   const [env, setEnv] = useState<"production" | "sandbox">("production");
   const [label, setLabel] = useState("coinbase-primary");
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
+  const [pendingDisconnect, setPendingDisconnect] = useState<ExchangeAccount | null>(null);
+
+  // Account-wide risk profile
+  const [riskProfile, setRiskProfile] = useState<RiskProfile | null>(null);
+  const [acctMaxDailyLoss, setAcctMaxDailyLoss] = useState("");
+  const [acctMaxExposure, setAcctMaxExposure] = useState("");
 
   // Profile & notifications
   const [displayName, setDisplayName] = useState(user?.display_name ?? "");
@@ -47,10 +91,20 @@ export default function SettingsPage() {
   // Password & MFA
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
+  const [passwordTotpCode, setPasswordTotpCode] = useState("");
   const [mfaSetup, setMfaSetup] = useState<MfaSetupResponse | null>(null);
   const [mfaCode, setMfaCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [mfaDisablePassword, setMfaDisablePassword] = useState("");
   const [mfaDisableCode, setMfaDisableCode] = useState("");
+  const [regenPassword, setRegenPassword] = useState("");
+  const [regenTotpCode, setRegenTotpCode] = useState("");
+
+  // GDPR Account Deletion Modal
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deletePassword, setDeletePassword] = useState("");
+  const [deleteMfaCode, setDeleteMfaCode] = useState("");
+  const [deleteConfirmPhrase, setDeleteConfirmPhrase] = useState("");
 
   // Active sessions
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -81,11 +135,38 @@ export default function SettingsPage() {
     } catch {
       setAccounts([]);
     }
+    try {
+      const sup = await apiFetch<SupportedExchange[]>("/api/exchanges/supported");
+      if (Array.isArray(sup) && sup.length > 0) {
+        setSupportedExchanges(sup);
+      }
+    } catch {
+      // keep default Coinbase spec fallback
+    }
+    try {
+      const rp = await apiFetch<RiskProfile>("/api/users/me/risk-profile");
+      setRiskProfile(rp);
+      setAcctMaxDailyLoss(rp.max_daily_loss_quote ?? "");
+      setAcctMaxExposure(rp.max_total_exposure_quote ?? "");
+    } catch {
+      // optional on unverified accounts or constrained mocks
+    }
   }, []);
 
   useEffect(() => {
     void loadSettingsData();
   }, [loadSettingsData]);
+
+  const activeExchangeSpec =
+    supportedExchanges.find((ex) => ex.id === exchangeId) ?? DEFAULT_EXCHANGES[0];
+  const keyField = activeExchangeSpec.credential_fields.find((f) => f.name === "api_key");
+  const secretField = activeExchangeSpec.credential_fields.find((f) => f.name === "api_secret");
+  const keyLabel =
+    activeExchangeSpec.id === "coinbase" ? "CDP API Key Name" : (keyField?.label ?? "API Key");
+  const secretLabel =
+    activeExchangeSpec.id === "coinbase"
+      ? "CDP ECDSA Private Key (PEM — write-only, cleared immediately after submit)"
+      : `${secretField?.label ?? "API Secret"} (write-only)`;
 
   const handleConnectExchange = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -101,7 +182,7 @@ export default function SettingsPage() {
       const res = await apiFetch<ConnectExchangeResponse>("/api/exchanges/connect", {
         method: "POST",
         body: JSON.stringify({
-          exchange: "coinbase",
+          exchange: activeExchangeSpec.id,
           environment: env,
           label: label.trim(),
           api_key: keyToSubmit,
@@ -110,11 +191,11 @@ export default function SettingsPage() {
       });
       const warnSuffix = res.warnings.length > 0 ? ` (${res.warnings.join("; ")})` : "";
       setNotice(
-        `Connected Coinbase account "${res.account.label}" (${res.account.key_hint ?? "encrypted"})${warnSuffix}.`
+        `Connected ${activeExchangeSpec.display_name} account "${res.account.label}" (${res.account.key_hint ?? "encrypted"})${warnSuffix}.`
       );
       await loadSettingsData();
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Failed to connect Coinbase key.");
+      setError(err instanceof ApiClientError ? err.message : "Failed to connect exchange key.");
     } finally {
       setBusy(false);
     }
@@ -151,7 +232,9 @@ export default function SettingsPage() {
     }
   };
 
-  const handleDisconnect = async (accountId: string) => {
+  const handleConfirmDisconnect = async () => {
+    if (!pendingDisconnect) return;
+    const accountId = pendingDisconnect.id;
     setError(null);
     setNotice(null);
     setBusy(true);
@@ -160,10 +243,33 @@ export default function SettingsPage() {
         `/api/exchanges/${accountId}`,
         { method: "DELETE" }
       );
+      setPendingDisconnect(null);
       setNotice(`${res.message}. ${res.next_step ?? ""}`);
       await loadSettingsData();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to disconnect account.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveRiskProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const updated = await apiFetch<RiskProfile>("/api/users/me/risk-profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          max_daily_loss_quote: acctMaxDailyLoss.trim() || null,
+          max_total_exposure_quote: acctMaxExposure.trim() || null,
+        }),
+      });
+      setRiskProfile(updated);
+      setNotice("Account-wide cross-bot risk limits saved.");
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : "Failed to update risk profile.");
     } finally {
       setBusy(false);
     }
@@ -222,10 +328,12 @@ export default function SettingsPage() {
         body: JSON.stringify({
           current_password: currentPassword,
           new_password: newPassword,
+          ...(user?.mfa_enabled ? { totp_code: passwordTotpCode.trim() } : {}),
         }),
       });
       setCurrentPassword("");
       setNewPassword("");
+      setPasswordTotpCode("");
       setNotice(res.message);
       await loadSettingsData();
     } catch (err) {
@@ -237,6 +345,7 @@ export default function SettingsPage() {
 
   const handleMfaSetup = async () => {
     setError(null);
+    setRecoveryCodes([]);
     setBusy(true);
     try {
       const res = await apiFetch<MfaSetupResponse>("/api/auth/mfa/setup", { method: "POST" });
@@ -253,16 +362,43 @@ export default function SettingsPage() {
     setError(null);
     setBusy(true);
     try {
-      const res = await apiFetch<{ message: string }>("/api/auth/mfa/enable", {
+      const res = await apiFetch<MfaEnableResponse>("/api/auth/mfa/enable", {
         method: "POST",
         body: JSON.stringify({ code: mfaCode.trim() }),
       });
       setMfaSetup(null);
       setMfaCode("");
+      setRecoveryCodes(res.recovery_codes ?? []);
       await refreshUser();
       setNotice(res.message);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Invalid TOTP code.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRegenerateRecoveryCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await apiFetch<MfaEnableResponse>("/api/auth/mfa/recovery-codes", {
+        method: "POST",
+        body: JSON.stringify({
+          password: regenPassword,
+          code: regenTotpCode.trim(),
+        }),
+      });
+      setRegenPassword("");
+      setRegenTotpCode("");
+      setRecoveryCodes(res.recovery_codes ?? []);
+      await refreshUser();
+      setNotice(res.message);
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError ? err.message : "Failed to regenerate recovery codes."
+      );
     } finally {
       setBusy(false);
     }
@@ -282,10 +418,56 @@ export default function SettingsPage() {
       });
       setMfaDisablePassword("");
       setMfaDisableCode("");
+      setRecoveryCodes([]);
       await refreshUser();
       setNotice(res.message);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to disable MFA.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportMyData = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      const payload = await apiFetch<Record<string, unknown>>("/api/users/me/export");
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json;charset=utf-8;",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "scalper_account_export.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice("Account archive exported (zero API secrets included).");
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : "Failed to export account archive.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      await apiFetch("/api/users/me", {
+        method: "DELETE",
+        body: JSON.stringify({
+          password: deletePassword,
+          ...(user?.mfa_enabled ? { mfa_code: deleteMfaCode.trim() } : {}),
+          confirm_phrase: deleteConfirmPhrase.trim(),
+        }),
+      });
+      setShowDeleteModal(false);
+      await logout();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : "Account deletion failed.");
     } finally {
       setBusy(false);
     }
@@ -321,8 +503,8 @@ export default function SettingsPage() {
           Exchange Credentials, Account &amp; Security Settings
         </h1>
         <p className="text-xs text-slate-400">
-          Connect restricted non-custodial Coinbase Advanced Trade API keys, configure TOTP 2FA,
-          and manage active sessions.
+          Connect restricted non-custodial exchange API keys, configure TOTP 2FA &amp; recovery
+          codes, enforce account-wide risk caps, and manage active sessions.
         </p>
       </div>
 
@@ -333,12 +515,12 @@ export default function SettingsPage() {
         </div>
       )}
 
-      {/* Coinbase API Connection */}
+      {/* Non-Custodial Exchange API Connection */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-sky-400" />
-            Coinbase Advanced Trade API Connection (Non-Custodial)
+            {activeExchangeSpec.display_name} API Connection (Non-Custodial)
           </CardTitle>
           <Badge variant="emerald">AES-256-GCM Envelope Encrypted</Badge>
         </CardHeader>
@@ -349,15 +531,47 @@ export default function SettingsPage() {
               Mandatory Least-Privilege API Key Policy
             </div>
             Grant <strong>View</strong> and <strong>Trade</strong> permissions only. Keep{" "}
-            <strong>Transfer / Withdrawal permissions DISABLED</strong> — Scalper inspects Coinbase{" "}
+            <strong>Transfer / Withdrawal permissions DISABLED</strong> — Scalper inspects exchange{" "}
             <code className="font-mono">key_permissions</code> and automatically rejects any key
             with <code className="font-mono">can_transfer == true</code>. Never enter wallet seed
             phrases. API secrets are write-only, encrypted server-side, and never returned to the
             browser.
           </div>
 
+          {activeExchangeSpec.setup_instructions.length > 0 && (
+            <ol className="list-inside list-decimal space-y-1 rounded-lg border border-border bg-elevated/40 p-3 text-[11px] text-slate-300">
+              {activeExchangeSpec.setup_instructions.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+          )}
+
           <form onSubmit={handleConnectExchange} className="space-y-4">
-            <div className="grid gap-4 sm:grid-cols-3">
+            <div className="grid gap-4 sm:grid-cols-4">
+              <div className="space-y-1.5">
+                <label htmlFor="cb-exchange" className="text-xs font-medium text-slate-300">
+                  Exchange
+                </label>
+                <Select
+                  id="cb-exchange"
+                  value={exchangeId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setExchangeId(nextId);
+                    const nextSpec = supportedExchanges.find((s) => s.id === nextId);
+                    if (nextSpec?.environments[0]) {
+                      setEnv(nextSpec.environments[0] as "production" | "sandbox");
+                    }
+                  }}
+                >
+                  {supportedExchanges.map((ex) => (
+                    <option key={ex.id} value={ex.id}>
+                      {ex.display_name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
               <div className="space-y-1.5">
                 <label htmlFor="cb-label" className="text-xs font-medium text-slate-300">
                   Account Label
@@ -373,21 +587,24 @@ export default function SettingsPage() {
 
               <div className="space-y-1.5">
                 <label htmlFor="cb-env" className="text-xs font-medium text-slate-300">
-                  Coinbase Environment
+                  Environment
                 </label>
                 <Select
                   id="cb-env"
                   value={env}
                   onChange={(e) => setEnv(e.target.value as "production" | "sandbox")}
                 >
-                  <option value="production">Production (api.coinbase.com)</option>
-                  <option value="sandbox">Static Sandbox (api-sandbox.coinbase.com)</option>
+                  {activeExchangeSpec.environments.map((ev) => (
+                    <option key={ev} value={ev}>
+                      {ev === "production" ? "Production (Live Key)" : "Sandbox"}
+                    </option>
+                  ))}
                 </Select>
               </div>
 
               <div className="space-y-1.5">
                 <label htmlFor="cb-key" className="text-xs font-medium text-slate-300">
-                  CDP API Key Name
+                  {keyLabel}
                 </label>
                 <Input
                   id="cb-key"
@@ -403,7 +620,7 @@ export default function SettingsPage() {
 
             <div className="space-y-1.5">
               <label htmlFor="cb-secret" className="text-xs font-medium text-slate-300">
-                CDP ECDSA Private Key (PEM — write-only, cleared immediately after submit)
+                {secretLabel}
               </label>
               <textarea
                 id="cb-secret"
@@ -452,7 +669,8 @@ export default function SettingsPage() {
                           <span>View: {a.can_view ? "YES" : "NO"}</span>
                           <span>Trade: {a.can_trade ? "YES" : "NO"}</span>
                           <span className="text-emerald-300">
-                            Withdraw/Transfer: {a.transfer_enabled ? "ENABLED (BLOCKED)" : "DISABLED"}
+                            Withdraw/Transfer:{" "}
+                            {a.transfer_enabled ? "ENABLED (BLOCKED)" : "DISABLED"}
                           </span>
                           {a.fee_tier && (
                             <span>
@@ -487,7 +705,7 @@ export default function SettingsPage() {
                               size="sm"
                               variant="danger"
                               disabled={busy}
-                              onClick={() => void handleDisconnect(a.id)}
+                              onClick={() => setPendingDisconnect(a)}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                               Disconnect Key
@@ -518,6 +736,78 @@ export default function SettingsPage() {
               })
             )}
           </div>
+        </CardContent>
+      </Card>
+
+      {/* Account-Wide Cross-Bot Risk Profile */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <ShieldAlert className="h-4 w-4 text-amber-400" />
+            Account-Wide Cross-Bot Risk Limits
+          </CardTitle>
+          {riskProfile && (
+            <div className="flex flex-wrap items-center gap-3 font-mono text-xs text-slate-400">
+              <span>
+                Open Exposure:{" "}
+                <strong className="text-slate-200">
+                  {fmtUsd(riskProfile.current_exposure_quote)}
+                </strong>
+              </span>
+              <span>
+                Today&apos;s Realized:{" "}
+                <strong className="text-slate-200">
+                  {fmtSignedUsd(riskProfile.realized_pnl_today_quote)}
+                </strong>
+              </span>
+            </div>
+          )}
+        </CardHeader>
+        <CardContent>
+          <form onSubmit={handleSaveRiskProfile} className="grid gap-4 text-xs sm:grid-cols-3">
+            <div className="space-y-1.5">
+              <label htmlFor="rp-daily-loss" className="font-medium text-slate-300">
+                Max Account Daily Loss (USD, optional)
+              </label>
+              <Input
+                id="rp-daily-loss"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="No cross-bot cap"
+                value={acctMaxDailyLoss}
+                onChange={(e) => setAcctMaxDailyLoss(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="rp-exposure" className="font-medium text-slate-300">
+                Max Total Open Exposure (USD, optional)
+              </label>
+              <Input
+                id="rp-exposure"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="No cross-bot cap"
+                value={acctMaxExposure}
+                onChange={(e) => setAcctMaxExposure(e.target.value)}
+                className="font-mono"
+              />
+            </div>
+
+            <div className="flex items-end">
+              <Button
+                type="submit"
+                size="sm"
+                disabled={busy}
+                data-testid="save-risk-profile-btn"
+              >
+                Save Account Risk Caps
+              </Button>
+            </div>
+          </form>
         </CardContent>
       </Card>
 
@@ -596,7 +886,7 @@ export default function SettingsPage() {
           </CardContent>
         </Card>
 
-        {/* TOTP MFA & Password */}
+        {/* TOTP MFA, Recovery Codes & Password */}
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
@@ -604,10 +894,35 @@ export default function SettingsPage() {
               Two-Factor Authentication (TOTP) &amp; Password
             </CardTitle>
             <Badge variant={user?.mfa_enabled ? "emerald" : "amber"}>
-              {user?.mfa_enabled ? "2FA Enabled" : "2FA Not Enabled"}
+              {user?.mfa_enabled
+                ? `2FA Enabled (${user.mfa_recovery_codes_remaining ?? 0} recovery codes)`
+                : "2FA Not Enabled"}
             </Badge>
           </CardHeader>
           <CardContent className="space-y-5 text-xs">
+            {recoveryCodes.length > 0 && (
+              <div
+                data-testid="mfa-recovery-codes"
+                className="space-y-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5"
+              >
+                <div className="font-semibold text-amber-200">
+                  Save Your 8 Single-Use Recovery Codes Now
+                </div>
+                <p className="text-[11px] text-amber-100/90">
+                  Each recovery code works once for sign-in, password rotation, or disabling 2FA if
+                  your authenticator device is lost. These codes are hashed in the database and will
+                  not be shown again.
+                </p>
+                <div className="grid grid-cols-2 gap-1.5 rounded bg-surface p-2.5 font-mono text-xs text-emerald-300 sm:grid-cols-4">
+                  {recoveryCodes.map((rc) => (
+                    <span key={rc} className="select-all">
+                      {rc}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {!user?.mfa_enabled ? (
               <div className="space-y-3 rounded-lg border border-border bg-elevated/50 p-3.5">
                 <div className="font-semibold text-slate-200">Authenticator App (TOTP)</div>
@@ -617,11 +932,17 @@ export default function SettingsPage() {
                   </Button>
                 ) : (
                   <form onSubmit={handleMfaEnable} className="space-y-3">
-                    <div>
-                      <div className="text-slate-400">Base32 Secret:</div>
-                      <code className="block break-all rounded bg-surface p-2 font-mono text-sky-300">
-                        {mfaSetup.secret}
-                      </code>
+                    <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
+                      <QrCodeSvg value={mfaSetup.otpauth_uri} />
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="text-slate-300">
+                          Scan with Google Authenticator, 1Password, or Authy, or enter Base32
+                          secret manually:
+                        </div>
+                        <code className="block break-all rounded bg-surface p-2 font-mono text-sky-300">
+                          {mfaSetup.secret}
+                        </code>
+                      </div>
                     </div>
                     <div className="space-y-1">
                       <label htmlFor="mfa-enable-code" className="text-slate-300">
@@ -645,33 +966,65 @@ export default function SettingsPage() {
                 )}
               </div>
             ) : (
-              <form
-                onSubmit={handleMfaDisable}
-                className="space-y-3 rounded-lg border border-border bg-elevated/50 p-3.5"
-              >
-                <div className="font-semibold text-slate-200">Disable TOTP 2FA</div>
-                <div className="grid grid-cols-2 gap-2">
-                  <Input
-                    type="password"
-                    required
-                    placeholder="Current password"
-                    value={mfaDisablePassword}
-                    onChange={(e) => setMfaDisablePassword(e.target.value)}
-                  />
-                  <Input
-                    required
-                    pattern="\d{6}"
-                    maxLength={6}
-                    placeholder="6-digit TOTP"
-                    value={mfaDisableCode}
-                    onChange={(e) => setMfaDisableCode(e.target.value)}
-                    className="font-mono"
-                  />
-                </div>
-                <Button type="submit" size="sm" variant="danger" disabled={busy}>
-                  Disable 2FA
-                </Button>
-              </form>
+              <div className="space-y-3">
+                <form
+                  onSubmit={handleRegenerateRecoveryCodes}
+                  className="space-y-2.5 rounded-lg border border-border bg-elevated/50 p-3.5"
+                >
+                  <div className="font-semibold text-slate-200">
+                    Regenerate Single-Use Recovery Codes
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Input
+                      type="password"
+                      required
+                      placeholder="Current password"
+                      value={regenPassword}
+                      onChange={(e) => setRegenPassword(e.target.value)}
+                    />
+                    <Input
+                      required
+                      pattern="\d{6}"
+                      maxLength={6}
+                      placeholder="6-digit TOTP"
+                      value={regenTotpCode}
+                      onChange={(e) => setRegenTotpCode(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
+                  <Button type="submit" size="sm" variant="secondary" disabled={busy}>
+                    Regenerate 8 Recovery Codes
+                  </Button>
+                </form>
+
+                <form
+                  onSubmit={handleMfaDisable}
+                  className="space-y-2.5 rounded-lg border border-border bg-elevated/50 p-3.5"
+                >
+                  <div className="font-semibold text-slate-200">Disable TOTP 2FA</div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Input
+                      type="password"
+                      required
+                      placeholder="Current password"
+                      value={mfaDisablePassword}
+                      onChange={(e) => setMfaDisablePassword(e.target.value)}
+                    />
+                    <Input
+                      required
+                      pattern="(\d{6}|[A-Za-z0-9]{4}-?[A-Za-z0-9]{4})"
+                      maxLength={9}
+                      placeholder="TOTP or XXXX-XXXX"
+                      value={mfaDisableCode}
+                      onChange={(e) => setMfaDisableCode(e.target.value)}
+                      className="font-mono"
+                    />
+                  </div>
+                  <Button type="submit" size="sm" variant="danger" disabled={busy}>
+                    Disable 2FA
+                  </Button>
+                </form>
+              </div>
             )}
 
             <form onSubmit={handleChangePassword} className="space-y-3 border-t border-border pt-4">
@@ -691,6 +1044,17 @@ export default function SettingsPage() {
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
               />
+              {user?.mfa_enabled && (
+                <Input
+                  required
+                  pattern="(\d{6}|[A-Za-z0-9]{4}-?[A-Za-z0-9]{4})"
+                  maxLength={9}
+                  placeholder="6-digit TOTP or recovery code"
+                  value={passwordTotpCode}
+                  onChange={(e) => setPasswordTotpCode(e.target.value)}
+                  className="font-mono"
+                />
+              )}
               <Button type="submit" size="sm" variant="secondary" disabled={busy}>
                 Rotate Password
               </Button>
@@ -745,6 +1109,95 @@ export default function SettingsPage() {
           )}
         </CardContent>
       </Card>
+
+      {/* Data Portability & Crypto-Shredding Account Deletion */}
+      <Card className="border-rose-500/25">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-rose-400" />
+            Data Portability &amp; Permanent Account Deletion
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center justify-between gap-4 text-xs">
+          <p className="max-w-2xl text-slate-400">
+            Download a full JSON archive of your account profile, bots, orders, trades, and audit
+            history (API ciphertexts are never exported), or permanently delete your account and
+            crypto-shred all stored exchange credential envelopes.
+          </p>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              data-testid="export-my-data-btn"
+              onClick={() => void handleExportMyData()}
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export My Data (JSON)
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="dangerSolid"
+              disabled={busy}
+              data-testid="open-delete-account-btn"
+              onClick={() => setShowDeleteModal(true)}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Delete My Account
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Disconnect Exchange Key Confirmation Modal */}
+      <ConfirmDialog
+        open={pendingDisconnect !== null}
+        title="Disconnect & Revoke Exchange API Key?"
+        description={`This immediately wipes the encrypted API key envelope for "${pendingDisconnect?.label ?? ""}" from Scalper. Also revoke the API key inside your exchange portal.`}
+        confirmLabel="Confirm Disconnect"
+        busy={busy}
+        onConfirm={() => void handleConfirmDisconnect()}
+        onCancel={() => setPendingDisconnect(null)}
+      />
+
+      {/* Delete Account Confirmation Modal */}
+      <ConfirmDialog
+        open={showDeleteModal}
+        title="Permanently Delete Account & Crypto-Shred Keys"
+        description="All stored exchange API ciphertexts and wrapped data keys will be overwritten and deleted, all sessions revoked, and your account permanently removed. Active live bots or open live positions must be closed first."
+        confirmLabel="Permanently Delete Account"
+        busy={busy}
+        confirmDisabled={
+          !deletePassword || deleteConfirmPhrase.trim() !== "DELETE MY ACCOUNT"
+        }
+        onConfirm={() => void handleDeleteAccount()}
+        onCancel={() => setShowDeleteModal(false)}
+      >
+        <div className="space-y-2.5">
+          <Input
+            type="password"
+            placeholder="Current password"
+            value={deletePassword}
+            onChange={(e) => setDeletePassword(e.target.value)}
+          />
+          {user?.mfa_enabled && (
+            <Input
+              placeholder="6-digit TOTP or XXXX-XXXX recovery code"
+              value={deleteMfaCode}
+              onChange={(e) => setDeleteMfaCode(e.target.value)}
+              className="font-mono"
+            />
+          )}
+          <Input
+            placeholder='Type "DELETE MY ACCOUNT" to confirm'
+            value={deleteConfirmPhrase}
+            onChange={(e) => setDeleteConfirmPhrase(e.target.value)}
+            className="font-mono"
+          />
+        </div>
+      </ConfirmDialog>
     </div>
   );
 }

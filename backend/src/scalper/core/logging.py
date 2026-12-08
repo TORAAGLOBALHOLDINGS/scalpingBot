@@ -1,8 +1,9 @@
-"""Structured logging with secret redaction."""
+"""Structured logging with key-based and value-pattern secret redaction."""
 
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from collections.abc import MutableMapping
 from typing import Any
@@ -13,6 +14,8 @@ SENSITIVE_KEYS = frozenset(
     {
         "password",
         "password_hash",
+        "current_password",
+        "new_password",
         "secret",
         "api_secret",
         "api_key",
@@ -22,15 +25,43 @@ SENSITIVE_KEYS = frozenset(
         "refresh_token",
         "authorization",
         "cookie",
+        "set-cookie",
         "mfa_secret",
+        "mfa_secret_enc",
+        "recovery_codes",
         "private_key",
         "signature",
+        "credentials_master_key",
+        "jwt_secret",
     }
 )
 REDACTED = "***REDACTED***"
 
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
+_DSN_PW_RE = re.compile(
+    r"\b((?:postgresql(?:\+asyncpg)?|redis|rediss|smtp)://[^:\s/@]*):([^@\s]+)@"
+)
+_OTPAUTH_SECRET_RE = re.compile(r"(?i)(otpauth://[^\s?]+\?[^\s]*?\bsecret=)([A-Z2-7]+=*)")
+
+
+def redact_string(text: str) -> str:
+    if "PRIVATE KEY-----" in text:
+        text = _PEM_RE.sub(REDACTED, text)
+    if "bearer " in text.lower():
+        text = _BEARER_RE.sub(f"Bearer {REDACTED}", text)
+    if "://" in text and "@" in text:
+        text = _DSN_PW_RE.sub(rf"\1:{REDACTED}@", text)
+    if "otpauth://" in text.lower():
+        text = _OTPAUTH_SECRET_RE.sub(rf"\1{REDACTED}", text)
+    return text
+
 
 def _redact(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_string(value)
     if isinstance(value, MutableMapping):
         return {
             k: (REDACTED if str(k).lower() in SENSITIVE_KEYS else _redact(v))

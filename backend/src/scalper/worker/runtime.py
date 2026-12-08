@@ -18,9 +18,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from prometheus_client import start_http_server
-from sqlalchemy import delete, or_
+from sqlalchemy import delete, or_, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from scalper.backtest.service import WORKER_JOB_QUEUE_KEY
 from scalper.core.config import Settings, get_settings
 from scalper.core.db import dispose_engine, get_sessionmaker
 from scalper.core.logging import configure_logging, get_logger
@@ -35,6 +36,7 @@ from scalper.db.models import MarketTrade, OrderbookSnapshot, UserSession
 from scalper.exchanges.registry import get_spec
 from scalper.marketdata.backfill import Backfiller
 from scalper.ml.inference import resolve_pending_predictions
+from scalper.worker.jobs import process_pending_jobs
 
 log = get_logger("worker")
 
@@ -46,6 +48,43 @@ class RetentionSummary:
     pruned_sessions: int
     pruned_trades: int
     pruned_orderbooks: int
+
+
+async def _drop_timescale_chunks_if_hypertable(
+    db: AsyncSession,
+    *,
+    table_name: str,
+    cutoff: datetime,
+) -> int:
+    """Use TimescaleDB ``drop_chunks()`` when ``table_name`` is a hypertable (O(1), zero bloat)."""
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return 0
+    ext = (
+        await db.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"))
+    ).scalar_one_or_none()
+    if ext is None:
+        return 0
+    is_hyper = (
+        await db.execute(
+            text(
+                "SELECT 1 FROM timescaledb_information.hypertables "
+                "WHERE hypertable_schema = 'public' AND hypertable_name = :tbl"
+            ),
+            {"tbl": table_name},
+        )
+    ).scalar_one_or_none()
+    if is_hyper is None:
+        return 0
+    dropped = (
+        await db.execute(
+            text(
+                "SELECT count(*) FROM drop_chunks( CAST(:tbl AS regclass), older_than => :cutoff )"
+            ),
+            {"tbl": table_name, "cutoff": cutoff},
+        )
+    ).scalar_one()
+    return int(dropped or 0)
 
 
 async def run_retention_cleanup(
@@ -69,6 +108,10 @@ async def run_retention_cleanup(
                 UserSession.revoked_at < sess_cutoff,
             )
         )
+    )
+    await _drop_timescale_chunks_if_hypertable(db, table_name="market_trades", cutoff=trade_cutoff)
+    await _drop_timescale_chunks_if_hypertable(
+        db, table_name="orderbook_snapshots", cutoff=book_cutoff
     )
     trade_res = await db.execute(delete(MarketTrade).where(MarketTrade.ts < trade_cutoff))
     book_res = await db.execute(delete(OrderbookSnapshot).where(OrderbookSnapshot.ts < book_cutoff))
@@ -141,6 +184,12 @@ async def run_maintenance_cycle(
                     orderbook_snapshots=summary.pruned_orderbooks,
                 )
 
+    async def _drain_jobs() -> None:
+        count = await process_pending_jobs(sessions, settings)
+        if count:
+            log.info("worker_async_jobs_processed", count=count)
+
+    await _timed_job("async_jobs", _drain_jobs)
     await _timed_job("resolve_predictions", _score_predictions)
     await _timed_job("gap_repair", _repair_gaps)
     await _timed_job("retention_cleanup", _cleanup)
@@ -159,6 +208,29 @@ async def _worker_heartbeat(stop: asyncio.Event) -> None:
             pass
 
 
+async def _job_consumer_loop(
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    stop: asyncio.Event,
+) -> None:
+    """Fast background consumer waking immediately via Redis ``BLPOP`` (2s DB fallback)."""
+    redis = get_redis()
+    while not stop.is_set():
+        try:
+            await process_pending_jobs(sessions, settings)
+        except Exception as exc:
+            log.error("worker_job_consumer_failed", error=repr(exc))
+        if stop.is_set():
+            break
+        try:
+            await redis.blpop([WORKER_JOB_QUEUE_KEY], timeout=2)
+        except Exception:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+
+
 async def run_worker(settings: Settings, stop: asyncio.Event) -> None:
     spec = get_spec(settings.md_exchange)
     sessions = get_sessionmaker()
@@ -167,6 +239,9 @@ async def run_worker(settings: Settings, stop: asyncio.Event) -> None:
 
     WORKER_UP.set(1)
     hb_task = asyncio.create_task(_worker_heartbeat(stop), name="worker-heartbeat")
+    jobs_task = asyncio.create_task(
+        _job_consumer_loop(settings, sessions, stop), name="worker-jobs"
+    )
     try:
         while not stop.is_set():
             await run_maintenance_cycle(settings, sessions, backfiller=backfiller)
@@ -177,7 +252,7 @@ async def run_worker(settings: Settings, stop: asyncio.Event) -> None:
     finally:
         WORKER_UP.set(0)
         stop.set()
-        await asyncio.gather(hb_task, return_exceptions=True)
+        await asyncio.gather(hb_task, jobs_task, return_exceptions=True)
         await adapter.close()
 
 

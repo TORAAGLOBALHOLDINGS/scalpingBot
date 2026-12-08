@@ -11,11 +11,13 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import func, select
 
-from scalper.api.deps import CurrentUser, DbSession, ReqCtx
+from scalper.api.deps import CurrentUser, DbSession, Keys, Mailer, ReqCtx, SettingsDep
 from scalper.api.errors import ApiError
+from scalper.api.routers.bots import LiveExecFactoryDep, cancel_bot_open_orders
 from scalper.api.schemas.common import DecimalStr
 from scalper.core.audit import record_audit
 from scalper.core.money import plain
+from scalper.core.notifications import NotificationDispatcher, NotificationEvent
 from scalper.db.models import Bot, BotConfig, RiskEvent
 from scalper.domain.enums import KillSwitchScope, UserRole
 from scalper.risk import kill_switch as ks
@@ -206,7 +208,14 @@ async def status(
 
 @router.post("/kill-switch", response_model=RiskStatus)
 async def kill_switch(
-    body: KillSwitchRequest, user: CurrentUser, db: DbSession, ctx: ReqCtx
+    body: KillSwitchRequest,
+    user: CurrentUser,
+    db: DbSession,
+    keys: Keys,
+    mailer: Mailer,
+    settings: SettingsDep,
+    ctx: ReqCtx,
+    live_exec_factory: LiveExecFactoryDep,
 ) -> RiskStatus:
     scope = KillSwitchScope(body.scope)
     scope_id: uuid.UUID | None
@@ -229,6 +238,41 @@ async def kill_switch(
         await ks.activate(
             db, scope=scope, scope_id=scope_id, reason=body.reason, actor_id=user.id, ip=ctx.ip
         )
+        affected_stmt = select(Bot)
+        if scope is KillSwitchScope.USER:
+            affected_stmt = affected_stmt.where(Bot.user_id == scope_id)
+        elif scope is KillSwitchScope.BOT:
+            affected_stmt = affected_stmt.where(Bot.id == scope_id)
+        affected_bots = list((await db.execute(affected_stmt)).scalars())
+        for b in affected_bots:
+            await cancel_bot_open_orders(
+                db,
+                bot=b,
+                keyring=keys,
+                live_exec_factory=live_exec_factory,
+                live_trading_enabled=settings.live_trading_enabled,
+                reason=f"kill switch: {body.reason}",
+            )
+        await db.commit()
+
+        dispatcher = NotificationDispatcher(email_sender=mailer)
+        recipient_ids = {b.user_id for b in affected_bots} | {user.id}
+        for uid in recipient_ids:
+            await dispatcher.notify_user(
+                db,
+                user_id=uid,
+                event=NotificationEvent(
+                    event_type="kill_switch_activated",
+                    title=f"Emergency Kill Switch Activated ({scope.value})",
+                    message=(
+                        f"Emergency kill switch ({scope.value}) was activated: {body.reason}. "
+                        "Affected bots have been transitioned to HALTED and open exchange orders "
+                        "were requested to cancel."
+                    ),
+                    bot_id=scope_id if scope is KillSwitchScope.BOT else None,
+                    details={"scope": scope.value, "reason": body.reason},
+                ),
+            )
     else:
         await ks.clear(db, scope=scope, scope_id=scope_id, actor_id=user.id, ip=ctx.ip)
     return await status(user, db)

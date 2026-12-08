@@ -9,16 +9,25 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from scalper.accounting.fees import DEFAULT_MAKER_RATE, DEFAULT_TAKER_RATE
-from scalper.api.deps import CurrentUser, DbSession, ReqCtx, VerifiedUser
+from scalper.api.deps import (
+    CurrentUser,
+    DbSession,
+    Limiter,
+    ReqCtx,
+    SettingsDep,
+    VerifiedUser,
+    enforce_limit,
+)
 from scalper.api.errors import ApiError
 from scalper.api.schemas.common import DecimalStr
 from scalper.backtest.engine import BacktestConfig
 from scalper.backtest.metrics import HYPOTHETICAL_DISCLAIMER
-from scalper.backtest.service import execute_backtest_run
+from scalper.backtest.service import enqueue_backtest_run, process_backtest_run
 from scalper.core.audit import record_audit
+from scalper.core.ratelimit import BACKTEST_USER
 from scalper.db.models import BacktestRun, BacktestTrade
 from scalper.domain.enums import ExitReason, RunStatus, TradeOutcome
 
@@ -52,6 +61,7 @@ class BacktestCreateRequest(BaseModel):
     max_slippage_bps: Decimal = Field(default=Decimal("10"), ge=0, le=1000)
     min_ai_confidence: Decimal = Field(default=Decimal("0.55"), ge=0, le=1)
     use_ai_filter: bool = False
+    allow_in_sample: bool = False
     max_trades_per_day: int = Field(default=30, ge=1, le=1000)
     loss_streak_cooldown_n: int = Field(default=3, ge=1, le=50)
     cooldown_minutes: int = Field(default=30, ge=0, le=10080)
@@ -98,13 +108,34 @@ class BacktestDetailOut(BacktestSummaryOut):
     trades: list[BacktestTradeOut]
 
 
-@router.post("", status_code=status.HTTP_201_CREATED, response_model=BacktestDetailOut)
+@router.post("", status_code=status.HTTP_202_ACCEPTED, response_model=BacktestDetailOut)
 async def create_backtest(
     body: BacktestCreateRequest,
     user: VerifiedUser,
     db: DbSession,
+    limiter: Limiter,
+    settings: SettingsDep,
     ctx: ReqCtx,
+    wait: bool = False,
 ) -> BacktestDetailOut:
+    await enforce_limit(limiter, BACKTEST_USER, str(user.id))
+    active_runs = (
+        await db.execute(
+            select(func.count())
+            .select_from(BacktestRun)
+            .where(
+                BacktestRun.user_id == user.id,
+                BacktestRun.status.in_([RunStatus.PENDING, RunStatus.RUNNING]),
+            )
+        )
+    ).scalar_one()
+    if int(active_runs) >= settings.max_concurrent_backtests_per_user:
+        raise ApiError(
+            429,
+            "backtest_quota_exceeded",
+            f"Maximum concurrent backtest jobs ({settings.max_concurrent_backtests_per_user}) "
+            "already queued or running for your account.",
+        )
     cfg = BacktestConfig(
         symbol=body.symbol,
         candle_interval=body.candle_interval,
@@ -132,13 +163,19 @@ async def create_backtest(
         max_hold_minutes=body.max_hold_minutes,
     )
     try:
-        run, trade_rows, _ = await execute_backtest_run(
+        run = await enqueue_backtest_run(
             db,
             user_id=user.id,
             cfg=cfg,
             data_start=body.data_start,
             data_end=body.data_end,
+            allow_in_sample=body.allow_in_sample,
         )
+        trade_rows: list[BacktestTrade] = []
+        if wait:
+            processed = await process_backtest_run(db, run.id)
+            if processed is not None:
+                run, trade_rows, _ = processed
     except KeyError as exc:
         raise ApiError(404, "strategy_not_found", str(exc)) from exc
     except ValueError as exc:
@@ -146,7 +183,7 @@ async def create_backtest(
 
     record_audit(
         db,
-        action="backtest_executed",
+        action="backtest_queued" if not wait else "backtest_executed",
         user_id=user.id,
         entity_type="backtest_run",
         entity_id=run.id,
@@ -154,7 +191,7 @@ async def create_backtest(
         details={
             "symbol": run.symbol,
             "interval": run.candle_interval,
-            "trades": len(trade_rows),
+            "status": run.status.value,
             "hypothetical": True,
         },
     )

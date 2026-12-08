@@ -12,6 +12,7 @@ from scalper.api.csrf import CsrfMiddleware
 from scalper.api.errors import install_error_handlers
 from scalper.api.middleware import RequestContextMiddleware
 from scalper.api.routers import (
+    admin,
     ai,
     auth,
     backtests,
@@ -58,7 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=s.cors_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PATCH", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
         allow_headers=["Content-Type", "X-CSRF-Token", "X-Request-ID"],
     )
     app.add_middleware(RequestContextMiddleware)
@@ -66,6 +67,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(users.router)
+    app.include_router(admin.router)
     app.include_router(exchanges.router)
     app.include_router(market.router)
     app.include_router(risk.router)

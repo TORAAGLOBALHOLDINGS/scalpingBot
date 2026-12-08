@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -18,6 +20,8 @@ from scalper.api.schemas.common import DecimalStr
 from scalper.core.money import plain, quantize_db
 from scalper.db.models import (
     Bot,
+    ExchangeAccount,
+    ExchangeBalanceSnapshot,
     Order,
     OrderFill,
     PaperSession,
@@ -226,6 +230,92 @@ async def list_trades(
     ]
 
 
+def _csv_safe_text(val: str) -> str:
+    if val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{val}"
+    return val
+
+
+@router.get("/trades/export.csv")
+async def export_trades_csv(
+    user: CurrentUser,
+    db: DbSession,
+    bot_id: uuid.UUID | None = None,
+    mode: TradingMode | None = None,
+    outcome: TradeOutcome | None = None,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 2000,
+) -> Response:
+    if bot_id is not None:
+        await _verify_bot_owned(db, bot_id, user.id)
+    stmt = (
+        select(Trade)
+        .join(Bot, Bot.id == Trade.bot_id)
+        .where(Bot.user_id == user.id)
+        .order_by(Trade.exit_time.desc())
+        .limit(limit)
+    )
+    if bot_id is not None:
+        stmt = stmt.where(Trade.bot_id == bot_id)
+    if mode is not None:
+        stmt = stmt.where(Trade.mode == mode)
+    if outcome is not None:
+        stmt = stmt.where(Trade.outcome == outcome)
+
+    rows = list((await db.execute(stmt)).scalars())
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "trade_id",
+            "bot_id",
+            "position_id",
+            "mode",
+            "hypothetical",
+            "symbol",
+            "strategy_code",
+            "entry_time",
+            "exit_time",
+            "entry_price",
+            "exit_price",
+            "quantity",
+            "gross_pnl",
+            "fees_quote",
+            "net_pnl",
+            "return_pct",
+            "outcome",
+            "exit_reason",
+        ]
+    )
+    for t in rows:
+        writer.writerow(
+            [
+                str(t.id),
+                str(t.bot_id),
+                str(t.position_id),
+                t.mode.value,
+                "true" if t.mode is not TradingMode.LIVE else "false",
+                _csv_safe_text(t.symbol),
+                _csv_safe_text(t.strategy_code),
+                t.entry_time.isoformat(),
+                t.exit_time.isoformat(),
+                plain(t.entry_price),
+                plain(t.exit_price),
+                plain(t.quantity),
+                plain(t.gross_pnl),
+                plain(t.fees_quote),
+                plain(t.net_pnl),
+                plain(t.return_pct),
+                t.outcome.value,
+                t.exit_reason.value,
+            ]
+        )
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="scalper_trades.csv"'},
+    )
+
+
 @router.get("/orders", response_model=list[OrderOut])
 async def list_orders(
     user: CurrentUser,
@@ -412,12 +502,16 @@ async def get_performance(
     pf = quantize_db(win_sum / loss_sum) if loss_sum > 0 else None
 
     paper_balances: dict[str, str] | None = None
-    base_equity = Decimal("10000")
-    if mode is TradingMode.PAPER:
+    base_equity = Decimal(0)
+    if mode in {TradingMode.PAPER, TradingMode.SANDBOX}:
         ps_stmt = (
             select(PaperSession)
             .join(Bot, Bot.id == PaperSession.bot_id)
-            .where(Bot.user_id == user.id, PaperSession.status == RunStatus.RUNNING)
+            .where(
+                Bot.user_id == user.id,
+                Bot.mode == mode,
+                PaperSession.status == RunStatus.RUNNING,
+            )
         )
         if bot_id is not None:
             ps_stmt = ps_stmt.where(PaperSession.bot_id == bot_id)
@@ -438,11 +532,47 @@ async def get_performance(
             if start_usd > 0:
                 base_equity = start_usd
             paper_balances = {
+                "USD": plain(usd_total),
+                "BTC": plain(btc_total),
                 "USD_available": plain(usd_avail),
                 "USD_total": plain(usd_total),
                 "BTC_available": plain(btc_avail),
                 "BTC_total": plain(btc_total),
             }
+        else:
+            base_equity = Decimal("10000")
+    else:
+        # Anchor LIVE drawdown to persisted Bot.peak_equity_quote or earliest USD snapshot
+        live_bot_stmt = select(Bot).where(Bot.user_id == user.id, Bot.mode == TradingMode.LIVE)
+        if bot_id is not None:
+            live_bot_stmt = live_bot_stmt.where(Bot.id == bot_id)
+        live_bots = list((await db.execute(live_bot_stmt)).scalars())
+        recorded_peaks = [
+            b.peak_equity_quote
+            for b in live_bots
+            if b.peak_equity_quote and b.peak_equity_quote > 0
+        ]
+        if recorded_peaks:
+            base_equity = sum(recorded_peaks, Decimal(0))
+        else:
+            acct_stmt = select(ExchangeAccount.id).where(ExchangeAccount.user_id == user.id)
+            acct_ids = list((await db.execute(acct_stmt)).scalars())
+            if acct_ids:
+                first_usd_snap = (
+                    await db.execute(
+                        select(ExchangeBalanceSnapshot)
+                        .where(
+                            ExchangeBalanceSnapshot.exchange_account_id.in_(acct_ids),
+                            ExchangeBalanceSnapshot.asset == "USD",
+                        )
+                        .order_by(ExchangeBalanceSnapshot.fetched_at.asc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if first_usd_snap is not None:
+                    snap_total = first_usd_snap.available + first_usd_snap.hold
+                    if snap_total > 0:
+                        base_equity = snap_total
 
     # Realized equity drawdown across closed trades anchored to starting equity.
     eq = base_equity

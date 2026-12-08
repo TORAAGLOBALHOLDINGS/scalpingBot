@@ -15,6 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from scalper.accounting.pnl import Fill, long_round_trip
+from scalper.core.logging import get_logger
 from scalper.core.metrics import TRADES_CLOSED
 from scalper.core.money import quantize_db
 from scalper.db.models import Order, OrderFill, Position, Trade, TradePerformance
@@ -24,7 +25,10 @@ from scalper.domain.enums import (
     TradeOutcome,
     TradingMode,
 )
+from scalper.exchanges.base import ProductRules
 from scalper.execution.state_machine import OPEN_STATES, UNRESOLVED_STATES, decode_exit_reason
+
+log = get_logger("execution.ledger")
 
 
 class LedgerError(Exception):
@@ -53,6 +57,66 @@ async def get_active_position(db: AsyncSession, bot_id: uuid.UUID, symbol: str) 
     return res.scalar_one_or_none()
 
 
+def is_untradable_dust(
+    quantity: Decimal,
+    ref_price: Decimal | None,
+    rules: ProductRules | None,
+) -> bool:
+    """Return True when ``quantity`` is below exchange minimum order size or notional."""
+    if rules is None:
+        return False
+    if quantity <= 0:
+        return True
+    if quantity < rules.base_min_size:
+        return True
+    if ref_price is not None and ref_price > 0 and (quantity * ref_price) < rules.quote_min_size:
+        return True
+    return False
+
+
+def _rescale_level(
+    level: Decimal | None,
+    *,
+    avg_entry_price: Decimal | None,
+    expected_price: Decimal | None,
+) -> Decimal | None:
+    if level is None:
+        return None
+    if (
+        avg_entry_price is not None
+        and avg_entry_price > 0
+        and expected_price is not None
+        and expected_price > 0
+    ):
+        return quantize_db(level * avg_entry_price / expected_price)
+    return quantize_db(level)
+
+
+def _scale_entries_to_quantity(entries: list[Fill], target_qty: Decimal) -> list[Fill]:
+    total_in = sum((f.quantity for f in entries), Decimal(0))
+    if total_in == target_qty or total_in <= 0:
+        return entries
+    ratio = target_qty / total_in
+    scaled: list[Fill] = []
+    running_qty = Decimal(0)
+    for idx, item in enumerate(entries):
+        if idx == len(entries) - 1:
+            q = quantize_db(target_qty - running_qty)
+        else:
+            q = quantize_db(item.quantity * ratio)
+            running_qty = quantize_db(running_qty + q)
+        if q <= 0:
+            continue
+        scaled.append(
+            Fill(
+                price=item.price,
+                quantity=q,
+                fee_quote=quantize_db(item.fee_quote * (q / item.quantity)),
+            )
+        )
+    return scaled
+
+
 async def apply_fill_to_position(
     db: AsyncSession,
     *,
@@ -61,16 +125,20 @@ async def apply_fill_to_position(
     strategy_code: str,
     stop_price: Decimal | None = None,
     take_profit_price: Decimal | None = None,
+    rules: ProductRules | None = None,
 ) -> tuple[Position, Trade | None]:
     """Update the bot's open position from a confirmed ``OrderFill``.
 
-    When an exit fill reduces remaining position quantity to zero, closes the ``Position``,
-    computes round-trip P&L across all entry and exit fills for that position, writes the
-    immutable ``Trade`` record, and updates ``TradePerformance``.
+    When an exit fill reduces remaining position quantity to zero (or untradable exchange dust),
+    closes the ``Position``, computes round-trip P&L across confirmed entry and exit fills, writes
+    the immutable ``Trade`` record, and updates ``TradePerformance``.
     """
     pos: Position | None = None
     if order.position_id is not None:
         pos = await db.get(Position, order.position_id)
+        # Never mutate an already-CLOSED position if a residual slice on an old BUY order arrives.
+        if pos is not None and pos.status is PositionStatus.CLOSED:
+            pos = None
     if pos is None:
         pos = await get_active_position(db, order.bot_id, order.symbol)
 
@@ -96,10 +164,18 @@ async def apply_fill_to_position(
         pos.cost_basis_quote = quantize_db(pos.cost_basis_quote + fill.quote_quantity)
         pos.entry_fees_quote = quantize_db(pos.entry_fees_quote + fill.fee_quote_equiv)
         pos.avg_entry_price = quantize_db(pos.cost_basis_quote / pos.quantity)
-        if stop_price is not None and pos.stop_price is None:
-            pos.stop_price = stop_price
-        if take_profit_price is not None and pos.take_profit_price is None:
-            pos.take_profit_price = take_profit_price
+        if stop_price is not None:
+            pos.stop_price = _rescale_level(
+                stop_price,
+                avg_entry_price=pos.avg_entry_price,
+                expected_price=order.expected_price,
+            )
+        if take_profit_price is not None:
+            pos.take_profit_price = _rescale_level(
+                take_profit_price,
+                avg_entry_price=pos.avg_entry_price,
+                expected_price=order.expected_price,
+            )
         await db.flush()
         return pos, None
 
@@ -111,14 +187,21 @@ async def apply_fill_to_position(
     order.position_id = pos.id
     prev_qty = pos.quantity
     remaining = quantize_db(prev_qty - fill.quantity)
-    if remaining > 0:
+    if remaining > 0 and not is_untradable_dust(remaining, fill.price, rules):
         pos.cost_basis_quote = quantize_db(pos.cost_basis_quote * remaining / prev_qty)
         pos.quantity = remaining
         pos.status = PositionStatus.CLOSING
         await db.flush()
         return pos, None
 
-    # Position fully closed -> compute exact round-trip P&L from all confirmed fills
+    if remaining > 0:
+        log.warning(
+            "position_dust_quarantined_on_exit",
+            bot_id=str(order.bot_id),
+            position_id=str(pos.id),
+            dust_qty=str(remaining),
+        )
+    # Position fully closed (or residual is sub-minimum dust) -> compute exact round-trip P&L
     pos.quantity = Decimal(0)
     pos.cost_basis_quote = Decimal(0)
     pos.status = PositionStatus.CLOSED
@@ -147,7 +230,7 @@ async def _record_closed_trade(
         await db.execute(
             select(Order, OrderFill)
             .join(OrderFill, OrderFill.order_id == Order.id)
-            .where(Order.position_id == pos.id)
+            .where(Order.position_id == pos.id, OrderFill.ts >= pos.opened_at)
             .order_by(OrderFill.ts, OrderFill.created_at)
         )
     ).all()
@@ -168,7 +251,9 @@ async def _record_closed_trade(
         else:
             exit_fills.append(item)
 
-    pnl = long_round_trip(entry_fills, exit_fills)
+    qty_out = quantize_db(sum((f.quantity for f in exit_fills), Decimal(0)))
+    scaled_entries = _scale_entries_to_quantity(entry_fills, qty_out)
+    pnl = long_round_trip(scaled_entries, exit_fills)
     exit_time = pos.closed_at or datetime.now(UTC)
     if exit_time < pos.opened_at:
         exit_time = pos.opened_at
@@ -227,14 +312,47 @@ async def _upsert_daily_performance(db: AsyncSession, *, trade: Trade) -> None:
     await db.flush()
 
 
-async def reconcile_position_on_order_close(db: AsyncSession, order: Order) -> None:
-    """If an exit order terminates without fully closing its position and no other exit
-    order is still open, return the position from ``CLOSING`` to ``OPEN``."""
-    if order.side is not Side.SELL or order.position_id is None:
+async def reconcile_position_on_order_close(
+    db: AsyncSession,
+    order: Order,
+    *,
+    rules: ProductRules | None = None,
+    strategy_code: str = "ema_scalper",
+) -> None:
+    """Handle terminal order closure on an open/closing position.
+
+    * If a partially filled ``BUY`` entry order terminates leaving only sub-minimum untradable
+      dust, close/quarantine the position so ``_maybe_exit`` never loops exit rejections.
+    * If a ``SELL`` exit order terminates without fully closing its position:
+      - if the remaining quantity is untradable dust and at least one exit fill occurred, close
+        the position and record the realized ``Trade``;
+      - otherwise, when no other exit order is still open, return ``CLOSING -> OPEN``.
+    """
+    if order.position_id is None:
         return
     pos = await db.get(Position, order.position_id)
-    if pos is None or pos.status is not PositionStatus.CLOSING or pos.quantity <= 0:
+    if pos is None or pos.status is PositionStatus.CLOSED:
         return
+
+    ref_px = order.avg_fill_price or order.price or order.expected_price or pos.avg_entry_price
+    if order.side is Side.BUY:
+        if pos.quantity > 0 and is_untradable_dust(pos.quantity, ref_px, rules):
+            log.warning(
+                "position_entry_dust_quarantined",
+                bot_id=str(order.bot_id),
+                position_id=str(pos.id),
+                dust_qty=str(pos.quantity),
+            )
+            pos.quantity = Decimal(0)
+            pos.cost_basis_quote = Decimal(0)
+            pos.status = PositionStatus.CLOSED
+            pos.closed_at = order.closed_at or datetime.now(UTC)
+            await db.flush()
+        return
+
+    if pos.status is not PositionStatus.CLOSING or pos.quantity <= 0:
+        return
+
     other_open_exits = (
         await db.execute(
             select(func.count(Order.id)).where(
@@ -245,9 +363,29 @@ async def reconcile_position_on_order_close(db: AsyncSession, order: Order) -> N
             )
         )
     ).scalar_one()
-    if other_open_exits == 0:
-        pos.status = PositionStatus.OPEN
+    if other_open_exits > 0:
+        return
+
+    if is_untradable_dust(pos.quantity, ref_px, rules) and order.filled_qty > 0:
+        log.warning(
+            "position_exit_dust_quarantined_on_cancel",
+            bot_id=str(order.bot_id),
+            position_id=str(pos.id),
+            dust_qty=str(pos.quantity),
+        )
+        pos.quantity = Decimal(0)
+        pos.cost_basis_quote = Decimal(0)
+        pos.status = PositionStatus.CLOSED
+        pos.closed_at = max(order.closed_at or datetime.now(UTC), pos.opened_at)
         await db.flush()
+        trade = await _record_closed_trade(
+            db, pos=pos, exit_order=order, strategy_code=strategy_code
+        )
+        await _upsert_daily_performance(db, trade=trade)
+        return
+
+    pos.status = PositionStatus.OPEN
+    await db.flush()
 
 
 async def ledger_account_stats(

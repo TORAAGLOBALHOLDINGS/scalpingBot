@@ -4,15 +4,24 @@ import {
   ColorType,
   createChart,
   type IChartApi,
+  type IPriceLine,
   type ISeriesApi,
+  LineStyle,
   type UTCTimestamp,
 } from "lightweight-charts";
 import React, { useEffect, useRef } from "react";
 import type { Candle } from "@/lib/types";
 
+export interface ChartPriceOverlay {
+  entry?: number | null;
+  stop?: number | null;
+  target?: number | null;
+}
+
 interface CandlestickChartProps {
   candles: Candle[];
   latestCandle?: Candle | null;
+  priceOverlay?: ChartPriceOverlay | null;
   height?: number;
 }
 
@@ -36,12 +45,14 @@ function toChartBar(c: Candle) {
 export function CandlestickChart({
   candles,
   latestCandle,
+  priceOverlay,
   height = 400,
 }: CandlestickChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const candleSeriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const priceLinesRef = useRef<IPriceLine[]>([]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -101,6 +112,7 @@ export function CandlestickChart({
 
     return () => {
       ro.disconnect();
+      priceLinesRef.current = [];
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -147,8 +159,61 @@ export function CandlestickChart({
     }
   }, [latestCandle]);
 
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    if (!series || typeof series.createPriceLine !== "function") return;
+    for (const pl of priceLinesRef.current) {
+      try {
+        series.removePriceLine(pl);
+      } catch {
+        // ignore stale reference
+      }
+    }
+    priceLinesRef.current = [];
+    if (!priceOverlay) return;
+
+    const specs: Array<{ price?: number | null; title: string; color: string }> = [
+      { price: priceOverlay.entry, title: "ENTRY", color: "#38bdf8" },
+      { price: priceOverlay.stop, title: "STOP", color: "#f43f5e" },
+      { price: priceOverlay.target, title: "TARGET", color: "#10b981" },
+    ];
+    for (const s of specs) {
+      if (typeof s.price === "number" && Number.isFinite(s.price) && s.price > 0) {
+        priceLinesRef.current.push(
+          series.createPriceLine({
+            price: s.price,
+            color: s.color,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: s.title,
+          })
+        );
+      }
+    }
+  }, [priceOverlay?.entry, priceOverlay?.stop, priceOverlay?.target]);
+
+  const hasOverlay =
+    Boolean(priceOverlay?.entry) || Boolean(priceOverlay?.stop) || Boolean(priceOverlay?.target);
+
   return (
     <div className="relative w-full overflow-hidden rounded-lg border border-border bg-surface">
+      {hasOverlay && (
+        <div
+          data-testid="chart-price-overlays"
+          className="flex flex-wrap items-center gap-3 border-b border-border bg-elevated/60 px-3 py-1.5 font-mono text-[11px]"
+        >
+          {priceOverlay?.entry && (
+            <span className="text-sky-300">Entry: ${priceOverlay.entry.toFixed(2)}</span>
+          )}
+          {priceOverlay?.stop && (
+            <span className="text-rose-300">SL: ${priceOverlay.stop.toFixed(2)}</span>
+          )}
+          {priceOverlay?.target && (
+            <span className="text-emerald-300">TP: ${priceOverlay.target.toFixed(2)}</span>
+          )}
+        </div>
+      )}
       {candles.length === 0 && (
         <div className="absolute inset-0 z-10 flex items-center justify-center bg-surface/80 text-xs text-slate-400">
           No historical BTC/USD candles loaded yet — run backfill or start the market-data engine.

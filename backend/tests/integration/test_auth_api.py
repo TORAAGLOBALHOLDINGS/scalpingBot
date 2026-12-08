@@ -305,6 +305,51 @@ async def test_mfa_wrong_code_rejected_on_enable(api: ApiHarness) -> None:
     assert r.status_code == 400
 
 
+async def test_unverified_user_cannot_enrol_mfa_and_mfa_user_must_step_up_on_password_change(
+    api: ApiHarness,
+) -> None:
+    # 1. Unverified user cannot call /api/auth/mfa/setup (blocks pre-verification hijack)
+    await api.csrf()
+    await api.client.post(
+        "/api/auth/register",
+        json={"email": "unverified@example.com", "password": PASSWORD},
+    )
+    verify_token = api.last_token()
+    await api.login(email="unverified@example.com")
+    r_unverified_mfa = await api.client.post("/api/auth/mfa/setup")
+    assert r_unverified_mfa.status_code == 403
+    assert r_unverified_mfa.json()["error"]["code"] == "email_not_verified"
+
+    # 2. Once verified and MFA enabled, changing password requires a fresh TOTP code
+    await api.client.post("/api/auth/verify-email", json={"token": verify_token})
+    setup = (await api.client.post("/api/auth/mfa/setup")).json()
+    secret = setup["secret"]
+    code = pyotp.TOTP(secret).now()
+    assert (await api.client.post("/api/auth/mfa/enable", json={"code": code})).status_code == 200
+
+    # Missing totp_code -> 401 mfa_required
+    r_missing = await api.client.post(
+        "/api/users/me/password",
+        json={"current_password": PASSWORD, "new_password": "Updated-Strong-Pass-99"},
+    )
+    assert r_missing.status_code == 401
+    assert r_missing.json()["error"]["code"] == "mfa_required"
+
+    # Fresh step TOTP -> 200 OK
+    u = await user_row(api, "unverified@example.com")
+    u.mfa_last_step = (u.mfa_last_step or 0) - 2
+    await api.session.flush()
+    r_ok = await api.client.post(
+        "/api/users/me/password",
+        json={
+            "current_password": PASSWORD,
+            "new_password": "Updated-Strong-Pass-99",
+            "totp_code": pyotp.TOTP(secret).now(),
+        },
+    )
+    assert r_ok.status_code == 200
+
+
 # ------------------------------------------------------------------------ RBAC
 async def test_admin_endpoints_require_admin_role(api: ApiHarness) -> None:
     await api.signup_verified()

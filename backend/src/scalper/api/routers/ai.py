@@ -14,21 +14,29 @@ from fastapi import APIRouter, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import desc, select
 
-from scalper.api.deps import AdminUser, CurrentUser, DbSession, ReqCtx, SettingsDep
+from scalper.api.deps import (
+    AdminUser,
+    CurrentUser,
+    DbSession,
+    Limiter,
+    ReqCtx,
+    SettingsDep,
+    enforce_limit,
+)
 from scalper.api.errors import ApiError
 from scalper.api.schemas.common import DecimalStr
-from scalper.core.audit import record_audit
-from scalper.db.models import AIPrediction, Bot, BotConfig, ModelVersion
-from scalper.domain.enums import BotStatus, ModelStatus
+from scalper.core.money import plain
+from scalper.core.ratelimit import AI_RETRAIN_USER
+from scalper.db.models import AIPrediction, BackgroundJob, Bot, BotConfig, ModelVersion
+from scalper.domain.enums import BotStatus, ModelStatus, RunStatus
 from scalper.indicators.batch import realized_volatility
 from scalper.marketdata import store
 from scalper.ml.bundle import LoadedModel
 from scalper.ml.features import OnlineFeatureExtractor
 from scalper.ml.inference import resolve_pending_predictions
-from scalper.ml.labeling import LabelSpec
-from scalper.ml.registry import load_model_version, register_trained_model
-from scalper.ml.training import TrainingConfig, train_model
+from scalper.ml.registry import load_model_version
 from scalper.risk import kill_switch as ks
+from scalper.worker.jobs import enqueue_retrain_job, process_retrain_job
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
@@ -121,10 +129,27 @@ class RetrainRequest(BaseModel):
     horizon_bars: int = Field(default=15, ge=2, le=240)
     assumed_spread_bps: Decimal = Field(default=Decimal("1"), ge=0, le=200)
     slippage_bps: Decimal = Field(default=Decimal("2"), ge=0, le=200)
-    candidate_only: bool = False
+    maker_fee_rate: Decimal = Field(default=Decimal("0.0000"), ge=0, lt=Decimal("0.1"))
+    taker_fee_rate: Decimal = Field(default=Decimal("0.0005"), ge=0, lt=Decimal("0.1"))
+    entry_liquidity: Literal["maker", "taker"] = "maker"
+    candidate_only: bool = True
     confidence_threshold: Decimal = Field(default=Decimal("0.55"), ge=0, le=1)
     auto_promote: bool = True
     force_promote: bool = False
+
+
+class PredictionResolveResponse(BaseModel):
+    resolved_count: int
+
+
+class RetrainJobOut(BaseModel):
+    job_id: uuid.UUID
+    status: RunStatus
+    error: str | None
+    model_version: ModelVersionOut | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
 
 
 @router.get("/predictions", response_model=PredictionsResponse)
@@ -141,13 +166,6 @@ async def list_predictions(
         ).first()
         if owned is None:
             raise ApiError(404, "not_found", "Bot not found")
-
-    try:
-        resolved = await resolve_pending_predictions(db)
-        if resolved:
-            await db.commit()
-    except Exception:
-        await db.rollback()
 
     stmt = (
         select(AIPrediction)
@@ -191,6 +209,19 @@ async def list_predictions(
         ],
         stats=_compute_prediction_stats(recent_rows),
     )
+
+
+@router.post("/predictions/resolve", response_model=PredictionResolveResponse)
+async def resolve_predictions(
+    _user: CurrentUser,
+    db: DbSession,
+    settings: SettingsDep,
+    symbol: str = "BTC/USD",
+) -> PredictionResolveResponse:
+    resolved = await resolve_pending_predictions(db, exchange=settings.md_exchange, symbol=symbol)
+    if resolved:
+        await db.commit()
+    return PredictionResolveResponse(resolved_count=resolved)
 
 
 @router.get("/models", response_model=list[ModelVersionOut])
@@ -243,6 +274,39 @@ async def get_model_status(
             loaded_active = await asyncio.to_thread(load_model_version, active_mv)
         except Exception as exc:
             warnings.append(f"Active model artifact failed integrity check: {exc}")
+
+        mv_spec = active_mv.label_spec or {}
+        mv_interval = str(mv_spec.get("candle_interval", "1m"))
+        mv_tp = Decimal(str(mv_spec.get("take_profit_pct", "0.30")))
+        mv_sl = Decimal(str(mv_spec.get("stop_loss_pct", "0.20")))
+        user_ai_bots = (
+            await db.execute(
+                select(
+                    Bot.name,
+                    BotConfig.candle_interval,
+                    BotConfig.take_profit_pct,
+                    BotConfig.stop_loss_pct,
+                )
+                .join(BotConfig, BotConfig.id == Bot.active_config_id)
+                .where(
+                    Bot.user_id == user.id,
+                    BotConfig.use_ai_filter.is_(True),
+                )
+            )
+        ).all()
+        for b_name, b_int, b_tp, b_sl in user_ai_bots:
+            if b_int != mv_interval:
+                warnings.append(
+                    f"Bot '{b_name}' uses {b_int} candles while active model v{active_mv.version} "
+                    f"was trained on {mv_interval} candles; align timeframes before running."
+                )
+            elif abs(b_tp - mv_tp) > mv_tp * Decimal("0.25") or abs(b_sl - mv_sl) > mv_sl * Decimal(
+                "0.25"
+            ):
+                warnings.append(
+                    f"Bot '{b_name}' TP/SL ({b_tp}%/{b_sl}%) diverges >25% from active model "
+                    f"v{active_mv.version} barrier labels ({mv_tp}%/{mv_sl}%)."
+                )
     else:
         ai_bots = (
             (
@@ -276,8 +340,17 @@ async def get_model_status(
             f"Emergency kill switch active ({', '.join(s.scope.value for s in switches)})."
         )
 
+    active_interval = (
+        str((active_mv.label_spec or {}).get("candle_interval", "1m"))
+        if active_mv is not None
+        else "1m"
+    )
     regime = await _compute_market_regime(
-        db, exchange=settings.md_exchange, symbol=symbol, predictor=loaded_active
+        db,
+        exchange=settings.md_exchange,
+        symbol=symbol,
+        predictor=loaded_active,
+        candle_interval=active_interval if active_interval in {"1m", "5m"} else "1m",
     )
     if regime.volatility_regime == "high":
         warnings.append(
@@ -310,78 +383,86 @@ async def get_model_status(
     )
 
 
-@router.post("/retrain", status_code=status.HTTP_201_CREATED, response_model=ModelVersionOut)
+@router.post("/retrain", status_code=status.HTTP_202_ACCEPTED, response_model=RetrainJobOut)
 async def retrain_model(
     body: RetrainRequest,
     admin: AdminUser,
     db: DbSession,
+    limiter: Limiter,
     settings: SettingsDep,
     ctx: ReqCtx,
-) -> ModelVersionOut:
+    wait: bool = False,
+) -> RetrainJobOut:
+    await enforce_limit(limiter, AI_RETRAIN_USER, str(admin.id))
     now = datetime.now(UTC)
     end = body.data_end or now
     start = body.data_start or (end - timedelta(days=body.lookback_days))
     if end <= start:
         raise ApiError(422, "invalid_range", "data_end must be after data_start")
 
-    candles = await store.load_candles(
-        db, settings.md_exchange, body.symbol, body.candle_interval, start, end
-    )
-    if len(candles) < 120:
-        raise ApiError(
-            422,
-            "insufficient_market_data",
-            f"Found {len(candles)} closed {body.candle_interval} candles; at least 120 are "
-            "required to build purged train/validation/test splits.",
-        )
-
-    tcfg = TrainingConfig(
-        model_name=settings.ml_default_model_name,
-        symbol=body.symbol,
-        candle_interval=body.candle_interval,
-        algorithm=body.algorithm,
-        calibration=body.calibration,
-        label_spec=LabelSpec(
-            take_profit_pct=body.take_profit_pct,
-            stop_loss_pct=body.stop_loss_pct,
-            horizon_bars=body.horizon_bars,
-            assumed_spread_bps=body.assumed_spread_bps,
-            slippage_bps=body.slippage_bps,
-            candidate_only=body.candidate_only,
-        ),
-        confidence_threshold=body.confidence_threshold,
-        auto_promote=body.auto_promote,
-    )
-
-    try:
-        output = await asyncio.to_thread(train_model, candles, tcfg)
-    except ValueError as exc:
-        raise ApiError(422, "training_failed", str(exc)) from exc
-
-    mv, _ = await register_trained_model(
+    payload = {
+        "symbol": body.symbol,
+        "candle_interval": body.candle_interval,
+        "data_start": start.isoformat(),
+        "data_end": end.isoformat(),
+        "algorithm": body.algorithm,
+        "calibration": body.calibration,
+        "take_profit_pct": plain(body.take_profit_pct),
+        "stop_loss_pct": plain(body.stop_loss_pct),
+        "horizon_bars": body.horizon_bars,
+        "assumed_spread_bps": plain(body.assumed_spread_bps),
+        "slippage_bps": plain(body.slippage_bps),
+        "maker_fee_rate": plain(body.maker_fee_rate),
+        "taker_fee_rate": plain(body.taker_fee_rate),
+        "entry_liquidity": body.entry_liquidity,
+        "candidate_only": body.candidate_only,
+        "confidence_threshold": plain(body.confidence_threshold),
+        "auto_promote": body.auto_promote,
+        "force_promote": body.force_promote,
+    }
+    job = await enqueue_retrain_job(
         db,
-        output,
-        artifacts_dir=settings.ml_artifacts_dir,
-        force_promote=body.force_promote,
-    )
-    record_audit(
-        db,
-        action="ai_model_retrained",
-        user_id=admin.id,
-        entity_type="model_version",
-        entity_id=mv.id,
+        admin_id=admin.id,
         ip_address=ctx.ip,
-        details={
-            "name": mv.name,
-            "version": mv.version,
-            "algorithm": mv.algorithm,
-            "status": mv.status.value,
-            "promotion_passed": output.promotion.passed,
-        },
+        payload=payload,
+        settings=settings,
     )
-    await db.commit()
-    await db.refresh(mv)
-    return _mv_out(mv)
+    if wait:
+        processed = await process_retrain_job(db, job.id, settings=settings)
+        if processed is not None:
+            job = processed
+        if job.status is RunStatus.FAILED:
+            raise ApiError(422, "training_failed", job.error or "Model training failed")
+    return await _job_out(db, job)
+
+
+@router.get("/jobs/{job_id}", response_model=RetrainJobOut)
+async def get_retrain_job(
+    job_id: uuid.UUID,
+    _admin: AdminUser,
+    db: DbSession,
+) -> RetrainJobOut:
+    job = await db.get(BackgroundJob, job_id)
+    if job is None:
+        raise ApiError(404, "not_found", "Training job not found")
+    return await _job_out(db, job)
+
+
+async def _job_out(db: DbSession, job: BackgroundJob) -> RetrainJobOut:
+    mv_out: ModelVersionOut | None = None
+    if job.model_version_id is not None:
+        mv = await db.get(ModelVersion, job.model_version_id)
+        if mv is not None:
+            mv_out = _mv_out(mv)
+    return RetrainJobOut(
+        job_id=job.id,
+        status=job.status,
+        error=job.error,
+        model_version=mv_out,
+        created_at=job.created_at,
+        started_at=job.started_at,
+        finished_at=job.finished_at,
+    )
 
 
 def _mv_out(mv: ModelVersion) -> ModelVersionOut:
@@ -461,12 +542,20 @@ async def _compute_market_regime(
     exchange: str,
     symbol: str,
     predictor: LoadedModel | None,
+    candle_interval: str = "1m",
 ) -> MarketRegimeOut:
-    # Load latest stored 1m candles up to now.
+    # Load latest stored candles matching the active model's timeframe (falling back to 1m).
     now = datetime.now(UTC)
+    lookback = timedelta(hours=24 if candle_interval == "5m" else 6)
     candles = await store.load_candles(
-        db, exchange, symbol, "1m", now - timedelta(hours=6), now + timedelta(minutes=1)
+        db, exchange, symbol, candle_interval, now - lookback, now + timedelta(minutes=5)
     )
+    used_interval = candle_interval
+    if len(candles) < 65 and candle_interval != "1m":
+        candles = await store.load_candles(
+            db, exchange, symbol, "1m", now - timedelta(hours=6), now + timedelta(minutes=1)
+        )
+        used_interval = "1m"
     if len(candles) < 65:
         return MarketRegimeOut(
             symbol=symbol,
@@ -521,7 +610,7 @@ async def _compute_market_regime(
         rv = None
 
     conf: Decimal | None = None
-    if predictor is not None and last_vec is not None:
+    if predictor is not None and last_vec is not None and used_interval == candle_interval:
         conf = predictor.predict_proba(last_vec)
 
     return MarketRegimeOut(

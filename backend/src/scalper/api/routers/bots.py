@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, or_, select
 
 from scalper.accounting.fees import DEFAULT_MAKER_RATE, DEFAULT_TAKER_RATE, FeeModel
 from scalper.api.deps import CurrentUser, DbSession, Keys, ReqCtx, SettingsDep, VerifiedUser
@@ -17,6 +18,8 @@ from scalper.api.errors import ApiError
 from scalper.api.routers.exchanges import get_account_adapter_factory
 from scalper.api.schemas.common import DecimalStr
 from scalper.core.audit import record_audit
+from scalper.core.errors import AppError
+from scalper.core.logging import get_logger
 from scalper.core.money import plain
 from scalper.db.models import (
     Bot,
@@ -24,24 +27,40 @@ from scalper.db.models import (
     ExchangeAccount,
     Order,
     OrderEvent,
+    Position,
     Strategy,
 )
 from scalper.domain.enums import (
     BotStatus,
     ExchangeAccountStatus,
     ExchangeEnvironment,
+    ExitReason,
     OrderEventSource,
     OrderState,
+    OrderType,
     PositionStatus,
     RunStatus,
+    Side,
+    TimeInForce,
     TradingMode,
 )
-from scalper.exchanges.base import AccountAdapterFactory, ProductCatalog
+from scalper.exchanges.base import (
+    AccountAdapterFactory,
+    ExchangeError,
+    ExecutionAdapter,
+    ProductCatalog,
+    ProductRules,
+)
+from scalper.exchanges.coinbase.auth import load_signer
+from scalper.exchanges.coinbase.execution import CoinbaseExecutionAdapter
 from scalper.exchanges.registry import get_spec
+from scalper.exchanges.rules import default_product_rules
 from scalper.execution.ledger import get_active_position, reconcile_position_on_order_close
+from scalper.execution.order_manager import OrderManager, OrderSubmission
 from scalper.execution.preflight import (
     LIVE_CONFIRMATION_PHRASE,
     CatalogFactory,
+    decrypt_account_credentials,
     run_preflight,
 )
 from scalper.execution.state_machine import OPEN_STATES
@@ -53,7 +72,11 @@ from scalper.paper.session import (
     persist_wallet,
 )
 from scalper.risk import kill_switch as ks
+from scalper.risk.models import IntentPurpose
+from scalper.security.crypto import KeyRing
 from scalper.strategies.registry import get_strategy
+
+log = get_logger("api.bots")
 
 router = APIRouter(prefix="/api/bots", tags=["bots"])
 
@@ -71,8 +94,33 @@ def get_product_catalog_factory() -> CatalogFactory:
     return _default_catalog_factory
 
 
+LiveExecutionFactory = Callable[
+    [ExchangeEnvironment, str, str, ProductRules, bool], ExecutionAdapter
+]
+
+
+def _default_live_execution_factory(
+    env: ExchangeEnvironment,
+    api_key: str,
+    api_secret: str,
+    rules: ProductRules,
+    live_trading_enabled: bool,
+) -> ExecutionAdapter:
+    return CoinbaseExecutionAdapter(
+        env,
+        load_signer(api_key, api_secret),
+        rules,
+        live_trading_enabled=live_trading_enabled,
+    )
+
+
+def get_live_execution_adapter_factory() -> LiveExecutionFactory:
+    return _default_live_execution_factory
+
+
 AccountFactoryDep = Annotated[AccountAdapterFactory, Depends(get_account_adapter_factory)]
 CatalogFactoryDep = Annotated[CatalogFactory, Depends(get_product_catalog_factory)]
+LiveExecFactoryDep = Annotated[LiveExecutionFactory, Depends(get_live_execution_adapter_factory)]
 
 
 class BotConfigOut(BaseModel):
@@ -246,6 +294,7 @@ class BotStopRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     end_paper_session: bool = False
+    flatten_position: bool = False
 
 
 _CONFIG_FIELDS = (
@@ -288,6 +337,17 @@ async def create_bot(
             "live_confirmation_required",
             "Create the bot in paper or sandbox mode first, then complete "
             "/preflight and /confirm-live.",
+        )
+
+    existing_bot_count = (
+        await db.execute(select(func.count()).select_from(Bot).where(Bot.user_id == user.id))
+    ).scalar_one()
+    if int(existing_bot_count) >= settings.max_bots_per_user:
+        raise ApiError(
+            429,
+            "bot_quota_exceeded",
+            f"Account bot limit ({settings.max_bots_per_user}) reached. "
+            "Stop and delete or reuse an existing bot.",
         )
 
     if body.mode is TradingMode.SANDBOX and body.exchange_account_id is None:
@@ -654,6 +714,44 @@ async def start_bot(
                 "Explicit user confirmation (/confirm-live) is required before "
                 "starting a live bot.",
             )
+        if bot.exchange_account_id is not None:
+            other_live_pos = exists(
+                select(Position.id).where(
+                    Position.bot_id == Bot.id,
+                    Position.mode == TradingMode.LIVE,
+                    Position.status != PositionStatus.CLOSED,
+                )
+            )
+            other_live_ord = exists(
+                select(Order.id).where(
+                    Order.bot_id == Bot.id,
+                    Order.mode == TradingMode.LIVE,
+                    Order.state.in_(list(OPEN_STATES)),
+                )
+            )
+            conflicting_live_bot = (
+                await db.execute(
+                    select(Bot.id)
+                    .where(
+                        Bot.exchange_account_id == bot.exchange_account_id,
+                        Bot.mode == TradingMode.LIVE,
+                        Bot.id != bot.id,
+                        or_(
+                            Bot.status.in_([BotStatus.RUNNING, BotStatus.STARTING]),
+                            other_live_pos,
+                            other_live_ord,
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).first()
+            if conflicting_live_bot is not None:
+                raise ApiError(
+                    409,
+                    "exchange_account_in_use",
+                    "Another live bot is already active or holds an open position/order on this "
+                    "exchange account.",
+                )
         rep = await run_preflight(
             db,
             bot=bot,
@@ -742,18 +840,18 @@ async def start_bot(
     return await _detail_out(db, bot, strat, cfg)
 
 
-@router.post("/{bot_id}/stop", response_model=BotDetailOut)
-async def stop_bot(
-    bot_id: uuid.UUID,
-    user: CurrentUser,
+async def cancel_bot_open_orders(
     db: DbSession,
-    ctx: ReqCtx,
-    body: BotStopRequest | None = None,
-) -> BotDetailOut:
-    req = body or BotStopRequest()
-    bot, strat, cfg = await _load_owned_bot(db, bot_id=bot_id, user_id=user.id)
+    *,
+    bot: Bot,
+    keyring: KeyRing,
+    live_exec_factory: LiveExecutionFactory,
+    live_trading_enabled: bool,
+    reason: str,
+    end_paper_session: bool = False,
+) -> int:
     now = datetime.now(UTC)
-
+    rules = default_product_rules(bot.symbol)
     open_orders = list(
         (
             await db.execute(
@@ -766,7 +864,7 @@ async def stop_bot(
         for ord_row in open_orders:
             prev_state = ord_row.state
             ord_row.state = OrderState.CANCELED
-            ord_row.state_reason = "bot stopped by user"
+            ord_row.state_reason = reason
             ord_row.closed_at = now
             db.add(
                 OrderEvent(
@@ -774,10 +872,10 @@ async def stop_bot(
                     from_state=prev_state,
                     to_state=OrderState.CANCELED,
                     source=OrderEventSource.ENGINE,
-                    payload={"reason": "bot stopped by user"},
+                    payload={"reason": reason},
                 )
             )
-            await reconcile_position_on_order_close(db, ord_row)
+            await reconcile_position_on_order_close(db, ord_row, rules=rules)
             canceled_count += 1
 
         ps = await get_running_paper_session(db, bot.id)
@@ -787,13 +885,219 @@ async def stop_bot(
                 wallet.release("USD", wallet.held("USD"))
                 wallet.release("BTC", wallet.held("BTC"))
                 await persist_wallet(db, ps, wallet)
-            if req.end_paper_session:
+            if end_paper_session:
                 ps.status = RunStatus.COMPLETED
                 ps.ended_at = now
+        return canceled_count
 
-    bot.status = BotStatus.STOPPED
-    bot.stopped_at = now
-    bot.status_reason = "stopped by user"
+    # TradingMode.LIVE: cancel every resting order directly on the exchange adapter.
+    if not open_orders or bot.exchange_account_id is None:
+        return 0
+    try:
+        acct, api_key, api_secret = await decrypt_account_credentials(
+            db, keyring, account_id=bot.exchange_account_id, user_id=bot.user_id
+        )
+    except AppError as exc:
+        log.warning("live_stop_decrypt_failed", bot_id=str(bot.id), error=exc.message)
+        return 0
+    adapter = live_exec_factory(acct.environment, api_key, api_secret, rules, live_trading_enabled)
+    del api_key, api_secret
+    om = OrderManager(adapter, rules, event_source=OrderEventSource.EXCHANGE_REST)
+    try:
+        for ord_row in open_orders:
+            try:
+                await om.cancel(db, ord_row, reason=reason)
+                canceled_count += 1
+            except (TimeoutError, ExchangeError) as exc:
+                log.warning(
+                    "live_stop_cancel_failed",
+                    bot_id=str(bot.id),
+                    order_id=str(ord_row.id),
+                    error=repr(exc),
+                )
+    finally:
+        close_fn = getattr(adapter, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if hasattr(res, "__await__"):
+                await res
+    return canceled_count
+
+
+async def _flatten_bot_position(
+    db: DbSession,
+    *,
+    bot: Bot,
+    strat_code: str,
+    keyring: KeyRing,
+    live_exec_factory: LiveExecutionFactory,
+    live_trading_enabled: bool,
+) -> bool:
+    pos = await get_active_position(db, bot.id, bot.symbol)
+    if pos is None or pos.status is not PositionStatus.OPEN or pos.quantity <= 0:
+        return False
+    now = datetime.now(UTC)
+    rules = default_product_rules(bot.symbol)
+    ref_price = pos.avg_entry_price or Decimal("50000")
+
+    if bot.mode in {TradingMode.PAPER, TradingMode.SANDBOX}:
+        from scalper.core.ids import client_order_id, uuid7
+        from scalper.core.money import quantize_db
+        from scalper.db.models import OrderFill
+        from scalper.execution.ledger import apply_fill_to_position
+
+        ps = await get_running_paper_session(db, bot.id)
+        fees = (
+            FeeModel(
+                Decimal(str(ps.fee_model.get("maker_rate", DEFAULT_MAKER_RATE))),
+                Decimal(str(ps.fee_model.get("taker_rate", DEFAULT_TAKER_RATE))),
+            )
+            if ps is not None and ps.fee_model
+            else FeeModel.from_fee_tier(None)
+        )
+        oid = uuid7()
+        quote_qty = quantize_db(pos.quantity * ref_price)
+        fee_q = quantize_db(quote_qty * fees.taker_rate)
+        ord_row = Order(
+            id=oid,
+            client_order_id=client_order_id(oid),
+            bot_id=bot.id,
+            exchange_account_id=bot.exchange_account_id,
+            position_id=pos.id,
+            mode=bot.mode,
+            symbol=bot.symbol,
+            side=Side.SELL,
+            type=OrderType.MARKET,
+            time_in_force=TimeInForce.IOC,
+            purpose="exit:manual",
+            quantity=pos.quantity,
+            filled_qty=pos.quantity,
+            filled_quote=quote_qty,
+            avg_fill_price=ref_price,
+            fee_total=fee_q,
+            fee_asset=rules.quote_asset,
+            expected_price=ref_price,
+            state=OrderState.FILLED,
+            submitted_at=now,
+            accepted_at=now,
+            closed_at=now,
+        )
+        db.add(ord_row)
+        await db.flush()
+        fill_row = OrderFill(
+            order_id=ord_row.id,
+            exchange_trade_id=f"paper-flatten-{oid}",
+            price=ref_price,
+            quantity=pos.quantity,
+            quote_quantity=quote_qty,
+            fee=fee_q,
+            fee_asset=rules.quote_asset,
+            fee_quote_equiv=fee_q,
+            is_maker=False,
+            ts=now,
+        )
+        db.add(fill_row)
+        await db.flush()
+        await apply_fill_to_position(
+            db, order=ord_row, fill=fill_row, strategy_code=strat_code, rules=rules
+        )
+        if ps is not None:
+            wallet = PaperWallet.from_json(ps.balances)
+            if wallet.avail("BTC") >= fill_row.quantity:
+                wallet.settle_sell(
+                    base_qty=fill_row.quantity,
+                    quote_proceeds=quote_qty,
+                    fee_quote=fee_q,
+                )
+                await persist_wallet(db, ps, wallet)
+        return True
+
+    if not live_trading_enabled or bot.exchange_account_id is None:
+        raise ApiError(
+            409,
+            "live_flatten_unavailable",
+            "Live trading adapter is disabled or missing exchange account.",
+        )
+    acct, api_key, api_secret = await decrypt_account_credentials(
+        db, keyring, account_id=bot.exchange_account_id, user_id=bot.user_id
+    )
+    adapter = live_exec_factory(acct.environment, api_key, api_secret, rules, True)
+    del api_key, api_secret
+    om = OrderManager(adapter, rules, event_source=OrderEventSource.EXCHANGE_REST)
+    try:
+        res = await om.submit(
+            db,
+            OrderSubmission(
+                bot_id=bot.id,
+                mode=TradingMode.LIVE,
+                symbol=bot.symbol,
+                side=Side.SELL,
+                order_type=OrderType.MARKET,
+                quantity=pos.quantity,
+                expected_price=ref_price,
+                purpose=IntentPurpose.EXIT,
+                exit_reason=ExitReason.MANUAL,
+                strategy_code=strat_code,
+                position_id=pos.id,
+                exchange_account_id=bot.exchange_account_id,
+                time_in_force=TimeInForce.IOC,
+            ),
+        )
+        return res.order.state not in {OrderState.REJECTED, OrderState.CANCELED}
+    finally:
+        close_fn = getattr(adapter, "close", None)
+        if callable(close_fn):
+            closed = close_fn()
+            if hasattr(closed, "__await__"):
+                await closed
+
+
+@router.post("/{bot_id}/stop", response_model=BotDetailOut)
+async def stop_bot(
+    bot_id: uuid.UUID,
+    user: CurrentUser,
+    db: DbSession,
+    keys: Keys,
+    settings: SettingsDep,
+    ctx: ReqCtx,
+    live_exec_factory: LiveExecFactoryDep,
+    body: BotStopRequest | None = None,
+) -> BotDetailOut:
+    req = body or BotStopRequest()
+    bot, strat, cfg = await _load_owned_bot(db, bot_id=bot_id, user_id=user.id)
+    now = datetime.now(UTC)
+
+    canceled_count = await cancel_bot_open_orders(
+        db,
+        bot=bot,
+        keyring=keys,
+        live_exec_factory=live_exec_factory,
+        live_trading_enabled=settings.live_trading_enabled,
+        reason="bot stopped by user",
+        end_paper_session=req.end_paper_session,
+    )
+    flattened = False
+    if req.flatten_position:
+        flattened = await _flatten_bot_position(
+            db,
+            bot=bot,
+            strat_code=strat.code,
+            keyring=keys,
+            live_exec_factory=live_exec_factory,
+            live_trading_enabled=settings.live_trading_enabled,
+        )
+
+    open_pos = await get_active_position(db, bot.id, bot.symbol)
+    if bot.mode is TradingMode.LIVE and open_pos is not None and not flattened:
+        # Keep protective stop-loss supervision active in HALTED reduce-only mode until flat!
+        bot.status = BotStatus.HALTED
+        bot.stopped_at = now
+        bot.status_reason = "stopped with open live position (protective exit active)"
+    else:
+        bot.status = BotStatus.STOPPED
+        bot.stopped_at = now
+        bot.status_reason = "stopped by user"
+
     record_audit(
         db,
         action="bot_stopped",
@@ -801,7 +1105,86 @@ async def stop_bot(
         entity_type="bot",
         entity_id=bot.id,
         ip_address=ctx.ip,
-        details={"canceled_orders": canceled_count, "end_paper_session": req.end_paper_session},
+        details={
+            "canceled_orders": canceled_count,
+            "flattened": flattened,
+            "end_paper_session": req.end_paper_session,
+            "resulting_status": bot.status.value,
+        },
+    )
+    await db.commit()
+    await db.refresh(bot)
+    return await _detail_out(db, bot, strat, cfg)
+
+
+@router.post("/{bot_id}/cancel-orders", response_model=BotDetailOut)
+async def cancel_orders_endpoint(
+    bot_id: uuid.UUID,
+    user: CurrentUser,
+    db: DbSession,
+    keys: Keys,
+    settings: SettingsDep,
+    ctx: ReqCtx,
+    live_exec_factory: LiveExecFactoryDep,
+) -> BotDetailOut:
+    bot, strat, cfg = await _load_owned_bot(db, bot_id=bot_id, user_id=user.id)
+    canceled_count = await cancel_bot_open_orders(
+        db,
+        bot=bot,
+        keyring=keys,
+        live_exec_factory=live_exec_factory,
+        live_trading_enabled=settings.live_trading_enabled,
+        reason="manual cancel-orders",
+    )
+    record_audit(
+        db,
+        action="bot_orders_canceled",
+        user_id=user.id,
+        entity_type="bot",
+        entity_id=bot.id,
+        ip_address=ctx.ip,
+        details={"canceled_orders": canceled_count},
+    )
+    await db.commit()
+    await db.refresh(bot)
+    return await _detail_out(db, bot, strat, cfg)
+
+
+@router.post("/{bot_id}/flatten", response_model=BotDetailOut)
+async def flatten_bot_endpoint(
+    bot_id: uuid.UUID,
+    user: CurrentUser,
+    db: DbSession,
+    keys: Keys,
+    settings: SettingsDep,
+    ctx: ReqCtx,
+    live_exec_factory: LiveExecFactoryDep,
+) -> BotDetailOut:
+    bot, strat, cfg = await _load_owned_bot(db, bot_id=bot_id, user_id=user.id)
+    canceled_count = await cancel_bot_open_orders(
+        db,
+        bot=bot,
+        keyring=keys,
+        live_exec_factory=live_exec_factory,
+        live_trading_enabled=settings.live_trading_enabled,
+        reason="canceling open orders before flatten",
+    )
+    flattened = await _flatten_bot_position(
+        db,
+        bot=bot,
+        strat_code=strat.code,
+        keyring=keys,
+        live_exec_factory=live_exec_factory,
+        live_trading_enabled=settings.live_trading_enabled,
+    )
+    record_audit(
+        db,
+        action="bot_position_flattened",
+        user_id=user.id,
+        entity_type="bot",
+        entity_id=bot.id,
+        ip_address=ctx.ip,
+        details={"canceled_orders": canceled_count, "flattened": flattened},
     )
     await db.commit()
     await db.refresh(bot)

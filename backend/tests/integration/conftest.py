@@ -169,6 +169,7 @@ class ApiHarness:
     keyring: KeyRing
     limiter: MemoryRateLimiter
     session: AsyncSession
+    app: object = None
 
     def last_token(self, to: str | None = None) -> str:
         msgs = [m for m in self.outbox.outbox if to is None or m.to == to]
@@ -234,6 +235,6 @@ async def api(session: AsyncSession) -> AsyncIterator[ApiHarness]:
         event_hooks={"request": [_add_csrf_header]},
     )
     async with client:
-        harness = ApiHarness(client, outbox, factory, catalog, keyring, limiter, session)
+        harness = ApiHarness(client, outbox, factory, catalog, keyring, limiter, session, app)
         await harness.csrf()
         yield harness

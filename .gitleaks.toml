@@ -8,6 +8,7 @@ description = "Allow synthetic malformed PEM fixtures in automated tests and UI 
 paths = [
   '''^backend/tests/''',
   '''^frontend/src/__tests__/''',
+  '''^frontend/e2e/''',
 ]
 regexes = [
   '''placeholder="-----BEGIN EC PRIVATE KEY-----''',

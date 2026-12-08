@@ -115,6 +115,12 @@ class RiskEngine:
     ) -> list[CheckResult]:
         out: list[CheckResult] = []
         notional = it.notional
+        entry_liq = (
+            Liquidity.MAKER
+            if (it.order_type is OrderType.LIMIT and it.post_only)
+            else Liquidity.TAKER
+        )
+        entry_fee = fees.fee(notional, entry_liq) if notional >= 0 else Decimal(0)
         taker_fee = fees.fee(notional, Liquidity.TAKER) if notional >= 0 else Decimal(0)
 
         # 0. Emergency stop
@@ -142,6 +148,8 @@ class RiskEngine:
             out.append(_reject("product_status", f"{r.symbol} not tradable ({r.status})"))
         elif r.limit_only and it.order_type is OrderType.MARKET:
             out.append(_reject("product_status", f"{r.symbol} is limit-only"))
+        elif r.post_only and (it.order_type is OrderType.MARKET or not it.post_only):
+            out.append(_reject("product_status", f"{r.symbol} is post-only"))
         else:
             out.append(_ok("product_status"))
         out.append(
@@ -189,7 +197,7 @@ class RiskEngine:
         )
 
         # 2. Available trading capital (order + entry fee must be covered)
-        need = notional + taker_fee
+        need = notional + entry_fee
         out.append(
             _ok("available_capital", required=_s(need))
             if need <= acc.available_quote
@@ -238,8 +246,8 @@ class RiskEngine:
         if fees.taker_rate > MAX_SANE_FEE_RATE or fees.maker_rate > MAX_SANE_FEE_RATE:
             out.append(_reject("fees", "fee rates outside sane bounds"))
         else:
-            rt = taker_fee * 2
-            out.append(_ok("fees", entry_fee=_s(taker_fee), round_trip_fee_estimate=_s(rt)))
+            rt = entry_fee + taker_fee
+            out.append(_ok("fees", entry_fee=_s(entry_fee), round_trip_fee_estimate=_s(rt)))
 
         # Spread
         spread = mkt.book.spread_bps if mkt.book else None

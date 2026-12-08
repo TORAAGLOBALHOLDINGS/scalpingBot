@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ApiClientError, apiFetch, readCsrfCookie, streamUrl } from "@/lib/api";
+import {
+  __resetAuthRefreshStateForTests,
+  ApiClientError,
+  apiFetch,
+  readCsrfCookie,
+  SESSION_EXPIRED_EVENT,
+  streamUrl,
+} from "@/lib/api";
 import {
   fmtBps,
   fmtBtc,
@@ -11,6 +18,7 @@ import {
 
 describe("apiFetch cookie + CSRF security invariants", () => {
   beforeEach(() => {
+    __resetAuthRefreshStateForTests();
     document.cookie = "sc_csrf=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/";
     window.localStorage.clear();
     window.sessionStorage.clear();
@@ -121,5 +129,55 @@ describe("apiFetch cookie + CSRF security invariants", () => {
     expect(pnlColorClass("12.00")).toBe("text-emerald-400");
     expect(pnlColorClass("-0.01")).toBe("text-rose-400");
     expect(pnlColorClass("0")).toBe("text-slate-300");
+  });
+
+  it("deduplicates concurrent 401 refreshes and emits SESSION_EXPIRED_EVENT when refresh fails", async () => {
+    document.cookie = "sc_csrf=csrf_abc; path=/";
+    let refreshCalls = 0;
+    let firstWave = true;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/auth/refresh")) {
+          refreshCalls += 1;
+          firstWave = false;
+          return new Response(JSON.stringify({ user: { id: "u-1" } }), { status: 200 });
+        }
+        if (firstWave) {
+          return new Response(JSON.stringify({ error: { code: "unauthenticated" } }), {
+            status: 401,
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    const [a, b, c] = await Promise.all([
+      apiFetch<{ ok: boolean }>("/api/bots"),
+      apiFetch<{ ok: boolean }>("/api/trades"),
+      apiFetch<{ ok: boolean }>("/api/risk/status"),
+    ]);
+    expect(a.ok && b.ok && c.ok).toBe(true);
+    expect(refreshCalls).toBe(1);
+
+    // Now test terminal 401 refresh failure dispatches SESSION_EXPIRED_EVENT
+    __resetAuthRefreshStateForTests();
+    let expiredFired = 0;
+    const listener = () => {
+      expiredFired += 1;
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, listener);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ error: { code: "session_invalid" } }), { status: 401 }))
+    );
+    try {
+      await expect(apiFetch("/api/users/me")).rejects.toMatchObject({ status: 401 });
+      expect(expiredFired).toBe(1);
+    } finally {
+      window.removeEventListener(SESSION_EXPIRED_EVENT, listener);
+    }
   });
 });

@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Index, String, Text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from scalper.db.base import Base, CreatedAt, Timestamps, UUIDPk, str_enum
@@ -33,6 +33,10 @@ class User(UUIDPk, Timestamps, Base):
     mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Last accepted TOTP time step (replay protection)
     mfa_last_step: Mapped[int | None] = mapped_column(BigInteger)
+    # Single-use MFA recovery codes stored exclusively as SHA-256 hex digests
+    mfa_recovery_hashes: Mapped[list[Any]] = mapped_column(
+        default=list, nullable=False, server_default=text("'[]'::jsonb")
+    )
     failed_login_count: Mapped[int] = mapped_column(default=0, nullable=False)
     locked_until: Mapped[datetime | None]
     last_login_at: Mapped[datetime | None]

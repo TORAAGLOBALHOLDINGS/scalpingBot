@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bisect
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -49,13 +49,21 @@ def record_prediction(
     return row
 
 
-def _spec_from_json(raw: dict[str, object]) -> LabelSpec:
+def _spec_from_json(raw: dict[str, object], *, default_interval: str = "1m") -> LabelSpec:
+    raw_interval = str(raw.get("candle_interval", default_interval))
+    candle_interval = raw_interval if raw_interval in {"1m", "5m"} else "1m"
+    raw_liq = str(raw.get("entry_liquidity", "maker"))
+    entry_liquidity = raw_liq if raw_liq in {"maker", "taker"} else "maker"
     return LabelSpec(
         take_profit_pct=Decimal(str(raw.get("take_profit_pct", "0.30"))),
         stop_loss_pct=Decimal(str(raw.get("stop_loss_pct", "0.20"))),
         horizon_bars=int(str(raw.get("horizon_bars", 15))),
+        candle_interval=candle_interval,
         assumed_spread_bps=Decimal(str(raw.get("assumed_spread_bps", "1"))),
         slippage_bps=Decimal(str(raw.get("slippage_bps", "2"))),
+        maker_fee_rate=Decimal(str(raw.get("maker_fee_rate", "0.0000"))),
+        taker_fee_rate=Decimal(str(raw.get("taker_fee_rate", "0.0005"))),
+        entry_liquidity=entry_liquidity,
         candidate_only=bool(raw.get("candidate_only", False)),
     )
 
@@ -70,9 +78,9 @@ async def resolve_pending_predictions(
     limit: int = 200,
 ) -> int:
     """Score unresolved ``AIPrediction`` rows (both accepted and vetoed!) once their
-    triple-barrier horizon has elapsed."""
+    triple-barrier horizon has elapsed, grouping each prediction by its own ``ModelVersion``
+    ``candle_interval`` so ``1m`` and ``5m`` models never cross-contaminate horizons."""
     current = now or datetime.now(UTC)
-    step = INTERVALS[interval]
 
     rows = (
         await db.execute(
@@ -87,48 +95,53 @@ async def resolve_pending_predictions(
         return 0
 
     specs: dict[uuid.UUID, LabelSpec] = {}
-    eligible: list[tuple[AIPrediction, LabelSpec]] = []
-    min_ts: datetime | None = None
-    max_end: datetime | None = None
+    by_interval: dict[str, list[tuple[AIPrediction, LabelSpec]]] = {}
+    bounds_by_interval: dict[str, tuple[datetime, datetime]] = {}
 
     for pred, mv in rows:
         spec = specs.get(mv.id)
         if spec is None:
-            spec = _spec_from_json(mv.label_spec or {})
+            spec = _spec_from_json(mv.label_spec or {}, default_interval=interval)
             specs[mv.id] = spec
+        spec_interval = spec.candle_interval if spec.candle_interval in INTERVALS else interval
+        step = INTERVALS[spec_interval]
         needed_end = pred.ts + step * (spec.horizon_bars + 1)
         if needed_end > current:
             continue
-        eligible.append((pred, spec))
+        by_interval.setdefault(spec_interval, []).append((pred, spec))
         start_q = pred.ts - step * 2
-        min_ts = start_q if min_ts is None else min(min_ts, start_q)
-        max_end = needed_end if max_end is None else max(max_end, needed_end)
+        if spec_interval not in bounds_by_interval:
+            bounds_by_interval[spec_interval] = (start_q, needed_end)
+        else:
+            prev_min, prev_max = bounds_by_interval[spec_interval]
+            bounds_by_interval[spec_interval] = (min(prev_min, start_q), max(prev_max, needed_end))
 
-    if not eligible or min_ts is None or max_end is None:
+    if not by_interval:
         return 0
 
-    candles = await store.load_candles(
-        db, exchange, symbol, interval, min_ts, max_end + timedelta(minutes=1)
-    )
-    if len(candles) < 2:
-        return 0
-
-    close_times = [c.close_time for c in candles]
     resolved = 0
-    for pred, spec in eligible:
-        pos = bisect.bisect_right(close_times, pred.ts) - 1
-        if pos < 0:
+    for spec_interval, eligible in by_interval.items():
+        step = INTERVALS[spec_interval]
+        min_ts, max_end = bounds_by_interval[spec_interval]
+        candles = await store.load_candles(
+            db, exchange, symbol, spec_interval, min_ts, max_end + step
+        )
+        if len(candles) < 2:
             continue
-        # Ensure matched candle close_time is within one bar step of pred.ts
-        if abs((candles[pos].close_time - pred.ts).total_seconds()) > step.total_seconds():
-            continue
-        outcome = resolve_triple_barrier(candles, pos, spec)
-        if outcome is None:
-            continue
-        label, end_idx = outcome
-        pred.realized_label = label
-        pred.realized_at = candles[end_idx].close_time
-        resolved += 1
+        close_times = [c.close_time for c in candles]
+        for pred, spec in eligible:
+            pos = bisect.bisect_right(close_times, pred.ts) - 1
+            if pos < 0:
+                continue
+            if abs((candles[pos].close_time - pred.ts).total_seconds()) > step.total_seconds():
+                continue
+            outcome = resolve_triple_barrier(candles, pos, spec)
+            if outcome is None:
+                continue
+            label, end_idx = outcome
+            pred.realized_label = label
+            pred.realized_at = candles[end_idx].close_time
+            resolved += 1
 
     if resolved:
         await db.flush()

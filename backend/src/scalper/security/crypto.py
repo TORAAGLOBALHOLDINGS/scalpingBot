@@ -18,12 +18,13 @@ from __future__ import annotations
 
 import base64
 import binascii
-import hashlib
 import os
 from dataclasses import dataclass
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from scalper.core.config import Settings
 
@@ -58,8 +59,13 @@ def _decode_master_key(value: str, *, allow_derived: bool) -> bytes:
         pass
     if not allow_derived:
         raise ValueError("master key must be base64-encoded 32 bytes")
-    # Non-production convenience only: derive a key from a passphrase.
-    return hashlib.sha256(b"scalper-dev-master-key|" + value.encode()).digest()
+    # Local/test convenience only: derive a 256-bit key via HKDF-SHA256.
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=KEY_LEN,
+        salt=b"scalper-hkdf-salt-v1",
+        info=b"scalper-dev-master-key",
+    ).derive(value.encode("utf-8"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +87,7 @@ class KeyRing:
 
     @classmethod
     def from_settings(cls, settings: Settings) -> KeyRing:
-        allow = not settings.is_production
+        allow = settings.allows_dev_secrets
         keys = {
             settings.credentials_master_key_version: _decode_master_key(
                 settings.credentials_master_key.get_secret_value(), allow_derived=allow

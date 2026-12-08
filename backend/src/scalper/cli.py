@@ -68,8 +68,18 @@ def _parser() -> argparse.ArgumentParser:
     tm.add_argument("--tp-pct", type=Decimal, default=Decimal("0.30"))
     tm.add_argument("--sl-pct", type=Decimal, default=Decimal("0.20"))
     tm.add_argument("--horizon-bars", type=int, default=15)
+    tm.add_argument("--maker-rate", type=Decimal, default=Decimal("0.0000"))
+    tm.add_argument("--taker-rate", type=Decimal, default=Decimal("0.0005"))
+    tm.add_argument("--entry-liquidity", choices=["maker", "taker"], default="maker")
     tm.add_argument("--threshold", type=Decimal, default=Decimal("0.55"))
-    tm.add_argument("--candidate-only", action="store_true")
+    tm.add_argument("--candidate-only", dest="candidate_only", action="store_true")
+    tm.add_argument(
+        "--all-bars",
+        dest="candidate_only",
+        action="store_false",
+        help="Train on all bars instead of meta-labeling candidate strategy signals only",
+    )
+    tm.set_defaults(candidate_only=True)
     tm.add_argument("--no-auto-promote", action="store_true")
     tm.add_argument("--force-promote", action="store_true")
     return p
@@ -198,14 +208,21 @@ async def _run(args: argparse.Namespace) -> int:
                 candle_interval=args.interval,
                 algorithm=args.algorithm,
                 calibration=args.calibration,
+                strategy_params={"entry_liquidity": args.entry_liquidity},
                 label_spec=LabelSpec(
                     take_profit_pct=args.tp_pct,
                     stop_loss_pct=args.sl_pct,
                     horizon_bars=args.horizon_bars,
+                    candle_interval=args.interval,
+                    maker_fee_rate=args.maker_rate,
+                    taker_fee_rate=args.taker_rate,
+                    entry_liquidity=args.entry_liquidity,
                     candidate_only=args.candidate_only,
                 ),
                 confidence_threshold=args.threshold,
                 auto_promote=not args.no_auto_promote,
+                eval_maker_fee_rate=args.maker_rate,
+                eval_taker_fee_rate=args.taker_rate,
             )
             try:
                 out = train_model(candles, tcfg)

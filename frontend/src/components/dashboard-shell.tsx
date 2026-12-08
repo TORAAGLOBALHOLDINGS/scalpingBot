@@ -9,6 +9,7 @@ import {
   LogOut,
   OctagonAlert,
   Settings,
+  ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
 import Link from "next/link";
@@ -111,7 +112,12 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
         </div>
 
         <nav className="flex flex-wrap gap-1 p-3 lg:flex-1 lg:flex-col">
-          {NAV_ITEMS.map((item) => {
+          {[
+            ...NAV_ITEMS,
+            ...(user?.role === "admin"
+              ? [{ href: "/dashboard/admin", label: "Admin Ops", icon: ShieldAlert }]
+              : []),
+          ].map((item) => {
             const Icon = item.icon;
             const active =
               item.href === "/dashboard"
@@ -141,7 +147,8 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
             Non-Custodial Risk Notice
           </div>
           Funds remain in your exchange account (View + Trade keys only; withdrawals disabled). No
-          profits are promised or guaranteed.
+          profits are promised or guaranteed. Review <code className="font-mono">docs/RISK_DISCLOSURE.md</code>{" "}
+          before trading.
         </div>
       </aside>
 

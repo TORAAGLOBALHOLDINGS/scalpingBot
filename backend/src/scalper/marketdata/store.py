@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import case, select, text, update
+from sqlalchemy import case, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,9 +60,17 @@ async def upsert_candles(db: AsyncSession, exchange: str, candles: Sequence[Cand
     excluded = stmt.excluded
     updatable = ("close_time", "open", "high", "low", "close", "volume", "quote_volume",
                  "trade_count", "taker_buy_volume", "is_closed", "source")  # fmt: skip
+    preserve_if_null = {"quote_volume", "trade_count", "taker_buy_volume"}
     stmt = stmt.on_conflict_do_update(
         index_elements=["exchange", "symbol", "interval", "open_time"],
-        set_={k: getattr(excluded, k) for k in updatable},
+        set_={
+            k: (
+                func.coalesce(getattr(excluded, k), getattr(CandleRow, k))
+                if k in preserve_if_null
+                else getattr(excluded, k)
+            )
+            for k in updatable
+        },
         where=_rank(excluded.source) >= _rank(CandleRow.source),
     )
     result = await db.execute(stmt)
