@@ -397,6 +397,7 @@ async def create_studio_deployment(
     cfg = BotConfig(
         bot_id=bot.id,
         version=1,
+        candle_interval=inference_frequency if inference_frequency in {"1m", "5m"} else "1m",
         capital_per_trade_pct=cap_pct,
         max_position_quote=capital_allocation_quote,
         take_profit_pct=tp_dec,

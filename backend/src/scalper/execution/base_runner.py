@@ -7,19 +7,34 @@ breakers, market-state snapshotting, and active ML predictor refresh.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from scalper.accounting.fees import FeeModel
 from scalper.core.config import get_settings
 from scalper.core.logging import get_logger
+from scalper.core.money import quantize_db
 from scalper.core.notifications import NotificationDispatcher, NotificationEvent
-from scalper.db.models import Bot, BotConfig, Order, Position, RiskEvent, Strategy, Trade, User
+from scalper.db.models import (
+    Bot,
+    BotConfig,
+    Order,
+    Position,
+    RiskEvent,
+    Strategy,
+    StudioRegisteredModel,
+    Trade,
+    User,
+)
 from scalper.domain.enums import (
     BotStatus,
     ExitReason,
@@ -39,7 +54,7 @@ from scalper.marketdata import store
 from scalper.marketdata.health import FeedHealth
 from scalper.marketdata.orderbook import OrderBook
 from scalper.ml.bundle import LoadedModel
-from scalper.ml.features import OnlineFeatureExtractor
+from scalper.ml.features import FEATURE_NAMES, OnlineFeatureExtractor
 from scalper.ml.registry import load_active_model
 from scalper.risk.engine import RiskEngine
 from scalper.risk.models import AccountState, MarketState, RiskLimits
@@ -48,8 +63,35 @@ from scalper.strategies.base import Strategy as StrategyImpl
 from scalper.strategies.ema_scalper import TradeSettings
 from scalper.strategies.features import FeatureConfig
 from scalper.strategies.registry import get_strategy
+from scalper.studio.algorithms import StudioLoadedArtifact, deserialize_studio_artifact
 
 log = get_logger("execution.base_runner")
+
+
+class _StudioPredictorAdapter:
+    """Adapts a 19-feature binary classification ``StudioLoadedArtifact`` to ``LoadedModel``."""
+
+    def __init__(
+        self,
+        artifact: StudioLoadedArtifact,
+        *,
+        name: str,
+        version: int,
+        model_version_id: uuid.UUID | None,
+    ) -> None:
+        self._artifact = artifact
+        self.name = name
+        self.version = version
+        self.algorithm = artifact.model_type
+        self.feature_names = artifact.feature_names
+        self.feature_set_hash = artifact.feature_hash
+        self.model_version_id = model_version_id
+
+    def predict_proba(self, features: Sequence[float]) -> Decimal:
+        arr = np.asarray([features], dtype=np.float64)
+        prob = float(self._artifact.predict(arr)[0])
+        prob = min(1.0, max(0.0, prob))
+        return quantize_db(Decimal(f"{prob:.8f}"))
 
 
 class BaseBotRunner:
@@ -92,8 +134,10 @@ class BaseBotRunner:
         self._limits: RiskLimits | None = None
         self._last_ctx: MarketContext | None = None
         self._last_ml_vec: tuple[float, ...] | None = None
-        self._predictor: LoadedModel | None = predictor
+        self._predictor: Any = predictor
         self._pinned_predictor = predictor is not None
+        self._studio_registered_model_id: uuid.UUID | None = None
+        self._loaded_studio_sha: str | None = None
         self._notifier = NotificationDispatcher()
         self.instrument: Instrument | None = get_instrument_registry().get_by_symbol(
             self.symbol, exchange=get_settings().md_exchange
@@ -408,6 +452,13 @@ class BaseBotRunner:
                 )
                 for c in recent:
                     self._last_ml_vec = self._extractor.step(c)
+        raw_studio_mid = (cfg.strategy_params or {}).get("studio_registered_model_id")
+        try:
+            self._studio_registered_model_id = (
+                uuid.UUID(str(raw_studio_mid)) if raw_studio_mid else None
+            )
+        except ValueError:
+            self._studio_registered_model_id = None
         self._feature_cfg = feat_cfg
         self._candle_interval = cfg.candle_interval
         self._entry_liquidity = str(getattr(params, "entry_liquidity", "taker"))
@@ -419,6 +470,29 @@ class BaseBotRunner:
         if self._pinned_predictor:
             return
         try:
+            if self._studio_registered_model_id is not None:
+                reg = await db.get(StudioRegisteredModel, self._studio_registered_model_id)
+                if reg is not None and reg.task_type == "classification" and reg.artifact_uri:
+                    if (
+                        self._loaded_studio_sha == reg.artifact_sha256
+                        and self._predictor is not None
+                    ):
+                        return
+                    art_path = Path(reg.artifact_uri)
+                    if await asyncio.to_thread(art_path.is_file):
+                        raw_bytes = await asyncio.to_thread(art_path.read_bytes)
+                        s_art = deserialize_studio_artifact(
+                            raw_bytes, expected_sha256=reg.artifact_sha256
+                        )
+                        if tuple(s_art.feature_names) == FEATURE_NAMES:
+                            self._predictor = _StudioPredictorAdapter(
+                                s_art,
+                                name=reg.name,
+                                version=reg.version,
+                                model_version_id=reg.core_model_version_id,
+                            )
+                            self._loaded_studio_sha = reg.artifact_sha256
+                            return
             active = await load_active_model(db, get_settings().ml_default_model_name)
             self._predictor = active[1] if active is not None else None
         except Exception as exc:

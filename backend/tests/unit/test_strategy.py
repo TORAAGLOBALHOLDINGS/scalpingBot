@@ -182,3 +182,14 @@ def test_registry_creates_validated_strategy() -> None:
         spec.create({"__import__": "os"}, settings)
     with pytest.raises(LookupError):
         get_strategy("user_supplied_code")
+
+    # Reserved Studio deployment metadata keys are stripped before extra='forbid' validation
+    studio_params = {
+        "ema_fast": 9,
+        "studio_registered_model_id": "01a2571c-ae74-70b4-af4d-729db77802fe",
+        "studio_strategy_id": "01a25720-63a2-766f-bc58-c21c95260935",
+        "inference_frequency": "1m",
+    }
+    assert spec.create(studio_params, settings, symbol="BTC/USD").warmup_bars == 60
+    mom_spec = get_strategy("crypto_momentum")
+    assert mom_spec.create(studio_params, settings, symbol="ETH/USD").warmup_bars == 45

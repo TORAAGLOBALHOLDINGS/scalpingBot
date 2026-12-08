@@ -52,29 +52,36 @@ def candle_row(exchange: str, c: Candle) -> dict[str, Any]:
     }  # fmt: skip
 
 
+MAX_UPSERT_BATCH = 1000
+
+
 async def upsert_candles(db: AsyncSession, exchange: str, candles: Sequence[Candle]) -> int:
     if not candles:
         return 0
     rows = [candle_row(exchange, c) for c in candles]
-    stmt = insert(CandleRow).values(rows)
-    excluded = stmt.excluded
     updatable = ("close_time", "open", "high", "low", "close", "volume", "quote_volume",
                  "trade_count", "taker_buy_volume", "is_closed", "source")  # fmt: skip
     preserve_if_null = {"quote_volume", "trade_count", "taker_buy_volume"}
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["exchange", "symbol", "interval", "open_time"],
-        set_={
-            k: (
-                func.coalesce(getattr(excluded, k), getattr(CandleRow, k))
-                if k in preserve_if_null
-                else getattr(excluded, k)
-            )
-            for k in updatable
-        },
-        where=_rank(excluded.source) >= _rank(CandleRow.source),
-    )
-    result = await db.execute(stmt)
-    return int(result.rowcount or 0)  # type: ignore[attr-defined]
+    total = 0
+    for i in range(0, len(rows), MAX_UPSERT_BATCH):
+        batch = rows[i : i + MAX_UPSERT_BATCH]
+        stmt = insert(CandleRow).values(batch)
+        excluded = stmt.excluded
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["exchange", "symbol", "interval", "open_time"],
+            set_={
+                k: (
+                    func.coalesce(getattr(excluded, k), getattr(CandleRow, k))
+                    if k in preserve_if_null
+                    else getattr(excluded, k)
+                )
+                for k in updatable
+            },
+            where=_rank(excluded.source) >= _rank(CandleRow.source),
+        )
+        result = await db.execute(stmt)
+        total += int(result.rowcount or 0)  # type: ignore[attr-defined]
+    return total
 
 
 async def insert_trades(db: AsyncSession, exchange: str, trades: Sequence[TradeEvent]) -> None:

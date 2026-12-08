@@ -163,3 +163,26 @@ def test_trade_id_gap_is_counted_as_diagnostic() -> None:
     b.add_trade(trade(2, "100", tid="1001"))
     b.add_trade(trade(3, "100", tid="1005"))
     assert b.stats.trade_id_gaps == 1
+
+
+@pytest.mark.asyncio
+async def test_upsert_candles_batches_large_payloads_under_asyncpg_param_limit() -> None:
+    from scalper.marketdata.store import MAX_UPSERT_BATCH, upsert_candles
+
+    class _FakeResult:
+        def __init__(self, rowcount: int) -> None:
+            self.rowcount = rowcount
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def execute(self, _stmt: object) -> _FakeResult:
+            self.calls += 1
+            return _FakeResult(500)
+
+    candles = [_c(i, "100", "101", "99", "100.5", "1") for i in range(MAX_UPSERT_BATCH * 2 + 250)]
+    fake_db = _FakeSession()
+    total = await upsert_candles(fake_db, "coinbase", candles)  # type: ignore[arg-type]
+    assert fake_db.calls == 3
+    assert total == 1500

@@ -23,6 +23,11 @@ if TYPE_CHECKING:
     from scalper.instruments.models import Instrument
 
 
+STUDIO_METADATA_KEYS: frozenset[str] = frozenset(
+    {"studio_registered_model_id", "studio_strategy_id", "inference_frequency"}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class StrategySpec:
     code: str
@@ -43,7 +48,8 @@ class StrategySpec:
         self, raw_params: dict[str, Any] | None, *, symbol: str | None = None
     ) -> dict[str, Any]:
         sym_defaults = dict(self.default_params_by_symbol.get(symbol.upper(), {})) if symbol else {}
-        return {**sym_defaults, **(raw_params or {})}
+        cleaned = {k: v for k, v in (raw_params or {}).items() if k not in STUDIO_METADATA_KEYS}
+        return {**sym_defaults, **cleaned}
 
     def validate_params(
         self, raw_params: dict[str, Any], *, symbol: str | None = None

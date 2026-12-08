@@ -30,6 +30,7 @@ from scalper.db.models import (
     Bot,
     RiskEvent,
     StudioDeployment,
+    StudioFeatureSet,
     StudioMonitoringAlertConfig,
     StudioRegisteredModel,
     Trade,
@@ -121,13 +122,20 @@ async def evaluate_deployment_monitoring(
     feat_quintiles: dict[str, list[float]] = baseline.get("feature_quintiles") or {}
     pred_quintiles: list[float] = baseline.get("prediction_quintiles") or []
     f_names = [str(x) for x in ((model.feature_config or {}).get("feature_names") or [])]
+    fs = await db.get(StudioFeatureSet, model.feature_set_id) if model.feature_set_id else None
+    builtin_f = [str(x) for x in fs.builtin_features] if fs is not None else f_names
+    custom_t = list(fs.custom_transforms) if fs is not None else []
 
+    mon_interval = dep.inference_frequency if dep.inference_frequency in {"1m", "5m"} else "1m"
+    # Sample a full 24h diurnal window (+ 40-bar warmup) so cyclical features (hour_sin/cos)
+    # do not trigger false-positive short-window PSI spikes.
+    mon_limit = 328 if mon_interval == "5m" else 1480
     recent_candles = await store.latest_candles(
         db,
         dep.exchange,
         dep.symbol,
-        "1m",
-        limit=180,
+        mon_interval,
+        limit=mon_limit,
     )
 
     try:
@@ -138,7 +146,8 @@ async def evaluate_deployment_monitoring(
             X_live, _, _, _ = await build_studio_feature_matrix(
                 recent_candles,
                 symbol=dep.symbol,
-                builtin_features=f_names,
+                builtin_features=builtin_f,
+                custom_transforms=custom_t,
             )
             if len(X_live) > 0:
                 t_inf0 = time.perf_counter()
