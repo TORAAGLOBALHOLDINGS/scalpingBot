@@ -182,7 +182,10 @@ class Backfiller:
                 await store.upsert_candles(db, self.exchange, fixes)
                 await self.recompute_higher(db, symbol, "5m", start, end)
                 CANDLE_REPAIRS.labels("mismatch").inc(len(fixes))
-                log.warning("md_candle_mismatch_repaired", count=len(fixes))
+                if len(fixes) > 5:
+                    log.warning("md_candle_mismatch_repaired", count=len(fixes))
+                else:
+                    log.info("md_candle_mismatch_repaired", count=len(fixes))
             await db.commit()
         return len(fixes)
 

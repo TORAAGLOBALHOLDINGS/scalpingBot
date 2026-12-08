@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from scalper.core.config import Settings, get_settings
 from scalper.core.db import get_engine
+from scalper.core.redis import get_redis
 
 router = APIRouter(tags=["health"])
 
@@ -27,13 +28,7 @@ async def check_database() -> None:
 
 
 async def check_redis() -> None:
-    from redis.asyncio import Redis
-
-    client = Redis.from_url(get_settings().redis_url)
-    try:
-        await client.ping()
-    finally:
-        await client.aclose()
+    await get_redis().ping()
 
 
 def get_readiness_checks() -> dict[str, Check]:

@@ -9,6 +9,11 @@
 - **OS:** Ubuntu 24.04 LTS or Debian 12 (x86_64 or arm64), minimum 2 vCPU / 4 GB RAM / 40 GB SSD.
 - **Runtime:** Docker Engine `>= 26.x` with Docker Compose plugin `>= 2.27`.
 - **Clock Synchronization (Mandatory for Coinbase CDP JWTs):** Ensure `chrony` or `systemd-timesyncd` is active (`timedatectl status` showing `System clock synchronized: yes`). Skew > 30 seconds causes Coinbase REST/WS JWT rejections.
+- **Linux Kernel Redis Overcommit (`vm.overcommit_memory`):** Enable memory overcommit so Redis background AOF/RDB `fork()` copy-on-write saves never fail under memory pressure:
+  ```bash
+  echo "vm.overcommit_memory = 1" | sudo tee /etc/sysctl.d/99-scalper-redis.conf
+  sudo sysctl --system
+  ```
 - **Firewall (UFW / Cloud Security Group):**
   - Inbound: `22/tcp` (SSH, restricted to operator IPs), `80/tcp` (HTTP ACME redirect), `443/tcp` & `443/udp` (HTTPS / HTTP/3 via Caddy).
   - Block all external inbound traffic to `5432`, `6379`, `8000`, `3000`, `3001`, `9090`, `9101`, `9102`. (In `docker-compose.prod.yml`, Prometheus and Grafana bind strictly to `127.0.0.1` for SSH-tunneled operator access.)

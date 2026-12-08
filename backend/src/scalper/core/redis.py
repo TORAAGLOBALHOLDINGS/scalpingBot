@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from redis.asyncio import Redis
+from redis.maint_notifications import MaintNotificationsConfig
 
 from scalper.core.config import get_settings
 
@@ -18,6 +19,7 @@ def get_redis() -> Redis:
             socket_timeout=2.0,
             socket_connect_timeout=2.0,
             health_check_interval=30,
+            maint_notifications_config=MaintNotificationsConfig(enabled=False),
         )
     return _client
 

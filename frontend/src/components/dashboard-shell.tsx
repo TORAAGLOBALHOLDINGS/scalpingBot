@@ -47,8 +47,26 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     void loadRisk();
-    const id = setInterval(() => void loadRisk(), 10_000);
-    return () => clearInterval(id);
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      void loadRisk();
+    }, 10_000);
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        void loadRisk();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    return () => {
+      clearInterval(id);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
   }, [loadRisk]);
 
   const toggleKillSwitch = async () => {

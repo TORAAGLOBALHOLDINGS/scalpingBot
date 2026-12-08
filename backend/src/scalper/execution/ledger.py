@@ -196,9 +196,6 @@ async def _record_closed_trade(
     db.add(trade)
     await db.flush()
     TRADES_CLOSED.labels(trade.mode.value, trade.outcome.value, trade.exit_reason.value).inc()
-    TRADES_CLOSED.labels(
-        trade.mode.value, trade.outcome.value, trade.exit_reason.value
-    ).inc()
     return trade
 
 
