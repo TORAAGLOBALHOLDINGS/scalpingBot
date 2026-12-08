@@ -193,6 +193,24 @@ async def list_predictions(
     )
 
 
+@router.get("/models", response_model=list[ModelVersionOut])
+async def list_model_versions(
+    _user: CurrentUser,
+    db: DbSession,
+    settings: SettingsDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25,
+) -> list[ModelVersionOut]:
+    rows = (
+        await db.execute(
+            select(ModelVersion)
+            .where(ModelVersion.name == settings.ml_default_model_name)
+            .order_by(desc(ModelVersion.version))
+            .limit(limit)
+        )
+    ).scalars()
+    return [_mv_out(mv) for mv in rows]
+
+
 @router.get("/model-status", response_model=ModelStatusResponse)
 async def get_model_status(
     user: CurrentUser,

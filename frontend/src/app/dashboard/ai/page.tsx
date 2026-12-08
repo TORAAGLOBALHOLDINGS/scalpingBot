@@ -1,6 +1,17 @@
 "use client";
 
-import { AlertTriangle, BrainCircuit, Cpu, RefreshCw, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  BarChart3,
+  BrainCircuit,
+  CheckCircle2,
+  Clock,
+  Cpu,
+  History,
+  RefreshCw,
+  Sparkles,
+  TrendingUp,
+} from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { ErrorBanner } from "@/components/ui/alert";
@@ -14,47 +25,86 @@ import type {
   ModelVersionInfo,
   PredictionsResponse,
 } from "@/lib/types";
-import { fmtDateTime, fmtPct } from "@/lib/utils";
+import { fmtDateTime, fmtPct, fmtSignedUsd, pnlColorClass } from "@/lib/utils";
 
-function ModelCard({
+interface ReliabilityBin {
+  count: number;
+  bin_low: number;
+  bin_high: number;
+  empirical_rate: number;
+  mean_predicted: number;
+}
+
+interface FoldMetricsView {
+  sample_count?: number;
+  positive_count?: number;
+  positive_rate?: number;
+  roc_auc?: number | null;
+  pr_auc?: number | null;
+  log_loss?: number | null;
+  brier_score?: number | null;
+  climatology_brier?: number | null;
+  ece?: number | null;
+  threshold?: number;
+  threshold_accuracy?: number | null;
+  threshold_pass_rate?: number | null;
+  threshold_precision?: number | null;
+  reliability_curve?: ReliabilityBin[];
+}
+
+function statusBadgeVariant(status: ModelVersionInfo["status"]) {
+  if (status === "active") return "emerald" as const;
+  if (status === "rejected") return "rose" as const;
+  if (status === "candidate") return "sky" as const;
+  return "neutral" as const;
+}
+
+function fmtNum(v: unknown, digits = 4): string {
+  return typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) : "—";
+}
+
+function ModelSummaryCard({
   title,
   model,
+  selected,
+  onSelect,
 }: {
   title: string;
   model: ModelVersionInfo | null;
+  selected: boolean;
+  onSelect: (m: ModelVersionInfo) => void;
 }) {
-  const testMetrics = (model?.metrics?.test ?? {}) as Record<string, unknown>;
+  const testMetrics = (model?.metrics?.test ?? {}) as FoldMetricsView;
   const gate = (model?.metrics?.promotion_gate ?? {}) as Record<string, unknown>;
   const reasons = Array.isArray(gate.reasons) ? (gate.reasons as string[]) : [];
 
   return (
-    <Card>
+    <Card className={selected ? "border-sky-500/50" : undefined}>
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <Cpu className="h-4 w-4 text-sky-400" />
           {title}
         </CardTitle>
-        {model ? (
-          <Badge
-            variant={
-              model.status === "active"
-                ? "emerald"
-                : model.status === "rejected"
-                  ? "rose"
-                  : "amber"
-            }
-          >
-            {model.status} · v{model.version}
-          </Badge>
-        ) : (
-          <Badge variant="neutral">None Registered</Badge>
-        )}
+        <div className="flex items-center gap-2">
+          {model ? (
+            <>
+              <Badge variant={statusBadgeVariant(model.status)}>
+                {model.status} · v{model.version}
+              </Badge>
+              <Button size="sm" variant="secondary" onClick={() => onSelect(model)}>
+                {selected ? "Inspecting" : "Inspect Metrics"}
+              </Button>
+            </>
+          ) : (
+            <Badge variant="neutral">None Registered</Badge>
+          )}
+        </div>
       </CardHeader>
       <CardContent className="space-y-3 text-xs">
         {!model ? (
           <p className="py-4 text-slate-400">
-            No trained model artifact in this slot yet. Train a model via CLI (`scalper-engine
-            train-model`) or the admin retrain trigger.
+            No trained model artifact in this slot yet. Train a model via CLI (`scalper.cli
+            train-model`) or the admin training panel below.
           </p>
         ) : (
           <>
@@ -73,20 +123,12 @@ function ModelCard({
               </div>
               <div>
                 <div className="text-[11px] text-slate-400">Out-of-Sample ROC-AUC</div>
-                <div className="font-semibold text-white">
-                  {typeof testMetrics.roc_auc === "number"
-                    ? testMetrics.roc_auc.toFixed(4)
-                    : "—"}
-                </div>
+                <div className="font-semibold text-white">{fmtNum(testMetrics.roc_auc)}</div>
               </div>
               <div>
                 <div className="text-[11px] text-slate-400">Test Brier / ECE</div>
                 <div className="text-slate-200">
-                  {typeof testMetrics.brier_score === "number"
-                    ? testMetrics.brier_score.toFixed(4)
-                    : "—"}{" "}
-                  /{" "}
-                  {typeof testMetrics.ece === "number" ? testMetrics.ece.toFixed(4) : "—"}
+                  {fmtNum(testMetrics.brier_score)} / {fmtNum(testMetrics.ece)}
                 </div>
               </div>
             </div>
@@ -96,8 +138,16 @@ function ModelCard({
             </div>
 
             {reasons.length > 0 && (
-              <div className="space-y-1 rounded border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-200">
-                <div className="font-semibold">Promotion Gate Notes:</div>
+              <div
+                className={`space-y-1 rounded border p-2.5 text-[11px] ${
+                  gate.passed === true
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                }`}
+              >
+                <div className="font-semibold">
+                  Promotion Gate ({gate.passed === true ? "PASSED" : "HELD BACK"}):
+                </div>
                 <ul className="list-disc pl-4">
                   {reasons.map((r) => (
                     <li key={r}>{r}</li>
@@ -112,30 +162,302 @@ function ModelCard({
   );
 }
 
+function ModelDeepInspector({ model }: { model: ModelVersionInfo }) {
+  const trainM = (model.metrics?.train ?? {}) as FoldMetricsView;
+  const valM = (model.metrics?.val ?? {}) as FoldMetricsView;
+  const testM = (model.metrics?.test ?? {}) as FoldMetricsView;
+  const purged = (model.metrics?.purged_split ?? {}) as Record<string, unknown>;
+  const econ = (model.metrics?.economic_test ?? {}) as Record<string, unknown>;
+  const importancesRaw = (model.metrics?.feature_importances ?? {}) as Record<string, number>;
+
+  const sortedImportances = Object.entries(importancesRaw)
+    .filter(([, v]) => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => b[1] - a[1]);
+  const maxImp = sortedImportances[0]?.[1] || 1;
+
+  const reliabilityBins = Array.isArray(testM.reliability_curve)
+    ? testM.reliability_curve
+    : [];
+
+  const folds: Array<{ label: string; window: string; m: FoldMetricsView }> = [
+    {
+      label: "Train (60%)",
+      window: `${fmtDateTime(model.train_start)} → ${fmtDateTime(model.train_end)}`,
+      m: trainM,
+    },
+    {
+      label: "Validation (20% · Calibrator Fit)",
+      window: `${fmtDateTime(model.val_start)} → ${fmtDateTime(model.val_end)}`,
+      m: valM,
+    },
+    {
+      label: "Purged Test (20% · Out-of-Sample Gate)",
+      window: `${fmtDateTime(model.test_start)} → ${fmtDateTime(model.test_end)}`,
+      m: testM,
+    },
+  ];
+
+  return (
+    <Card data-testid="model-deep-inspector">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <BarChart3 className="h-4 w-4 text-sky-400" />
+          Training &amp; Evaluation Metrics Inspector — {model.name} v{model.version}
+        </CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant={statusBadgeVariant(model.status)}>{model.status}</Badge>
+          <Badge variant="sky">
+            {model.algorithm} · {model.calibration ?? "uncalibrated"}
+          </Badge>
+          <span className="font-mono text-xs text-slate-400">
+            Trained {fmtDateTime(model.created_at)}
+          </span>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-6 text-xs">
+        {/* Fold Comparison Table */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-slate-200">
+              Chronological Purged &amp; Embargoed Fold Metrics
+            </div>
+            <div className="font-mono text-[11px] text-slate-400">
+              Embargo: {String(purged.embargo_bars ?? 15)} bars · Purged Train:{" "}
+              {String(purged.purged_train_samples ?? 0)} · Purged Val:{" "}
+              {String(purged.purged_val_samples ?? 0)}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-border">
+            <table className="w-full text-left font-mono text-xs">
+              <thead className="bg-elevated/80 text-[11px] uppercase tracking-wider text-slate-400">
+                <tr>
+                  <th className="px-3 py-2">Fold</th>
+                  <th className="px-3 py-2 text-right">Samples</th>
+                  <th className="px-3 py-2 text-right">Positives</th>
+                  <th className="px-3 py-2 text-right">ROC-AUC</th>
+                  <th className="px-3 py-2 text-right">PR-AUC</th>
+                  <th className="px-3 py-2 text-right">Log Loss</th>
+                  <th className="px-3 py-2 text-right">Brier (vs Clim.)</th>
+                  <th className="px-3 py-2 text-right">ECE</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {folds.map((f) => (
+                  <tr key={f.label} className="hover:bg-elevated/40">
+                    <td className="px-3 py-2.5">
+                      <div className="font-sans font-medium text-slate-200">{f.label}</div>
+                      <div className="text-[10px] text-slate-400">{f.window}</div>
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-200">
+                      {f.m.sample_count?.toLocaleString() ?? "—"}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-300">
+                      {f.m.positive_count?.toLocaleString() ?? "—"} (
+                      {f.m.positive_rate != null ? fmtPct(f.m.positive_rate, 1, true) : "—"})
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-semibold text-white">
+                      {fmtNum(f.m.roc_auc)}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-300">
+                      {fmtNum(f.m.pr_auc)}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-300">
+                      {fmtNum(f.m.log_loss)}
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-slate-200">
+                      {fmtNum(f.m.brier_score)}{" "}
+                      <span className="text-slate-400">({fmtNum(f.m.climatology_brier)})</span>
+                    </td>
+                    <td className="px-3 py-2.5 text-right text-sky-300">{fmtNum(f.m.ece)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Held-Out Economic Lift + Calibration Reliability Curve + Feature Importances */}
+        <div className="grid gap-6 lg:grid-cols-2">
+          <div className="space-y-4">
+            {/* Economic Evaluation on Held-Out Test Set */}
+            <div className="space-y-2 rounded-lg border border-border bg-elevated/50 p-4">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-200">
+                  <TrendingUp className="h-3.5 w-3.5 text-emerald-400" />
+                  Out-of-Sample Economic Filter Evaluation
+                </div>
+                <Badge variant="amber">Hypothetical Test Fold</Badge>
+              </div>
+              <div className="grid grid-cols-3 gap-3 pt-1 font-mono">
+                <div>
+                  <div className="text-[11px] text-slate-400">Unfiltered Baseline</div>
+                  <div className={pnlColorClass(econ.baseline_net_pnl as string | undefined)}>
+                    {fmtSignedUsd(econ.baseline_net_pnl as string | undefined)}
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {String(econ.baseline_trades ?? 0)} trades
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-400">AI-Filtered Net P&amp;L</div>
+                  <div className={pnlColorClass(econ.filtered_net_pnl as string | undefined)}>
+                    {fmtSignedUsd(econ.filtered_net_pnl as string | undefined)}
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {String(econ.filtered_trades ?? 0)} trades
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-slate-400">Net P&amp;L Lift</div>
+                  <div
+                    className={`font-bold ${pnlColorClass(econ.net_pnl_lift as string | undefined)}`}
+                  >
+                    {fmtSignedUsd(econ.net_pnl_lift as string | undefined)}
+                  </div>
+                  <div className="text-[10px] text-slate-400">after fees &amp; slippage</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Calibration Reliability Diagram */}
+            <div className="space-y-2.5 rounded-lg border border-border bg-elevated/50 p-4">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-200">
+                  Test Calibration Reliability Curve
+                </span>
+                <span className="font-mono text-[11px] text-slate-400">
+                  Predicted (sky) vs Empirical Win % (emerald)
+                </span>
+              </div>
+
+              {reliabilityBins.length === 0 ? (
+                <p className="text-slate-400">No reliability curve bins recorded.</p>
+              ) : (
+                <div className="space-y-2.5 font-mono">
+                  {reliabilityBins.map((b) => (
+                    <div key={`${b.bin_low}-${b.bin_high}`} className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-slate-300">
+                          Bin {(b.bin_low * 100).toFixed(0)}–{(b.bin_high * 100).toFixed(0)}% (n=
+                          {b.count})
+                        </span>
+                        <span className="text-slate-300">
+                          Pred{" "}
+                          <strong className="text-sky-300">
+                            {(b.mean_predicted * 100).toFixed(1)}%
+                          </strong>{" "}
+                          · Actual{" "}
+                          <strong className="text-emerald-300">
+                            {(b.empirical_rate * 100).toFixed(1)}%
+                          </strong>
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className="h-full bg-sky-400"
+                            style={{ width: `${Math.min(100, b.mean_predicted * 100)}%` }}
+                          />
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                          <div
+                            className="h-full bg-emerald-400"
+                            style={{ width: `${Math.min(100, b.empirical_rate * 100)}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Top Feature Importances */}
+          <div className="space-y-2.5 rounded-lg border border-border bg-elevated/50 p-4">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-slate-200">
+                Feature Importances ({sortedImportances.length} features)
+              </span>
+              <span className="font-mono text-[11px] text-slate-400">
+                Label: TP {String(model.label_spec?.take_profit_pct ?? "—")}% / SL{" "}
+                {String(model.label_spec?.stop_loss_pct ?? "—")}% /{" "}
+                {String(model.label_spec?.horizon_bars ?? "—")}m
+              </span>
+            </div>
+
+            {sortedImportances.length === 0 ? (
+              <p className="text-slate-400">No feature importance vector recorded.</p>
+            ) : (
+              <div className="max-h-80 space-y-2 overflow-y-auto pr-1 font-mono">
+                {sortedImportances.map(([feat, weight]) => (
+                  <div key={feat} className="space-y-0.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-slate-200">{feat}</span>
+                      <span className="text-slate-400">{(weight * 100).toFixed(2)}%</span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full bg-sky-400/90"
+                        style={{ width: `${Math.min(100, (weight / maxImp) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function AIInsightsPage() {
   const { user } = useAuth();
   const [statusData, setStatusData] = useState<ModelStatusResponse | null>(null);
+  const [versions, setVersions] = useState<ModelVersionInfo[]>([]);
+  const [selectedModel, setSelectedModel] = useState<ModelVersionInfo | null>(null);
   const [predictions, setPredictions] = useState<PredictionsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [retraining, setRetraining] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [retrainMsg, setRetrainMsg] = useState<string | null>(null);
 
   // Admin retrain inputs
-  const [lookbackDays, setLookbackDays] = useState("14");
+  const [lookbackDays, setLookbackDays] = useState("30");
   const [algorithm, setAlgorithm] = useState<"xgboost" | "logreg">("xgboost");
   const [calibration, setCalibration] = useState<"auto" | "isotonic" | "sigmoid">("auto");
+  const [tpPct, setTpPct] = useState("0.30");
+  const [slPct, setSlPct] = useState("0.20");
+  const [horizonBars, setHorizonBars] = useState("15");
+  const [threshold, setThreshold] = useState("0.35");
+  const [candidateOnly, setCandidateOnly] = useState(false);
 
-  const loadAi = useCallback(async () => {
+  const loadAi = useCallback(async (preferModelId?: string) => {
     setError(null);
     setLoading(true);
     try {
-      const [st, preds] = await Promise.all([
+      const [st, preds, history] = await Promise.all([
         apiFetch<ModelStatusResponse>("/api/ai/model-status"),
         apiFetch<PredictionsResponse>("/api/ai/predictions?limit=50"),
+        apiFetch<ModelVersionInfo[]>("/api/ai/models?limit=25").catch(() => []),
       ]);
       setStatusData(st);
       setPredictions(preds);
+      setVersions(history);
+
+      const target =
+        (preferModelId ? history.find((m) => m.id === preferModelId) : null) ??
+        st.active_model ??
+        st.latest_version ??
+        history[0] ??
+        null;
+      setSelectedModel((prev) =>
+        preferModelId ? target : (prev && history.find((m) => m.id === prev.id)) ?? target
+      );
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load AI model status.");
     } finally {
@@ -147,34 +469,62 @@ export default function AIInsightsPage() {
     void loadAi();
   }, [loadAi]);
 
+  useEffect(() => {
+    if (!retraining) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const id = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 100) / 10);
+    }, 200);
+    return () => clearInterval(id);
+  }, [retraining]);
+
   const handleRetrain = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setRetrainMsg(null);
     setRetraining(true);
     try {
-      const res = await apiFetch<{ promoted: boolean; model_version: ModelVersionInfo }>(
-        "/api/ai/retrain",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            symbol: "BTC/USD",
-            candle_interval: "1m",
-            lookback_days: Number(lookbackDays),
-            algorithm,
-            calibration,
-            auto_promote: true,
-          }),
-        }
-      );
+      // POST /api/ai/retrain returns ModelVersionOut directly
+      const trained = await apiFetch<ModelVersionInfo>("/api/ai/retrain", {
+        method: "POST",
+        body: JSON.stringify({
+          symbol: "BTC/USD",
+          candle_interval: "1m",
+          lookback_days: Number(lookbackDays),
+          algorithm,
+          calibration,
+          take_profit_pct: tpPct,
+          stop_loss_pct: slPct,
+          horizon_bars: Number(horizonBars),
+          confidence_threshold: threshold,
+          candidate_only: candidateOnly,
+          auto_promote: true,
+        }),
+      });
+      const promoted = trained.status === "active";
+      const testAuc = (trained.metrics?.test as FoldMetricsView | undefined)?.roc_auc;
       setRetrainMsg(
-        `Trained v${res.model_version.version} (${res.model_version.status})${
-          res.promoted ? " — promoted to active model." : " — held back by promotion gate."
+        `Trained ${trained.name} v${trained.version} (${trained.status.toUpperCase()}${
+          typeof testAuc === "number" ? ` · Test ROC-AUC ${testAuc.toFixed(4)}` : ""
+        }) — ${
+          promoted
+            ? "passed promotion gate and activated."
+            : "evaluated and held back by out-of-sample promotion gate."
         }`
       );
-      await loadAi();
+      setSelectedModel(trained);
+      await loadAi(trained.id);
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Model training failed.");
+      setError(
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "Model training failed."
+      );
     } finally {
       setRetraining(false);
     }
@@ -202,9 +552,31 @@ export default function AIInsightsPage() {
       </div>
 
       <ErrorBanner message={error} />
+
+      {retraining && (
+        <div
+          role="status"
+          className="flex items-center justify-between rounded-lg border border-sky-500/40 bg-sky-500/10 px-4 py-3 text-xs text-sky-200"
+        >
+          <div className="flex items-center gap-2.5">
+            <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
+            <span>
+              <strong>Walk-Forward Training in Progress:</strong> Building 20-feature streaming
+              matrix ({lookbackDays}d BTC/USD 1m), fitting {algorithm.toUpperCase()} +{" "}
+              {calibration} calibration, and running purged out-of-sample promotion gate…
+            </span>
+          </div>
+          <span className="font-mono font-semibold text-sky-300">
+            <Clock className="mr-1 inline h-3.5 w-3.5" />
+            {elapsedSec.toFixed(1)}s
+          </span>
+        </div>
+      )}
+
       {retrainMsg && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
-          {retrainMsg}
+        <div className="flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+          <span>{retrainMsg}</span>
         </div>
       )}
 
@@ -247,7 +619,7 @@ export default function AIInsightsPage() {
               Vol: {regime?.volatility_regime ?? "unknown"}
             </div>
             <div className="text-slate-400">
-              ATR: {regime?.atr_pct != null ? fmtPct(regime.atr_pct, 3, true) : "—"} · RSI(14):{" "}
+              ATR: {regime?.atr_pct != null ? fmtPct(regime.atr_pct, 3, false) : "—"} · RSI(14):{" "}
               {regime?.rsi_14 != null ? regime.rsi_14.toFixed(1) : "—"}
             </div>
           </CardContent>
@@ -310,18 +682,6 @@ export default function AIInsightsPage() {
         </Card>
       </div>
 
-      {/* Active & Latest Model Registry Cards */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        <ModelCard
-          title="Active Promoted Model"
-          model={statusData?.active_model ?? null}
-        />
-        <ModelCard
-          title="Latest Trained Version"
-          model={statusData?.latest_version ?? null}
-        />
-      </div>
-
       {/* Admin Retrain Control */}
       {user?.role === "admin" && (
         <Card>
@@ -333,59 +693,242 @@ export default function AIInsightsPage() {
             <Badge variant="sky">Admin Only</Badge>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handleRetrain} className="grid gap-4 sm:grid-cols-4">
-              <div className="space-y-1.5">
-                <label htmlFor="ml-days" className="text-xs font-medium text-slate-300">
-                  Lookback Window (Days)
-                </label>
-                <Input
-                  id="ml-days"
-                  type="number"
-                  min="1"
-                  max="365"
-                  value={lookbackDays}
-                  onChange={(e) => setLookbackDays(e.target.value)}
-                  className="font-mono"
+            <form onSubmit={handleRetrain} className="space-y-4">
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="ml-days" className="text-xs font-medium text-slate-300">
+                    Lookback Window (Days)
+                  </label>
+                  <Input
+                    id="ml-days"
+                    type="number"
+                    min="1"
+                    max="365"
+                    step="1"
+                    value={lookbackDays}
+                    onChange={(e) => setLookbackDays(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="ml-algo" className="text-xs font-medium text-slate-300">
+                    Algorithm
+                  </label>
+                  <Select
+                    id="ml-algo"
+                    value={algorithm}
+                    onChange={(e) => setAlgorithm(e.target.value as "xgboost" | "logreg")}
+                  >
+                    <option value="xgboost">XGBoost (Pure JSON Booster)</option>
+                    <option value="logreg">L2 Logistic Regression</option>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="ml-cal" className="text-xs font-medium text-slate-300">
+                    Validation Calibration
+                  </label>
+                  <Select
+                    id="ml-cal"
+                    value={calibration}
+                    onChange={(e) =>
+                      setCalibration(e.target.value as "auto" | "isotonic" | "sigmoid")
+                    }
+                  >
+                    <option value="auto">Auto (Best Val Brier)</option>
+                    <option value="isotonic">Isotonic Regression</option>
+                    <option value="sigmoid">Platt Sigmoid</option>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="ml-thr" className="text-xs font-medium text-slate-300">
+                    Eval Confidence Threshold
+                  </label>
+                  <Input
+                    id="ml-thr"
+                    type="number"
+                    min="0.05"
+                    max="0.95"
+                    step="0.01"
+                    value={threshold}
+                    onChange={(e) => setThreshold(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="ml-tp" className="text-xs font-medium text-slate-300">
+                    Barrier Take-Profit (%)
+                  </label>
+                  <Input
+                    id="ml-tp"
+                    type="number"
+                    min="0.05"
+                    max="10"
+                    step="0.05"
+                    value={tpPct}
+                    onChange={(e) => setTpPct(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="ml-sl" className="text-xs font-medium text-slate-300">
+                    Barrier Stop-Loss (%)
+                  </label>
+                  <Input
+                    id="ml-sl"
+                    type="number"
+                    min="0.05"
+                    max="10"
+                    step="0.05"
+                    value={slPct}
+                    onChange={(e) => setSlPct(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="ml-hor" className="text-xs font-medium text-slate-300">
+                    Horizon (1m Bars)
+                  </label>
+                  <Input
+                    id="ml-hor"
+                    type="number"
+                    min="2"
+                    max="240"
+                    value={horizonBars}
+                    onChange={(e) => setHorizonBars(e.target.value)}
+                    className="font-mono"
+                  />
+                </div>
+
+                <div className="flex items-end">
+                  <Button
+                    type="submit"
+                    className="w-full"
+                    disabled={retraining}
+                    data-testid="train-model-btn"
+                  >
+                    {retraining ? `Training (${elapsedSec.toFixed(1)}s)…` : "Train & Evaluate Candidate"}
+                  </Button>
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={candidateOnly}
+                  onChange={(e) => setCandidateOnly(e.target.checked)}
+                  className="rounded border-slate-600"
                 />
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="ml-algo" className="text-xs font-medium text-slate-300">
-                  Algorithm
-                </label>
-                <Select
-                  id="ml-algo"
-                  value={algorithm}
-                  onChange={(e) => setAlgorithm(e.target.value as "xgboost" | "logreg")}
-                >
-                  <option value="xgboost">XGBoost (Pure JSON Booster)</option>
-                  <option value="logreg">L2 Logistic Regression</option>
-                </Select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label htmlFor="ml-cal" className="text-xs font-medium text-slate-300">
-                  Validation Calibration
-                </label>
-                <Select
-                  id="ml-cal"
-                  value={calibration}
-                  onChange={(e) =>
-                    setCalibration(e.target.value as "auto" | "isotonic" | "sigmoid")
-                  }
-                >
-                  <option value="auto">Auto (Best Val Brier)</option>
-                  <option value="isotonic">Isotonic Regression</option>
-                  <option value="sigmoid">Platt Sigmoid</option>
-                </Select>
-              </div>
-
-              <div className="flex items-end">
-                <Button type="submit" className="w-full" disabled={retraining}>
-                  {retraining ? "Training…" : "Train & Evaluate Candidate"}
-                </Button>
-              </div>
+                <span>
+                  Meta-label candidate strategy bars only (requires longer history so &gt;= 30 signals
+                  populate purged folds)
+                </span>
+              </label>
             </form>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Active & Latest Model Registry Cards */}
+      <div className="grid gap-6 lg:grid-cols-2">
+        <ModelSummaryCard
+          title="Active Promoted Model"
+          model={statusData?.active_model ?? null}
+          selected={
+            !!selectedModel && selectedModel.id === statusData?.active_model?.id
+          }
+          onSelect={setSelectedModel}
+        />
+        <ModelSummaryCard
+          title="Latest Trained Version"
+          model={statusData?.latest_version ?? null}
+          selected={
+            !!selectedModel && selectedModel.id === statusData?.latest_version?.id
+          }
+          onSelect={setSelectedModel}
+        />
+      </div>
+
+      {/* Deep Evaluation Metrics, Calibration Curve & Feature Importances */}
+      {selectedModel && <ModelDeepInspector model={selectedModel} />}
+
+      {/* Model Training & Version History */}
+      {versions.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <History className="h-4 w-4 text-sky-400" />
+              Training Run &amp; Model Version Registry ({versions.length})
+            </CardTitle>
+            <span className="text-xs text-slate-400">Click any row to inspect fold metrics</span>
+          </CardHeader>
+          <CardContent>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left font-mono text-xs">
+                <thead>
+                  <tr className="border-b border-border text-[11px] uppercase tracking-wider text-slate-400">
+                    <th className="pb-2.5 pr-3">Version</th>
+                    <th className="pb-2.5 pr-3">Trained At</th>
+                    <th className="pb-2.5 pr-3">Status</th>
+                    <th className="pb-2.5 pr-3">Algo / Calib</th>
+                    <th className="pb-2.5 pr-3 text-right">Test Samples</th>
+                    <th className="pb-2.5 pr-3 text-right">Test ROC-AUC</th>
+                    <th className="pb-2.5 pr-3 text-right">Test Brier</th>
+                    <th className="pb-2.5 pr-3 text-right">Test ECE</th>
+                    <th className="pb-2.5 text-right">Test Net Lift</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {versions.map((mv) => {
+                    const tm = (mv.metrics?.test ?? {}) as FoldMetricsView;
+                    const ec = (mv.metrics?.economic_test ?? {}) as Record<string, unknown>;
+                    const isSelected = selectedModel?.id === mv.id;
+                    return (
+                      <tr
+                        key={mv.id}
+                        onClick={() => setSelectedModel(mv)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected ? "bg-sky-500/10" : "hover:bg-elevated/50"
+                        }`}
+                      >
+                        <td className="py-2.5 pr-3 font-semibold text-white">v{mv.version}</td>
+                        <td className="py-2.5 pr-3 text-slate-300">
+                          {fmtDateTime(mv.created_at)}
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <Badge variant={statusBadgeVariant(mv.status)}>{mv.status}</Badge>
+                        </td>
+                        <td className="py-2.5 pr-3 text-slate-300">
+                          {mv.algorithm} ({mv.calibration ?? "none"})
+                        </td>
+                        <td className="py-2.5 pr-3 text-right text-slate-300">
+                          {tm.sample_count?.toLocaleString() ?? "—"}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right font-semibold text-white">
+                          {fmtNum(tm.roc_auc)}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right text-slate-300">
+                          {fmtNum(tm.brier_score)}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right text-sky-300">{fmtNum(tm.ece)}</td>
+                        <td
+                          className={`py-2.5 text-right font-semibold ${pnlColorClass(
+                            ec.net_pnl_lift as string | undefined
+                          )}`}
+                        >
+                          {fmtSignedUsd(ec.net_pnl_lift as string | undefined)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </CardContent>
         </Card>
       )}
