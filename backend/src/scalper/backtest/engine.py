@@ -204,6 +204,8 @@ def run_backtest(
     product_rules = rules or (
         inst.to_product_rules() if inst is not None else default_product_rules(cfg.symbol)
     )
+    if inst is not None and rules is not None:
+        inst = inst.with_exchange_rules(rules)
     fees = FeeModel(cfg.maker_fee_rate, cfg.taker_fee_rate)
     spec = get_strategy(cfg.strategy_code)
     if inst is not None:
@@ -376,6 +378,8 @@ def run_backtest(
                         rules=product_rules,
                         fees=fees,
                         liquidity=Liquidity.MAKER,
+                        instrument=inst,
+                        stop_price=sig.stop_price,
                     )
                     qty = sizing.quantity if sizing.ok else product_rules.base_min_size
                     mkt = MarketState(
@@ -385,6 +389,7 @@ def run_backtest(
                         bids=[(open_book.best_bid, Decimal(1000))],
                         rules=product_rules,
                         now=bar_open_ts,
+                        instrument=inst,
                     )
                     intent = OrderIntent(
                         purpose=IntentPurpose.ENTRY,
@@ -427,6 +432,8 @@ def run_backtest(
                     rules=product_rules,
                     fees=fees,
                     liquidity=Liquidity.TAKER,
+                    instrument=inst,
+                    stop_price=sig.stop_price,
                 )
                 qty = sizing.quantity if sizing.ok else product_rules.base_min_size
                 mkt = MarketState(
@@ -436,6 +443,7 @@ def run_backtest(
                     bids=[(open_book.best_bid, Decimal(1000))],
                     rules=product_rules,
                     now=bar_open_ts,
+                    instrument=inst,
                 )
                 intent = OrderIntent(
                     purpose=IntentPurpose.ENTRY,

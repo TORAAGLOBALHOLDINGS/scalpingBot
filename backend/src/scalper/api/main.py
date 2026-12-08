@@ -48,7 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Scalper API",
-        version="0.3.2",
+        version="0.4.0",
         lifespan=lifespan,
         # Interactive docs only outside production.
         docs_url=None if s.is_production else "/api/docs",

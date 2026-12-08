@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from scalper.domain.enums import ExchangeEnvironment
+from scalper.exchanges.alpaca.spec import ALPACA
 from scalper.exchanges.base import AccountAdapter, ExchangeSpec
 from scalper.exchanges.coinbase.spec import COINBASE
 
-_REGISTRY: dict[str, ExchangeSpec] = {COINBASE.id: COINBASE}
+_REGISTRY: dict[str, ExchangeSpec] = {
+    COINBASE.id: COINBASE,
+    ALPACA.id: ALPACA,
+}
 
 
 class UnsupportedExchange(LookupError):

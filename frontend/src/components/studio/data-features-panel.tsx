@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiFetch } from "@/lib/api";
+import { inferVenueForSymbol } from "@/lib/instruments-fallback";
 import {
   STARTER_CUSTOM_FEATURE,
   type StudioDataset,
@@ -34,9 +35,10 @@ export function DataFeaturesPanel({
   const defaultEnd = new Date().toISOString().slice(0, 16);
   const defaultStart = new Date(Date.now() - 24 * 3600 * 1000).toISOString().slice(0, 16);
 
+  const initialSymbol = instruments[0] || "BTC/USD";
   const [dsName, setDsName] = useState("btc_1m_research");
-  const [exchange, setExchange] = useState("coinbase");
-  const [symbol, setSymbol] = useState(instruments[0] || "BTC/USD");
+  const [exchange, setExchange] = useState(() => inferVenueForSymbol(initialSymbol));
+  const [symbol, setSymbol] = useState(initialSymbol);
   const [interval, setInterval] = useState<"1m" | "5m" | "15m" | "1h">("1m");
   const [dataStart, setDataStart] = useState(defaultStart);
   const [dataEnd, setDataEnd] = useState(defaultEnd);
@@ -273,7 +275,11 @@ export function DataFeaturesPanel({
             <select
               aria-label="Dataset Instrument"
               value={symbol}
-              onChange={(e) => setSymbol(e.target.value)}
+              onChange={(e) => {
+                const nextSym = e.target.value;
+                setSymbol(nextSym);
+                setExchange(inferVenueForSymbol(nextSym));
+              }}
               className="w-full rounded-lg border border-border bg-elevated px-3 py-2 text-sm text-slate-100"
             >
               {instruments.map((s) => (

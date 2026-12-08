@@ -154,6 +154,54 @@ def _builtin_phase1_instruments() -> tuple[Instrument, ...]:
     )
 
 
+def _builtin_phase2_equity_instruments() -> tuple[Instrument, ...]:
+    """Phase 2 U.S. Equities on Alpaca Markets (Paper/Sandbox & Backtesting enabled;
+    Live trading gated behind ``live_trading_approved=False`` until explicitly approved).
+    """
+    us_regular = TradingHoursSpec.us_equities_regular(open_buffer_minutes=5, close_buffer_minutes=5)
+    cash_equity_margin = MarginSpec(
+        initial_margin_rate=Decimal("1.0"),
+        maintenance_margin_rate=Decimal("0.25"),
+        max_leverage=Decimal("1.0"),
+    )
+    specs = (
+        ("SPY", "SPDR S&P 500 ETF Trust"),
+        ("QQQ", "Invesco QQQ Trust (Nasdaq-100 ETF)"),
+        ("NVDA", "NVIDIA Corporation Common Stock"),
+        ("AAPL", "Apple Inc. Common Stock"),
+    )
+    return tuple(
+        Instrument(
+            instrument_id=f"alpaca:{ticker}/USD",
+            symbol=f"{ticker}/USD",
+            exchange_symbol=ticker,
+            display_name=display_name,
+            asset_class=AssetClass.EQUITY,
+            instrument_type=InstrumentType.EQUITY_SPOT,
+            exchange="alpaca",
+            base_currency=ticker,
+            quote_currency="USD",
+            contract_multiplier=Decimal("1"),
+            min_order_size=Decimal("0.01"),
+            max_order_size=Decimal("100000"),
+            min_notional=Decimal("1"),
+            max_notional=Decimal("25000000"),
+            quantity_precision=2,
+            price_precision=2,
+            tick_size=Decimal("0.01"),
+            lot_size=Decimal("0.01"),
+            trading_hours=us_regular,
+            supported_order_types=SPOT_ORDER_TYPES,
+            trading_status=InstrumentTradingStatus.ONLINE,
+            margin_requirement=cash_equity_margin,
+            allow_overnight_exposure=False,
+            live_trading_approved=False,
+            rollout_phase=2,
+        )
+        for ticker, display_name in specs
+    )
+
+
 class InstrumentRegistry:
     """Centralized registry of tradable instruments across exchanges and brokers."""
 
@@ -253,12 +301,18 @@ class InstrumentRegistry:
 
     def get_by_symbol(self, symbol: str, *, exchange: str = "coinbase") -> Instrument | None:
         sym = symbol.upper().strip()
+        ex_norm = exchange.lower().strip()
         with self._lock:
-            direct = self._by_id.get(make_instrument_id(exchange, sym))
+            direct = self._by_id.get(make_instrument_id(ex_norm, sym))
             if direct is not None:
                 return direct
             for inst in self._by_id.values():
-                if inst.symbol == sym:
+                if inst.exchange == ex_norm and (
+                    inst.symbol == sym or inst.exchange_symbol.upper() == sym
+                ):
+                    return inst
+            for inst in self._by_id.values():
+                if inst.symbol == sym or inst.exchange_symbol.upper() == sym:
                     return inst
         return None
 
@@ -289,16 +343,20 @@ class InstrumentRegistry:
         return out
 
     def update_from_product_rules(self, exchange: str, rules: ProductRules) -> Instrument:
-        inst = self.get_by_symbol(rules.symbol, exchange=exchange)
+        ex_norm = exchange.lower().strip()
+        inst = self.get_by_symbol(rules.symbol, exchange=ex_norm)
         if inst is None:
+            is_equity = ex_norm == "alpaca"
             inst = Instrument(
-                instrument_id=make_instrument_id(exchange, rules.symbol),
+                instrument_id=make_instrument_id(ex_norm, rules.symbol),
                 symbol=rules.symbol.upper(),
                 exchange_symbol=rules.exchange_symbol,
                 display_name=f"{rules.base_asset} / {rules.quote_asset}",
-                asset_class=AssetClass.CRYPTO,
-                instrument_type=InstrumentType.CRYPTO_SPOT,
-                exchange=exchange.lower(),
+                asset_class=AssetClass.EQUITY if is_equity else AssetClass.CRYPTO,
+                instrument_type=(
+                    InstrumentType.EQUITY_SPOT if is_equity else InstrumentType.CRYPTO_SPOT
+                ),
+                exchange=ex_norm,
                 base_currency=rules.base_asset,
                 quote_currency=rules.quote_asset,
                 contract_multiplier=Decimal("1"),
@@ -310,8 +368,13 @@ class InstrumentRegistry:
                 price_precision=precision_from_step(rules.price_increment),
                 tick_size=rules.price_increment,
                 lot_size=rules.base_increment,
-                trading_hours=TradingHoursSpec.crypto_24_7(),
+                trading_hours=(
+                    TradingHoursSpec.us_equities_regular()
+                    if is_equity
+                    else TradingHoursSpec.crypto_24_7()
+                ),
                 supported_order_types=SPOT_ORDER_TYPES,
+                allow_overnight_exposure=not is_equity,
                 live_trading_approved=False,
                 rollout_phase=2,
             )
@@ -354,7 +417,9 @@ def get_instrument_registry() -> InstrumentRegistry:
     if _DEFAULT_REGISTRY is None:
         with _REG_INIT_LOCK:
             if _DEFAULT_REGISTRY is None:
-                reg = InstrumentRegistry(_builtin_phase1_instruments())
+                reg = InstrumentRegistry(
+                    (*_builtin_phase1_instruments(), *_builtin_phase2_equity_instruments())
+                )
                 from scalper.core.config import get_settings
 
                 s = get_settings()

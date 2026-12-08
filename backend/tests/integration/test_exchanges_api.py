@@ -40,10 +40,16 @@ async def test_supported_exchanges_lists_coinbase_with_instructions(api: ApiHarn
     await api.signup_verified()
     r = await api.client.get("/api/exchanges/supported")
     assert r.status_code == 200
-    (cb,) = r.json()
+    by_id = {x["id"]: x for x in r.json()}
+    assert {"coinbase", "alpaca"}.issubset(by_id)
+    cb = by_id["coinbase"]
     assert cb["id"] == "coinbase" and cb["default_symbol"] == "BTC/USD"
     assert cb["environments"] == ["production"]
     assert any("Do NOT enable TRANSFER" in s for s in cb["setup_instructions"])
+    alp = by_id["alpaca"]
+    assert alp["default_symbol"] == "SPY/USD"
+    assert set(alp["environments"]) == {"sandbox", "production"}
+    assert alp["capabilities"]["venue_category"] == "securities_broker"
 
 
 async def test_connect_requires_verified_email(api: ApiHarness) -> None:

@@ -18,6 +18,10 @@ from scalper.domain.enums import AssetClass, InstrumentType
 from scalper.strategies.base import Strategy
 from scalper.strategies.crypto_momentum import CryptoMomentumParams, CryptoMomentumStrategy
 from scalper.strategies.ema_scalper import EmaScalper, EmaScalperParams, TradeSettings
+from scalper.strategies.equity_session_momentum import (
+    EquitySessionMomentumParams,
+    EquitySessionMomentumStrategy,
+)
 
 if TYPE_CHECKING:
     from scalper.instruments.models import Instrument
@@ -131,6 +135,46 @@ STRATEGIES: dict[str, StrategySpec] = {
             "BTC/USDT": {"min_momentum": 0.0008, "min_volume_ratio": 1.15, "max_atr_pct": 0.015},
             "ETH/USD": {"min_momentum": 0.0010, "min_volume_ratio": 1.15, "max_atr_pct": 0.020},
             "SOL/USD": {"min_momentum": 0.0014, "min_volume_ratio": 1.20, "max_atr_pct": 0.028},
+        },
+    ),
+    "equity_session_momentum": StrategySpec(
+        code="equity_session_momentum",
+        version=1,
+        name="U.S. Equity Regular-Session VWAP & Momentum",
+        description=(
+            "Long-only U.S. equity regular-session (09:30-16:00 ET) momentum strategy combining "
+            "intraday VWAP, EMA9/EMA21 alignment, RSI14, opening/closing auction buffers, and "
+            "automatic end-of-day flattening before the 16:00 ET close."
+        ),
+        params_model=EquitySessionMomentumParams,
+        build=lambda p, s: EquitySessionMomentumStrategy(p, s),
+        supported_asset_classes=frozenset({AssetClass.EQUITY}),
+        supported_instrument_types=frozenset({InstrumentType.EQUITY_SPOT}),
+        default_params_by_symbol={
+            "SPY/USD": {
+                "min_momentum": 0.0004,
+                "min_volume_ratio": 1.08,
+                "min_atr_pct": 0.0002,
+                "max_atr_pct": 0.008,
+            },
+            "QQQ/USD": {
+                "min_momentum": 0.0005,
+                "min_volume_ratio": 1.10,
+                "min_atr_pct": 0.0003,
+                "max_atr_pct": 0.010,
+            },
+            "AAPL/USD": {
+                "min_momentum": 0.0006,
+                "min_volume_ratio": 1.12,
+                "min_atr_pct": 0.0003,
+                "max_atr_pct": 0.012,
+            },
+            "NVDA/USD": {
+                "min_momentum": 0.0008,
+                "min_volume_ratio": 1.15,
+                "min_atr_pct": 0.0005,
+                "max_atr_pct": 0.020,
+            },
         },
     ),
 }

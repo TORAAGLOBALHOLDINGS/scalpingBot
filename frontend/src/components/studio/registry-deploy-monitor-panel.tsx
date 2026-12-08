@@ -22,6 +22,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { apiFetch } from "@/lib/api";
+import { EQUITY_TICKERS, inferVenueForSymbol } from "@/lib/instruments-fallback";
 import type {
   StudioDeployment,
   StudioMonitoringSnapshot,
@@ -224,7 +225,7 @@ export function RegistryDeployMonitorPanel({
       studio_strategy_id: isStudioStrat ? depStrategySource.slice(7) : null,
       builtin_strategy_code: isStudioStrat ? null : depStrategySource.replace("builtin:", ""),
       project_id: selectedProjectId,
-      exchange: "coinbase",
+      exchange: inferVenueForSymbol(depSymbol),
       symbol: depSymbol,
       mode: depMode,
       inference_frequency: depFreq,
@@ -617,6 +618,9 @@ export function RegistryDeployMonitorPanel({
                 >
                   <option value="builtin:ema_scalper">Built-in: ema_scalper v1</option>
                   <option value="builtin:crypto_momentum">Built-in: crypto_momentum v1</option>
+                  <option value="builtin:equity_session_momentum">
+                    Built-in: equity_session_momentum v1
+                  </option>
                   {strategies.map((s) => (
                     <option key={s.id} value={`studio:${s.id}`}>
                       Studio: {s.name} v{s.version} ({s.validation_status})
@@ -629,7 +633,23 @@ export function RegistryDeployMonitorPanel({
                 <select
                   aria-label="Deployment Instrument"
                   value={depSymbol}
-                  onChange={(e) => setDepSymbol(e.target.value)}
+                  onChange={(e) => {
+                    const nextSym = e.target.value;
+                    setDepSymbol(nextSym);
+                    const base = nextSym.split("/")[0] || "";
+                    if (
+                      EQUITY_TICKERS.has(base) &&
+                      (depStrategySource === "builtin:ema_scalper" ||
+                        depStrategySource === "builtin:crypto_momentum")
+                    ) {
+                      setDepStrategySource("builtin:equity_session_momentum");
+                    } else if (
+                      !EQUITY_TICKERS.has(base) &&
+                      depStrategySource === "builtin:equity_session_momentum"
+                    ) {
+                      setDepStrategySource("builtin:ema_scalper");
+                    }
+                  }}
                   className="w-full rounded-lg border border-border bg-elevated px-3 py-2 text-sm text-slate-100"
                 >
                   {instruments.map((sym) => (

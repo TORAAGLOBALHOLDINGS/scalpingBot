@@ -60,9 +60,17 @@ async def test_multi_instrument_registry_bots_backtest_and_cross_instrument_perf
     assert by_sym["SOL/USD"]["lot_size"] == "0.001"
     assert "crypto_momentum" in by_sym["ETH/USD"]["compatible_strategies"]
 
-    eq_empty = await api.client.get("/api/instruments?asset_class=equity")
-    assert eq_empty.status_code == 200
-    assert eq_empty.json() == []
+    eq_res = await api.client.get("/api/instruments?asset_class=equity")
+    assert eq_res.status_code == 200
+    eq_by_sym = {i["symbol"]: i for i in eq_res.json()}
+    assert {"SPY/USD", "QQQ/USD", "NVDA/USD", "AAPL/USD"}.issubset(eq_by_sym)
+    assert eq_by_sym["SPY/USD"]["exchange"] == "alpaca"
+    assert eq_by_sym["SPY/USD"]["live_trading_approved"] is False
+    assert "equity_session_momentum" in eq_by_sym["SPY/USD"]["compatible_strategies"]
+
+    fx_empty = await api.client.get("/api/instruments?asset_class=forex")
+    assert fx_empty.status_code == 200
+    assert fx_empty.json() == []
 
     sol_detail = await api.client.get("/api/instruments/SOL/USD")
     assert sol_detail.status_code == 200

@@ -44,6 +44,8 @@ from scalper.domain.enums import (
     TimeInForce,
     TradingMode,
 )
+from scalper.exchanges.alpaca.client import load_alpaca_credentials
+from scalper.exchanges.alpaca.execution import AlpacaExecutionAdapter
 from scalper.exchanges.base import (
     AccountAdapterFactory,
     ExchangeError,
@@ -115,12 +117,33 @@ def _default_live_execution_factory(
     )
 
 
-def get_live_execution_adapter_factory() -> LiveExecutionFactory:
-    return _default_live_execution_factory
+def _build_exchange_live_adapter(
+    exchange: str,
+    env: ExchangeEnvironment,
+    api_key: str,
+    api_secret: str,
+    rules: ProductRules,
+    live_trading_enabled: bool,
+    live_exec_factory: LiveExecutionFactory,
+) -> ExecutionAdapter:
+    if live_exec_factory is _default_live_execution_factory and exchange == "alpaca":
+        return AlpacaExecutionAdapter(
+            env,
+            load_alpaca_credentials(api_key, api_secret),
+            rules,
+            live_trading_enabled=live_trading_enabled,
+        )
+    return live_exec_factory(env, api_key, api_secret, rules, live_trading_enabled)
 
 
 AccountFactoryDep = Annotated[AccountAdapterFactory, Depends(get_account_adapter_factory)]
 CatalogFactoryDep = Annotated[CatalogFactory, Depends(get_product_catalog_factory)]
+
+
+def get_live_execution_adapter_factory() -> LiveExecutionFactory:
+    return _default_live_execution_factory
+
+
 LiveExecFactoryDep = Annotated[LiveExecutionFactory, Depends(get_live_execution_adapter_factory)]
 
 
@@ -981,7 +1004,15 @@ async def cancel_bot_open_orders(
     except AppError as exc:
         log.warning("live_stop_decrypt_failed", bot_id=str(bot.id), error=exc.message)
         return 0
-    adapter = live_exec_factory(acct.environment, api_key, api_secret, rules, live_trading_enabled)
+    adapter = _build_exchange_live_adapter(
+        acct.exchange,
+        acct.environment,
+        api_key,
+        api_secret,
+        rules,
+        live_trading_enabled,
+        live_exec_factory,
+    )
     del api_key, api_secret
     om = OrderManager(adapter, rules, event_source=OrderEventSource.EXCHANGE_REST)
     try:
@@ -1018,7 +1049,7 @@ async def _flatten_bot_position(
     if pos is None or pos.status is not PositionStatus.OPEN or pos.quantity <= 0:
         return False
     now = datetime.now(UTC)
-    rules = default_product_rules(bot.symbol)
+    rules = default_product_rules(bot.symbol, exchange=bot.exchange)
     ref_price = pos.avg_entry_price or Decimal("50000")
 
     if bot.mode in {TradingMode.PAPER, TradingMode.SANDBOX}:
@@ -1083,8 +1114,12 @@ async def _flatten_bot_position(
             db, order=ord_row, fill=fill_row, strategy_code=strat_code, rules=rules
         )
         if ps is not None:
-            wallet = PaperWallet.from_json(ps.balances)
-            if wallet.avail("BTC") >= fill_row.quantity:
+            wallet = PaperWallet.from_json(
+                ps.balances,
+                quote_asset=rules.quote_asset,
+                base_asset=rules.base_asset,
+            )
+            if wallet.avail(rules.base_asset) >= fill_row.quantity:
                 wallet.settle_sell(
                     base_qty=fill_row.quantity,
                     quote_proceeds=quote_qty,
@@ -1102,7 +1137,15 @@ async def _flatten_bot_position(
     acct, api_key, api_secret = await decrypt_account_credentials(
         db, keyring, account_id=bot.exchange_account_id, user_id=bot.user_id
     )
-    adapter = live_exec_factory(acct.environment, api_key, api_secret, rules, True)
+    adapter = _build_exchange_live_adapter(
+        acct.exchange,
+        acct.environment,
+        api_key,
+        api_secret,
+        rules,
+        True,
+        live_exec_factory,
+    )
     del api_key, api_secret
     om = OrderManager(adapter, rules, event_source=OrderEventSource.EXCHANGE_REST)
     try:

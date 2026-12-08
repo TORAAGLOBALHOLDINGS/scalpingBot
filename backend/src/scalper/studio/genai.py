@@ -80,18 +80,24 @@ _FORBIDDEN_INTENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def _extract_prompt_parameters(prompt: str) -> dict[str, Any]:
     text = prompt.upper()
+    tokens = set(re.findall(r"[A-Z]{3,4}", text))
     symbol = "BTC/USD"
-    for cand in ("ETH/USD", "SOL/USD", "BTC/USDT", "BTC/USD"):
-        if cand in text or cand.split("/")[0] in re.findall(r"[A-Z]{3,4}", text):
-            if cand.split("/")[0] == "ETH":
-                symbol = "ETH/USD"
-                break
-            if cand.split("/")[0] == "SOL":
-                symbol = "SOL/USD"
-                break
-            if "USDT" in text:
-                symbol = "BTC/USDT"
-                break
+    for cand in (
+        "SPY/USD",
+        "QQQ/USD",
+        "NVDA/USD",
+        "AAPL/USD",
+        "ETH/USD",
+        "SOL/USD",
+        "BTC/USDT",
+        "BTC/USD",
+    ):
+        base = cand.split("/")[0]
+        if cand in text or base in tokens:
+            if cand == "BTC/USDT" and "USDT" not in text:
+                continue
+            symbol = cand
+            break
 
     sl_match = re.search(r"stop[-\s]*loss[^0-9]*([0-9]+(?:\.[0-9]+)?)\s*%", prompt, re.IGNORECASE)
     tp_match = re.search(r"take[-\s]*profit[^0-9]*([0-9]+(?:\.[0-9]+)?)\s*%", prompt, re.IGNORECASE)

@@ -22,10 +22,13 @@ from scalper.core.config import get_settings
 from scalper.core.logging import get_logger
 from scalper.db.models import Bot, BotConfig, Order, Position
 from scalper.domain.enums import BotStatus, PositionStatus, TradingMode
-from scalper.exchanges.base import ProductRules
+from scalper.exchanges.alpaca.adapter import AlpacaAccountAdapter
+from scalper.exchanges.alpaca.client import load_alpaca_credentials
+from scalper.exchanges.alpaca.execution import AlpacaExecutionAdapter
+from scalper.exchanges.base import AccountAdapter, ExecutionAdapter, ProductRules
 from scalper.exchanges.coinbase.adapter import CoinbaseAccountAdapter, to_exchange_symbol
 from scalper.exchanges.coinbase.auth import load_signer
-from scalper.exchanges.coinbase.execution import CoinbaseExecutionAdapter
+from scalper.exchanges.coinbase.execution import CoinbaseExecutionAdapter, OrderPreviewer
 from scalper.exchanges.coinbase.ws_user import CoinbaseUserStream
 from scalper.exchanges.rules import default_product_rules
 from scalper.execution.live_runner import LiveBotRunner
@@ -142,7 +145,7 @@ class BotSupervisor:
         self.sessions = sessions
         self.book = book
         self.health = health
-        self.rules = rules or default_product_rules(symbol)
+        self.rules = rules or default_product_rules(symbol, exchange=exchange)
         self.sync_interval_s = sync_interval_s
         self.reconcile_interval_s = reconcile_interval_s
         self.lease_manager = lease_manager
@@ -196,6 +199,7 @@ class BotSupervisor:
                     (
                         await db.execute(
                             select(Bot).where(
+                                Bot.exchange == self.exchange,
                                 Bot.symbol == self.symbol,
                                 Bot.active_config_id.is_not(None),
                                 or_(
@@ -305,9 +309,84 @@ class BotSupervisor:
         acct, api_key, api_secret = await decrypt_account_credentials(
             db, keyring, account_id=bot.exchange_account_id, user_id=bot.user_id
         )
+        fees = FeeModel.from_fee_tier(acct.fee_tier)
+
+        if acct.exchange == "alpaca":
+            alpaca_creds = load_alpaca_credentials(api_key, api_secret)
+            del api_key, api_secret
+            if bot.mode is TradingMode.SANDBOX:
+                alpaca_preview: OrderPreviewer = AlpacaExecutionAdapter(
+                    acct.environment, alpaca_creds, self.rules, live_trading_enabled=False
+                )
+                s_runner = PaperBotRunner(
+                    bot_id=bot.id,
+                    user_id=bot.user_id,
+                    symbol=self.symbol,
+                    rules=self.rules,
+                    book=self.book,
+                    health=self.health,
+                    mode=TradingMode.SANDBOX,
+                    exchange_account_id=acct.id,
+                    previewer=alpaca_preview,
+                    fees=fees,
+                )
+                await s_runner.recover(db, warmup_candles=warmup)
+                managed = _ManagedBot(runner=s_runner, closers=[alpaca_preview])
+                managed.tasks.append(
+                    asyncio.create_task(
+                        self._bot_event_worker(bot.id, managed),
+                        name=f"bot-loop-{bot.id}",
+                    )
+                )
+                return managed
+
+            if not live_enabled or bot.live_confirmed_at is None:
+                log.error(
+                    "live_bot_blocked_by_engine_gate",
+                    bot_id=str(bot.id),
+                    live_enabled=live_enabled,
+                    confirmed=bot.live_confirmed_at is not None,
+                )
+                bot.status = BotStatus.HALTED
+                bot.status_reason = "blocked by engine live-trading safety gate"
+                await db.commit()
+                return None
+
+            alpaca_exec: ExecutionAdapter = AlpacaExecutionAdapter(
+                acct.environment, alpaca_creds, self.rules, live_trading_enabled=True
+            )
+            alpaca_acct: AccountAdapter = AlpacaAccountAdapter(acct.environment, alpaca_creds)
+            l_runner = LiveBotRunner(
+                bot_id=bot.id,
+                user_id=bot.user_id,
+                exchange_account_id=acct.id,
+                symbol=self.symbol,
+                rules=self.rules,
+                book=self.book,
+                health=self.health,
+                execution_adapter=alpaca_exec,
+                account_adapter=alpaca_acct,
+                fees=fees,
+                live_trading_enabled=True,
+            )
+            await l_runner.recover(db, warmup_candles=warmup)
+            managed = _ManagedBot(runner=l_runner, closers=[alpaca_exec, alpaca_acct])
+            managed.tasks.extend(
+                [
+                    asyncio.create_task(
+                        self._bot_event_worker(bot.id, managed),
+                        name=f"bot-loop-{bot.id}",
+                    ),
+                    asyncio.create_task(
+                        self._periodic_reconcile(l_runner, managed.bot_lock),
+                        name=f"reconcile-{bot.id}",
+                    ),
+                ]
+            )
+            return managed
+
         signer = load_signer(api_key, api_secret)
         del api_key, api_secret
-        fees = FeeModel.from_fee_tier(acct.fee_tier)
 
         if bot.mode is TradingMode.SANDBOX:
             preview_adapter = CoinbaseExecutionAdapter(
