@@ -1,0 +1,187 @@
+{
+  "annotations": { "list": [] },
+  "editable": false,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        }
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "id": 1,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [{ "expr": "scalper_worker_up", "legendFormat": "Worker Active" }],
+      "title": "Studio & MLOps Worker Up",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.1 },
+              { "color": "red", "value": 0.25 }
+            ]
+          }
+        }
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "id": 2,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [
+        {
+          "expr": "scalper_studio_deployment_max_feature_psi",
+          "legendFormat": "{{symbol}}"
+        }
+      ],
+      "title": "Max Feature PSI (24h Diurnal)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.1 },
+              { "color": "red", "value": 0.25 }
+            ]
+          }
+        }
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "id": 3,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [
+        {
+          "expr": "scalper_studio_deployment_prediction_psi",
+          "legendFormat": "{{symbol}}"
+        }
+      ],
+      "title": "Prediction PSI (24h Diurnal)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": { "defaults": {} },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "id": 4,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": { "calcs": ["lastNotNull"] }
+      },
+      "targets": [
+        {
+          "expr": "sum(increase(scalper_ai_predictions_resolved_total[24h]))",
+          "legendFormat": "Resolved (24h)"
+        }
+      ],
+      "title": "AI Outcomes Scored (24h)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": { "defaults": { "decimals": 3 } },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "scalper_studio_deployment_max_feature_psi",
+          "legendFormat": "{{symbol}} · Feature PSI"
+        },
+        {
+          "expr": "scalper_studio_deployment_prediction_psi",
+          "legendFormat": "{{symbol}} · Prediction PSI"
+        }
+      ],
+      "title": "Studio Deployment Feature & Prediction PSI Drift",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": { "defaults": {} },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "sum by (code, severity) (increase(scalper_studio_monitoring_breaches_total[1h]))",
+          "legendFormat": "breach {{code}} ({{severity}})"
+        },
+        {
+          "expr": "sum by (channel, event_type, status) (increase(scalper_notifications_total[1h]))",
+          "legendFormat": "notify {{channel}} · {{status}}"
+        }
+      ],
+      "title": "Edge-Triggered Drift Breaches & Safety Alerts (Hourly)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": { "defaults": {} },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "sum by (job, status) (increase(scalper_worker_jobs_total[1h]))",
+          "legendFormat": "{{job}} · {{status}}"
+        }
+      ],
+      "title": "Worker Scheduled Maintenance Throughput (Hourly)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, job) (rate(scalper_worker_job_duration_seconds_bucket[15m])))",
+          "legendFormat": "p95 {{job}}"
+        }
+      ],
+      "title": "Worker Job p95 Execution Latency (s)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["scalper", "studio", "mlops", "psi"],
+  "templating": { "list": [] },
+  "time": { "from": "now-6h", "to": "now" },
+  "title": "Scalper — AI Trading Studio MLOps & Multi-Instrument PSI Drift",
+  "uid": "scalper-studio-mlops-v1",
+  "version": 1
+}

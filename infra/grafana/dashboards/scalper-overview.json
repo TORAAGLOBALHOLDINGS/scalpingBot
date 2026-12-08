@@ -13,7 +13,7 @@
       "id": 1,
       "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } },
       "targets": [{ "expr": "scalper_md_feed_live", "legendFormat": "{{symbol}}" }],
-      "title": "BTC/USD Market Feed Live",
+      "title": "Multi-Instrument Market Feeds Live",
       "type": "stat"
     },
     {
@@ -22,8 +22,8 @@
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
       "id": 2,
       "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "targets": [{ "expr": "scalper_md_ws_lag_seconds", "legendFormat": "WS Lag" }],
-      "title": "Coinbase WS Lag (s)",
+      "targets": [{ "expr": "scalper_md_ws_lag_seconds", "legendFormat": "{{symbol}} lag" }],
+      "title": "Coinbase Multi-Symbol WS Lag (s)",
       "type": "stat"
     },
     {

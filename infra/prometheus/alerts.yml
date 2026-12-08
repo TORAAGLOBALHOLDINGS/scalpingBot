@@ -35,8 +35,8 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "Coinbase BTC/USD market-data feed is stale or disconnected"
-          description: "RiskEngine automatically blocks new entry orders while the market feed is stale."
+          summary: "Coinbase {{ $labels.symbol }} market-data feed is stale or disconnected"
+          description: "RiskEngine automatically blocks new entry orders on {{ $labels.symbol }} while the market feed is stale."
 
       - alert: EmergencyKillSwitchActivated
         expr: increase(scalper_kill_switch_events_total{action="activate"}[5m]) > 0
@@ -93,4 +93,43 @@ groups:
           severity: warning
         annotations:
           summary: "Scheduled maintenance worker job errors"
-          description: "One or more background maintenance tasks (gap_repair, resolve_predictions, retention_cleanup) failed repeatedly."
+          description: "One or more background maintenance tasks (gap_repair, resolve_predictions, studio_monitoring, retention_cleanup) failed repeatedly."
+
+  - name: scalper_studio_mlops
+    interval: 30s
+    rules:
+      - alert: StudioModelFeatureDriftHigh
+        expr: scalper_studio_deployment_max_feature_psi > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Studio deployment {{ $labels.symbol }} ({{ $labels.deployment_id }}) feature PSI > 0.25"
+          description: "24-hour diurnal max feature PSI exceeded 0.25. Inspect feature distributions in AI Trading Studio -> Model Monitoring or retrain on recent multi-regime data."
+
+      - alert: StudioModelPredictionDriftHigh
+        expr: scalper_studio_deployment_prediction_psi > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Studio deployment {{ $labels.symbol }} ({{ $labels.deployment_id }}) prediction PSI > 0.25"
+          description: "24-hour predicted probability distribution shifted significantly (PSI > 0.25) relative to validation quintiles."
+
+      - alert: StudioModelInferenceErrorCritical
+        expr: increase(scalper_studio_monitoring_breaches_total{code="inference_error_rate_high"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Critical Studio model inference error rate breach"
+          description: "A deployed Studio model failed live artifact or feature evaluation. Independent RiskEngine controls remain active; inspect deployment or roll back to prior approved version."
+
+      - alert: StudioMonitoringSweepFailing
+        expr: increase(scalper_studio_monitoring_evaluations_total{outcome="error"}[30m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scheduled Studio PSI monitoring evaluation error"
+          description: "scalper-worker encountered an error evaluating one or more active Studio deployments."
