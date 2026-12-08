@@ -48,6 +48,7 @@ from scalper.studio.evaluation import (
     evaluate_oos_trading_economics,
     evaluate_regression_fold,
     evaluate_walk_forward,
+    optimize_validation_probability_threshold,
 )
 from scalper.studio.feature_engineering import build_studio_feature_matrix
 from scalper.studio.hpo import run_chronological_hpo
@@ -384,6 +385,24 @@ async def execute_studio_experiment(
         preds_va = artifact.predict(X_va)
         preds_te = artifact.predict(X_te)
 
+        active_threshold = threshold
+        thr_opt_report: dict[str, Any] | None = None
+        if exp.task_type == "classification" and bool(tcfg.get("optimize_threshold", True)):
+            val_bar_indices = [bar_idxs[int(i)] for i in split.val_idx]
+            active_threshold, thr_opt_report = optimize_validation_probability_threshold(
+                candles=candles,
+                val_bar_indices=val_bar_indices,
+                val_predictions=preds_va,
+                horizon_bars=lspec.horizon_bars,
+                take_profit_pct=lspec.take_profit_pct,
+                stop_loss_pct=lspec.stop_loss_pct,
+                fee_rate=lspec.taker_fee_rate,
+                slippage_bps=lspec.slippage_bps,
+                fallback_threshold=threshold,
+            )
+            eff_hp["recommended_threshold"] = active_threshold
+            eff_hp["threshold_optimization"] = thr_opt_report
+
         vol_col_idx = (
             f_names.index("atr_pct")
             if "atr_pct" in f_names
@@ -393,13 +412,13 @@ async def execute_studio_experiment(
 
         if exp.task_type == "classification":
             tr_m = evaluate_classification_fold(
-                y_tr.astype(np.int64), preds_tr, threshold=threshold
+                y_tr.astype(np.int64), preds_tr, threshold=active_threshold
             )
             va_m = evaluate_classification_fold(
-                y_va.astype(np.int64), preds_va, threshold=threshold
+                y_va.astype(np.int64), preds_va, threshold=active_threshold
             )
             te_m = evaluate_classification_fold(
-                y_te.astype(np.int64), preds_te, threshold=threshold, vol_column=te_vol
+                y_te.astype(np.int64), preds_te, threshold=active_threshold, vol_column=te_vol
             )
         else:
             tr_m = evaluate_regression_fold(y_tr.astype(np.float64), preds_tr)
@@ -420,7 +439,7 @@ async def execute_studio_experiment(
             hyperparams=eff_hp,
             embargo_samples=max(3, split.embargo_bars // 2),
             n_splits=int(tcfg.get("walk_forward_splits", 3)),
-            threshold=threshold,
+            threshold=active_threshold,
         )
 
         test_bar_indices = [bar_idxs[int(i)] for i in split.test_idx]
@@ -429,7 +448,7 @@ async def execute_studio_experiment(
             test_bar_indices=test_bar_indices,
             predictions=preds_te,
             task_type=exp.task_type,
-            threshold=threshold,
+            threshold=active_threshold,
             horizon_bars=lspec.horizon_bars,
             take_profit_pct=lspec.take_profit_pct,
             stop_loss_pct=lspec.stop_loss_pct,

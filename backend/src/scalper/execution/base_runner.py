@@ -54,7 +54,7 @@ from scalper.marketdata import store
 from scalper.marketdata.health import FeedHealth
 from scalper.marketdata.orderbook import OrderBook
 from scalper.ml.bundle import LoadedModel
-from scalper.ml.features import FEATURE_NAMES, OnlineFeatureExtractor
+from scalper.ml.features import FEATURE_NAMES
 from scalper.ml.registry import load_active_model
 from scalper.risk.engine import RiskEngine
 from scalper.risk.models import AccountState, MarketState, RiskLimits
@@ -64,12 +64,13 @@ from scalper.strategies.ema_scalper import TradeSettings
 from scalper.strategies.features import FeatureConfig
 from scalper.strategies.registry import get_strategy
 from scalper.studio.algorithms import StudioLoadedArtifact, deserialize_studio_artifact
+from scalper.studio.feature_engineering import CATALOG_BY_NAME, OnlineStudioFeatureExtractor
 
 log = get_logger("execution.base_runner")
 
 
 class _StudioPredictorAdapter:
-    """Adapts a 19-feature binary classification ``StudioLoadedArtifact`` to ``LoadedModel``."""
+    """Adapts any 31-catalog-feature binary classification ``StudioLoadedArtifact`` online."""
 
     def __init__(
         self,
@@ -78,8 +79,10 @@ class _StudioPredictorAdapter:
         name: str,
         version: int,
         model_version_id: uuid.UUID | None,
+        extractor: OnlineStudioFeatureExtractor | None = None,
     ) -> None:
         self._artifact = artifact
+        self._extractor = extractor
         self.name = name
         self.version = version
         self.algorithm = artifact.model_type
@@ -88,7 +91,19 @@ class _StudioPredictorAdapter:
         self.model_version_id = model_version_id
 
     def predict_proba(self, features: Sequence[float]) -> Decimal:
-        arr = np.asarray([features], dtype=np.float64)
+        if tuple(self.feature_names) == FEATURE_NAMES and len(features) == len(FEATURE_NAMES):
+            row = list(features)
+        elif self._extractor is not None and self._extractor.last_feature_map is not None:
+            fmap = self._extractor.last_feature_map
+            row = [float(fmap[fname]) for fname in self.feature_names]
+        elif len(features) == len(self.feature_names):
+            row = list(features)
+        else:
+            raise ValueError(
+                f"Studio predictor '{self.name}' requires {len(self.feature_names)} features; "
+                "online Studio feature map is not warmed up."
+            )
+        arr = np.asarray([row], dtype=np.float64)
         prob = float(self._artifact.predict(arr)[0])
         prob = min(1.0, max(0.0, prob))
         return quantize_db(Decimal(f"{prob:.8f}"))
@@ -129,7 +144,7 @@ class BaseBotRunner:
         self._entry_liquidity = "taker"
         self._maker_entry_ttl_bars = 1
         self._strategy: StrategyImpl | None = None
-        self._extractor: OnlineFeatureExtractor | None = None
+        self._extractor: OnlineStudioFeatureExtractor | None = None
         self._feature_cfg: FeatureConfig | None = None
         self._limits: RiskLimits | None = None
         self._last_ctx: MarketContext | None = None
@@ -441,7 +456,8 @@ class BaseBotRunner:
         )
         prev_bars = self._extractor.bars if self._extractor is not None else 0
         if need_rebuild:
-            self._extractor = OnlineFeatureExtractor(self.symbol, feat_cfg)
+            self._extractor = OnlineStudioFeatureExtractor(self.symbol, feat_cfg)
+            self._loaded_studio_sha = None
             if prev_bars > 0:
                 recent = await store.latest_candles(
                     db,
@@ -484,15 +500,19 @@ class BaseBotRunner:
                         s_art = deserialize_studio_artifact(
                             raw_bytes, expected_sha256=reg.artifact_sha256
                         )
-                        if tuple(s_art.feature_names) == FEATURE_NAMES:
+                        if s_art.feature_names and all(
+                            f in CATALOG_BY_NAME for f in s_art.feature_names
+                        ):
                             self._predictor = _StudioPredictorAdapter(
                                 s_art,
                                 name=reg.name,
                                 version=reg.version,
                                 model_version_id=reg.core_model_version_id,
+                                extractor=self._extractor,
                             )
                             self._loaded_studio_sha = reg.artifact_sha256
                             return
+            self._loaded_studio_sha = None
             active = await load_active_model(db, get_settings().ml_default_model_name)
             self._predictor = active[1] if active is not None else None
         except Exception as exc:

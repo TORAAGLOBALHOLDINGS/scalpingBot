@@ -202,7 +202,7 @@ export default function AITradingStudioPage() {
             <h1 className="text-lg font-bold tracking-tight">
               AI Trading Studio — ML, Strategy, GenAI & MLOps Workbench
             </h1>
-            <Badge variant="sky">v0.3.1</Badge>
+            <Badge variant="sky">v0.3.2</Badge>
           </div>
           <p className="text-xs text-slate-400">
             End-to-end chronological ML research, isolated Strategy Lab, grounded GenAI assistant, immutable registry, and gated deployment.

@@ -19,6 +19,7 @@ import numpy.typing as npt
 from scalper.marketdata.models import Candle
 from scalper.ml.features import FEATURE_NAMES as BASE_19_FEATURES
 from scalper.ml.features import OnlineFeatureExtractor
+from scalper.strategies.features import FeatureConfig, FeatureEngine
 from scalper.studio.sandbox import execute_sandboxed_feature_transform, verify_python_ast
 from scalper.studio.visual_strategy import build_causal_bar_dicts
 
@@ -170,133 +171,176 @@ def compute_feature_set_hash(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def _compute_extended_causal_features(
-    candles: Sequence[Candle], symbol: str
-) -> dict[str, list[float | None]]:
-    """Compute all 31 catalog features strictly causally (bar ``t`` sees only ``0..t``)."""
-    n = len(candles)
-    out: dict[str, list[float | None]] = {name: [None] * n for name in CATALOG_BY_NAME}
-    base_ext = OnlineFeatureExtractor(symbol=symbol)
-    base_idx_map = {name: idx for idx, name in enumerate(BASE_19_FEATURES)}
+_BASE_IDX_MAP: dict[str, int] = {name: idx for idx, name in enumerate(BASE_19_FEATURES)}
 
-    closes: deque[float] = deque(maxlen=35)
-    rets: deque[float] = deque(maxlen=32)
-    hl_sq: deque[float] = deque(maxlen=20)
-    gk_var: deque[float] = deque(maxlen=20)
-    obv_hist: deque[float] = deque(maxlen=12)
-    vols_hist: deque[float] = deque(maxlen=12)
 
-    ema12: float | None = None
-    ema26: float | None = None
-    macd_sig: float | None = None
-    obv = 0.0
+class OnlineStudioFeatureExtractor:
+    """Single-pass O(1) incremental causal extractor for all 31 builtin Studio catalog features.
 
-    k12 = 2.0 / 13.0
-    k26 = 2.0 / 27.0
-    k9 = 2.0 / 10.0
+    Used identically by offline Studio training/HPO, PSI drift monitoring, and online
+    ``BaseBotRunner`` execution (Paper, Sandbox, and Live), guaranteeing zero train-serve skew.
+    """
 
-    for idx, c in enumerate(candles):
+    def __init__(self, symbol: str, cfg: FeatureConfig | None = None) -> None:
+        self._base = (
+            OnlineFeatureExtractor(symbol=symbol, cfg=cfg)
+            if cfg is not None
+            else OnlineFeatureExtractor(symbol=symbol)
+        )
+        self._closes: deque[float] = deque(maxlen=35)
+        self._rets: deque[float] = deque(maxlen=32)
+        self._hl_sq: deque[float] = deque(maxlen=20)
+        self._gk_var: deque[float] = deque(maxlen=20)
+        self._obv_hist: deque[float] = deque(maxlen=12)
+        self._vols_hist: deque[float] = deque(maxlen=12)
+        self._ema12: float | None = None
+        self._ema26: float | None = None
+        self._macd_sig: float | None = None
+        self._obv = 0.0
+        self._last_base_vec: tuple[float, ...] | None = None
+        self.last_feature_map: dict[str, float] | None = None
+
+    @property
+    def engine(self) -> FeatureEngine:
+        return self._base.engine
+
+    @property
+    def bars(self) -> int:
+        return self._base.bars
+
+    @property
+    def warmup_bars(self) -> int:
+        return self._base.warmup_bars
+
+    def step_dict(self, c: Candle) -> dict[str, float] | None:
         cl = float(c.close)
         op = float(c.open)
         hi = float(c.high)
         lo = float(c.low)
         vl = float(c.volume)
 
-        prev_c = closes[-1] if closes else None
+        prev_c = self._closes[-1] if self._closes else None
         if prev_c is not None and prev_c > 0 and cl > 0:
             lr = math.log(cl / prev_c)
-            rets.append(lr)
+            self._rets.append(lr)
             if cl > prev_c:
-                obv += vl
+                self._obv += vl
             elif cl < prev_c:
-                obv -= vl
-        closes.append(cl)
-        obv_hist.append(obv)
-        vols_hist.append(vl)
+                self._obv -= vl
+        self._closes.append(cl)
+        self._obv_hist.append(self._obv)
+        self._vols_hist.append(vl)
 
         if lo > 0 and hi >= lo:
             ln_hl = math.log(hi / lo)
-            hl_sq.append(ln_hl * ln_hl)
+            self._hl_sq.append(ln_hl * ln_hl)
             ln_co = math.log(cl / op) if op > 0 and cl > 0 else 0.0
-            gk_var.append(0.5 * ln_hl * ln_hl - (2.0 * math.log(2.0) - 1.0) * ln_co * ln_co)
+            self._gk_var.append(0.5 * ln_hl * ln_hl - (2.0 * math.log(2.0) - 1.0) * ln_co * ln_co)
 
-        ema12 = cl if ema12 is None else (cl * k12 + ema12 * (1.0 - k12))
-        ema26 = cl if ema26 is None else (cl * k26 + ema26 * (1.0 - k26))
-        macd_line = ema12 - ema26
-        macd_sig = macd_line if macd_sig is None else (macd_line * k9 + macd_sig * (1.0 - k9))
+        k12 = 2.0 / 13.0
+        k26 = 2.0 / 27.0
+        k9 = 2.0 / 10.0
+        self._ema12 = cl if self._ema12 is None else (cl * k12 + self._ema12 * (1.0 - k12))
+        self._ema26 = cl if self._ema26 is None else (cl * k26 + self._ema26 * (1.0 - k26))
+        macd_line = self._ema12 - self._ema26
+        self._macd_sig = (
+            macd_line if self._macd_sig is None else (macd_line * k9 + self._macd_sig * (1.0 - k9))
+        )
 
-        base_vec = base_ext.step(c)
+        base_vec = self._base.step(c)
         if base_vec is None:
-            continue
+            self._last_base_vec = None
+            self.last_feature_map = None
+            return None
 
-        for b_name, b_pos in base_idx_map.items():
-            out[b_name][idx] = float(base_vec[b_pos])
+        self._last_base_vec = base_vec
+        fmap: dict[str, float] = {
+            b_name: float(base_vec[b_pos]) for b_name, b_pos in _BASE_IDX_MAP.items()
+        }
 
-        c_list = list(closes)
+        c_list = list(self._closes)
         w20 = c_list[-20:]
         mean20 = sum(w20) / len(w20)
         sd20 = math.sqrt(sum((x - mean20) ** 2 for x in w20) / max(1, len(w20) - 1))
         lo20, hi20 = min(w20), max(w20)
 
-        out["bollinger_pct_b_20"][idx] = (
+        fmap["bollinger_pct_b_20"] = (
             (cl - (mean20 - 2.0 * sd20)) / (4.0 * sd20) if sd20 > 1e-9 else 0.5
         )
-        out["macd_hist_pct"][idx] = ((macd_line - macd_sig) / cl * 100.0) if cl > 0 else 0.0
-        out["rolling_zscore_20"][idx] = ((cl - mean20) / sd20) if sd20 > 1e-9 else 0.0
-        out["rolling_minmax_pct_20"][idx] = ((cl - lo20) / (hi20 - lo20)) if hi20 > lo20 else 0.5
+        fmap["macd_hist_pct"] = ((macd_line - self._macd_sig) / cl * 100.0) if cl > 0 else 0.0
+        fmap["rolling_zscore_20"] = ((cl - mean20) / sd20) if sd20 > 1e-9 else 0.0
+        fmap["rolling_minmax_pct_20"] = ((cl - lo20) / (hi20 - lo20)) if hi20 > lo20 else 0.5
 
-        r_list = list(rets)
+        r_list = list(self._rets)
         r20 = r_list[-20:]
         if len(r20) >= 5:
             mr = sum(r20) / len(r20)
             sr = math.sqrt(sum((x - mr) ** 2 for x in r20) / max(1, len(r20) - 1))
-            skew = sum(((x - mr) / sr) ** 3 for x in r20) / len(r20) if sr > 1e-12 else 0.0
-            out["rolling_skew_20"][idx] = skew
+            fmap["rolling_skew_20"] = (
+                sum(((x - mr) / sr) ** 3 for x in r20) / len(r20) if sr > 1e-12 else 0.0
+            )
         else:
-            out["rolling_skew_20"][idx] = 0.0
+            fmap["rolling_skew_20"] = 0.0
 
-        out["roc_10"][idx] = (
+        fmap["roc_10"] = (
             ((cl / c_list[-11]) - 1.0) * 100.0 if len(c_list) >= 11 and c_list[-11] > 0 else 0.0
         )
-
-        if len(hl_sq) >= 10:
-            pk = math.sqrt(sum(hl_sq) / (4.0 * len(hl_sq) * math.log(2.0))) * 100.0
-            out["parkinson_vol_20"][idx] = pk
-        else:
-            out["parkinson_vol_20"][idx] = 0.0
-
-        if len(gk_var) >= 10:
-            gk = math.sqrt(max(0.0, sum(gk_var) / len(gk_var))) * 100.0
-            out["garman_klass_vol_20"][idx] = gk
-        else:
-            out["garman_klass_vol_20"][idx] = 0.0
-
-        vol_sum = sum(vols_hist)
-        out["obv_slope_10"][idx] = (
-            (obv_hist[-1] - obv_hist[0]) / vol_sum
-            if len(obv_hist) >= 10 and vol_sum > 1e-9
+        fmap["parkinson_vol_20"] = (
+            math.sqrt(sum(self._hl_sq) / (4.0 * len(self._hl_sq) * math.log(2.0))) * 100.0
+            if len(self._hl_sq) >= 10
+            else 0.0
+        )
+        fmap["garman_klass_vol_20"] = (
+            math.sqrt(max(0.0, sum(self._gk_var) / len(self._gk_var))) * 100.0
+            if len(self._gk_var) >= 10
             else 0.0
         )
 
-        uw = out["upper_wick_ratio"][idx] or 0.0
-        lw = out["lower_wick_ratio"][idx] or 0.0
-        out["wick_pressure_imbalance"][idx] = lw - uw
+        vol_sum = sum(self._vols_hist)
+        fmap["obv_slope_10"] = (
+            (self._obv_hist[-1] - self._obv_hist[0]) / vol_sum
+            if len(self._obv_hist) >= 10 and vol_sum > 1e-9
+            else 0.0
+        )
+        fmap["wick_pressure_imbalance"] = fmap["lower_wick_ratio"] - fmap["upper_wick_ratio"]
 
         if len(c_list) >= 16:
             net_move = abs(c_list[-1] - c_list[-16])
             path_move = sum(abs(c_list[-k] - c_list[-k - 1]) for k in range(1, 16))
-            out["kaufman_efficiency_15"][idx] = (net_move / path_move) if path_move > 1e-9 else 0.0
+            fmap["kaufman_efficiency_15"] = (net_move / path_move) if path_move > 1e-9 else 0.0
         else:
-            out["kaufman_efficiency_15"][idx] = 0.0
+            fmap["kaufman_efficiency_15"] = 0.0
 
         r10 = r_list[-10:]
-        if len(r10) >= 5 and (out["realized_vol_30"][idx] or 0.0) > 1e-9:
+        rv30 = fmap["realized_vol_30"]
+        if len(r10) >= 5 and rv30 > 1e-9:
             m10 = sum(r10) / len(r10)
             v10 = math.sqrt(sum((x - m10) ** 2 for x in r10) / max(1, len(r10) - 1)) * 100.0
-            out["vol_regime_ratio"][idx] = v10 / float(out["realized_vol_30"][idx] or 1.0)
+            fmap["vol_regime_ratio"] = v10 / rv30
         else:
-            out["vol_regime_ratio"][idx] = 1.0
+            fmap["vol_regime_ratio"] = 1.0
 
+        self.last_feature_map = fmap
+        return fmap
+
+    def step(self, c: Candle) -> tuple[float, ...] | None:
+        self.step_dict(c)
+        return self._last_base_vec
+
+
+def _compute_extended_causal_features(
+    candles: Sequence[Candle], symbol: str
+) -> dict[str, list[float | None]]:
+    """Compute all 31 catalog features strictly causally (bar ``t`` sees only ``0..t``)."""
+    n = len(candles)
+    out: dict[str, list[float | None]] = {name: [None] * n for name in CATALOG_BY_NAME}
+    ext = OnlineStudioFeatureExtractor(symbol=symbol)
+    for idx, c in enumerate(candles):
+        fmap = ext.step_dict(c)
+        if fmap is None:
+            continue
+        for name, val in fmap.items():
+            out[name][idx] = val
     return out
 
 

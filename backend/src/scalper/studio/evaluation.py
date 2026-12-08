@@ -320,6 +320,7 @@ def evaluate_oos_trading_economics(
     return {
         "hypothetical": True,
         "metric_domain": "trading_economics_oos",
+        "applied_threshold": round(float(threshold), 4),
         "net_pnl_after_costs": plain(net_pnl),
         "gross_pnl": plain(net_pnl + total_fees),
         "win_rate": round(win_rate, 4),
@@ -332,4 +333,149 @@ def evaluate_oos_trading_economics(
         "slippage_impact_quote": plain(total_slippage),
         "baseline_unfiltered_net_pnl": plain(baseline_pnl),
         "net_pnl_lift_vs_unfiltered": plain(net_pnl - baseline_pnl),
+    }
+
+
+def optimize_validation_probability_threshold(
+    *,
+    candles: Sequence[Candle],
+    val_bar_indices: Sequence[int],
+    val_predictions: npt.NDArray[np.float64],
+    horizon_bars: int,
+    take_profit_pct: Decimal,
+    stop_loss_pct: Decimal,
+    fee_rate: Decimal,
+    slippage_bps: Decimal,
+    fallback_threshold: float = 0.55,
+    trade_notional: Decimal = Decimal("1000"),
+) -> tuple[float, dict[str, Any]]:
+    """Select the cost-aware probability threshold strictly on the purged validation fold.
+
+    Precomputes net-of-fee-and-slippage validation bar outcomes once in ``O(N_val)`` and sweeps
+    candidate quantiles + uniform thresholds without ever touching the locked OOS test split.
+    """
+    probs = np.asarray(val_predictions, dtype=np.float64)
+    if len(probs) < 12 or len(probs) != len(val_bar_indices):
+        return round(fallback_threshold, 4), {
+            "enabled": False,
+            "reason": "insufficient_validation_samples",
+            "test_fold_touched": False,
+            "configured_threshold": round(fallback_threshold, 4),
+            "optimal_threshold": round(fallback_threshold, 4),
+        }
+
+    slip = bps(slippage_bps)
+    tp_mult = Decimal(1) + take_profit_pct / Decimal(100)
+    sl_mult = Decimal(1) - stop_loss_pct / Decimal(100)
+    n_candles = len(candles)
+
+    # Precompute realized round-trip net PnL per validation candidate bar once: O(N_val * horizon)
+    valid_events: list[tuple[int, float, float]] = []
+    for pos_idx, bar_i in enumerate(val_bar_indices):
+        if bar_i + horizon_bars >= n_candles or bar_i + 1 >= n_candles:
+            continue
+        entry_raw = candles[bar_i + 1].open
+        if entry_raw <= 0:
+            continue
+        entry_px = entry_raw * (Decimal(1) + slip)
+        tp_px = entry_px * tp_mult
+        sl_px = entry_px * sl_mult
+
+        exit_raw = candles[bar_i + horizon_bars].close
+        for k in range(bar_i + 1, bar_i + horizon_bars + 1):
+            ck = candles[k]
+            if ck.low <= sl_px:
+                exit_raw = sl_px
+                break
+            if ck.high >= tp_px:
+                exit_raw = tp_px
+                break
+        exit_px = exit_raw * (Decimal(1) - slip)
+        qty = trade_notional / entry_px
+        gross = (exit_px - entry_px) * qty
+        fee_q = (trade_notional * fee_rate) + (exit_px * qty * fee_rate)
+        net_f = float(gross - fee_q)
+        valid_events.append((bar_i, float(probs[pos_idx]), net_f))
+
+    if len(valid_events) < 10:
+        return round(fallback_threshold, 4), {
+            "enabled": False,
+            "reason": "insufficient_resolved_validation_bars",
+            "test_fold_touched": False,
+            "configured_threshold": round(fallback_threshold, 4),
+            "optimal_threshold": round(fallback_threshold, 4),
+        }
+
+    ev_probs = np.asarray([e[1] for e in valid_events], dtype=np.float64)
+    min_trades = min(8, max(3, len(valid_events) // 45))
+    cooldown = max(1, horizon_bars // 2)
+
+    quantile_cands = np.percentile(ev_probs, np.linspace(55.0, 97.5, 32)).tolist()
+    grid_cands = [0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, fallback_threshold]
+    candidates = sorted(
+        {round(min(0.92, max(0.15, float(c))), 4) for c in (quantile_cands + grid_cands)}
+    )
+
+    best_choice: tuple[float, float, int, float, float] | None = None  # (net_pnl, pf, n, wr, thr)
+    p85 = float(np.percentile(ev_probs, 85.0))
+    conservative_choice: tuple[float, float, int, float, float] | None = None
+
+    for thr in candidates:
+        next_bar = -1
+        pnls: list[float] = []
+        for bar_i, pr, net_f in valid_events:
+            if pr >= thr and bar_i >= next_bar:
+                pnls.append(net_f)
+                next_bar = bar_i + cooldown
+        n_tr = len(pnls)
+        if n_tr < min_trades:
+            continue
+        tot_pnl = sum(pnls)
+        wins = [p for p in pnls if p > 0.0]
+        losses = [-p for p in pnls if p < 0.0]
+        wr = len(wins) / n_tr
+        gp = sum(wins)
+        gl = sum(losses)
+        pf = (gp / gl) if gl > 1e-9 else (2.5 if gp > 0 else 0.0)
+        cand_tuple = (tot_pnl, pf, n_tr, wr, thr)
+        if best_choice is None or (tot_pnl, pf, thr) > (
+            best_choice[0],
+            best_choice[1],
+            best_choice[4],
+        ):
+            best_choice = cand_tuple
+        if thr >= p85 and (
+            conservative_choice is None
+            or (tot_pnl, pf, thr)
+            > (conservative_choice[0], conservative_choice[1], conservative_choice[4])
+        ):
+            conservative_choice = cand_tuple
+
+    chosen = best_choice
+    if chosen is not None and chosen[0] < 0.0 and conservative_choice is not None:
+        chosen = conservative_choice
+
+    if chosen is None:
+        opt_thr = round(min(0.90, max(0.18, float(np.percentile(ev_probs, 88.0)))), 4)
+        return opt_thr, {
+            "enabled": True,
+            "method": "purged_validation_percentile_fallback",
+            "test_fold_touched": False,
+            "configured_threshold": round(fallback_threshold, 4),
+            "optimal_threshold": opt_thr,
+            "min_trades_guard": min_trades,
+        }
+
+    tot_pnl, pf, n_tr, wr, opt_thr = chosen
+    return round(opt_thr, 4), {
+        "enabled": True,
+        "method": "purged_validation_net_pnl_sweep",
+        "test_fold_touched": False,
+        "configured_threshold": round(fallback_threshold, 4),
+        "optimal_threshold": round(opt_thr, 4),
+        "min_trades_guard": min_trades,
+        "val_trade_count": n_tr,
+        "val_net_pnl_after_costs": round(tot_pnl, 4),
+        "val_win_rate": round(wr, 4),
+        "val_profit_factor": round(pf, 4),
     }

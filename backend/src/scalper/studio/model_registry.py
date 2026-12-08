@@ -34,7 +34,7 @@ from scalper.domain.enums import (
     ModelStatus,
     RunStatus,
 )
-from scalper.ml.features import FEATURE_NAMES as CORE_19_FEATURES
+from scalper.studio.feature_engineering import CATALOG_BY_NAME
 
 ALLOWED_LIFECYCLE_TRANSITIONS: dict[ModelLifecycleStage, frozenset[ModelLifecycleStage]] = {
     ModelLifecycleStage.DRAFT: frozenset(
@@ -143,13 +143,14 @@ async def register_model_from_experiment(
     ).scalar_one()
     next_ver = int(max_ver or 0) + 1
 
-    # Bridge compatible binary classification models (xgboost / logreg on core 19 features)
-    # into core `model_versions` as CANDIDATE so live/paper bot runners can load them natively.
+    # Bridge any binary classification Studio model built on the 31 builtin causal features
+    # (across all 5 algorithms) into core `model_versions` as CANDIDATE so online runners can
+    # execute them natively via `OnlineStudioFeatureExtractor` and log `AIPrediction` outcomes.
     core_mv_id: uuid.UUID | None = None
     if (
         exp.task_type == "classification"
-        and exp.model_type in {"xgboost", "logreg"}
-        and tuple(f_names) == tuple(CORE_19_FEATURES)
+        and bool(f_names)
+        and all(f in CATALOG_BY_NAME for f in f_names)
     ):
         core_name = f"studio_{user_id.hex[:8]}_{clean_name}"[:64]
         c_max = (

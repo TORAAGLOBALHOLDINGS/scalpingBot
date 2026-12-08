@@ -462,3 +462,155 @@ async def test_scheduled_studio_monitoring_cadence_and_edge_triggered_alerts(
     assert s4.alerts_dispatched == 1
     assert len(dispatched_events) == 2
     assert dispatched_events[1].severity == "critical"
+
+
+@pytest.mark.asyncio
+async def test_online_studio_31_feature_extractor_zero_skew_and_runner_adapter() -> None:
+    from scalper.execution.base_runner import _StudioPredictorAdapter
+    from scalper.studio.feature_engineering import (
+        FEATURE_CATALOG,
+        OnlineStudioFeatureExtractor,
+    )
+
+    all_31 = [item["name"] for item in FEATURE_CATALOG]
+    candles = _synthetic_candles(140, symbol="ETH/USD")
+
+    X_batch, f_names, bar_idxs, f_hash = await build_studio_feature_matrix(
+        candles,
+        symbol="ETH/USD",
+        builtin_features=all_31,
+    )
+    assert len(f_names) == 31
+    assert X_batch.shape[1] == 31
+
+    rng = np.random.default_rng(19)
+    y_dummy = rng.integers(0, 2, size=len(X_batch)).astype(np.int64)
+    art, _, _ = fit_studio_estimator(
+        model_type="random_forest",
+        task_type="classification",
+        X_train=X_batch[:60],
+        y_train=y_dummy[:60],
+        X_val=X_batch[60:],
+        y_val=y_dummy[60:],
+        feature_names=f_names,
+        feature_hash=f_hash,
+    )
+    batch_probs = art.predict(X_batch)
+
+    online_ext = OnlineStudioFeatureExtractor(symbol="ETH/USD")
+    adapter = _StudioPredictorAdapter(
+        art,
+        name="eth_31f_rf",
+        version=3,
+        model_version_id=None,
+        extractor=online_ext,
+    )
+
+    pos_by_bar = {b_idx: pos for pos, b_idx in enumerate(bar_idxs)}
+    checked = 0
+    for idx, c in enumerate(candles):
+        vec19 = online_ext.step(c)
+        if idx in pos_by_bar:
+            assert vec19 is not None
+            assert online_ext.last_feature_map is not None
+            pos = pos_by_bar[idx]
+            online_row = np.asarray(
+                [online_ext.last_feature_map[name] for name in f_names], dtype=np.float64
+            )
+            assert np.max(np.abs(online_row - X_batch[pos])) < 1e-12
+            online_p = float(adapter.predict_proba(vec19))
+            assert abs(online_p - float(batch_probs[pos])) < 1e-6
+            checked += 1
+    assert checked == len(bar_idxs)
+
+
+def test_optimize_validation_probability_threshold_recovers_low_base_rate_alpha() -> None:
+    from scalper.studio.evaluation import (
+        evaluate_oos_trading_economics,
+        optimize_validation_probability_threshold,
+    )
+
+    # Build a 220-bar series where every 12th bar has a clean +0.8% spike (model assigns p=0.41)
+    # and all other bars drift down -0.4% (model assigns p=0.19). Static 0.55 executes 0 trades.
+    base = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    candles: list[Candle] = []
+    px = 2000.0
+    spike_starts = {i for i in range(10, 200, 12)}
+    for i in range(220):
+        op = Decimal(f"{px:.2f}")
+        if (i - 1) in spike_starts:
+            cl = Decimal(f"{px * 1.009:.2f}")
+            hi = cl + Decimal("2.00")
+            lo = op - Decimal("0.50")
+        else:
+            cl = Decimal(f"{px * 0.9985:.2f}")
+            hi = op + Decimal("0.50")
+            lo = cl - Decimal("4.00")
+        px = float(cl)
+        candles.append(
+            Candle(
+                symbol="ETH/USD",
+                interval="5m",
+                open_time=base + timedelta(minutes=5 * i),
+                open=op,
+                high=hi,
+                low=lo,
+                close=cl,
+                volume=Decimal("50.0"),
+                source=CandleSource.REST,
+            )
+        )
+
+    val_bars = list(range(5, 115))
+    test_bars = list(range(120, 210))
+    val_preds = np.asarray(
+        [0.41 if b in spike_starts else 0.19 for b in val_bars], dtype=np.float64
+    )
+    test_preds = np.asarray(
+        [0.41 if b in spike_starts else 0.19 for b in test_bars], dtype=np.float64
+    )
+
+    static_oos = evaluate_oos_trading_economics(
+        candles=candles,
+        test_bar_indices=test_bars,
+        predictions=test_preds,
+        task_type="classification",
+        threshold=0.55,
+        horizon_bars=4,
+        take_profit_pct=Decimal("0.55"),
+        stop_loss_pct=Decimal("0.35"),
+        fee_rate=Decimal("0.0005"),
+        slippage_bps=Decimal("2"),
+    )
+    assert static_oos["trade_count"] == 0
+
+    opt_thr, rep = optimize_validation_probability_threshold(
+        candles=candles,
+        val_bar_indices=val_bars,
+        val_predictions=val_preds,
+        horizon_bars=4,
+        take_profit_pct=Decimal("0.55"),
+        stop_loss_pct=Decimal("0.35"),
+        fee_rate=Decimal("0.0005"),
+        slippage_bps=Decimal("2"),
+        fallback_threshold=0.55,
+    )
+    assert rep["enabled"] is True
+    assert rep["test_fold_touched"] is False
+    assert 0.25 < opt_thr <= 0.42
+    assert rep["val_net_pnl_after_costs"] > 0
+
+    calibrated_oos = evaluate_oos_trading_economics(
+        candles=candles,
+        test_bar_indices=test_bars,
+        predictions=test_preds,
+        task_type="classification",
+        threshold=opt_thr,
+        horizon_bars=4,
+        take_profit_pct=Decimal("0.55"),
+        stop_loss_pct=Decimal("0.35"),
+        fee_rate=Decimal("0.0005"),
+        slippage_bps=Decimal("2"),
+    )
+    assert calibrated_oos["trade_count"] >= 5
+    assert Decimal(calibrated_oos["net_pnl_after_costs"]) > Decimal("0")

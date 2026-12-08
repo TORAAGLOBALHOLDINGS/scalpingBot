@@ -1233,7 +1233,7 @@ async def start_experiment_job(
         hpo_spec=body.hpo_spec,
         status=RunStatus.PENDING,
         progress=0,
-        code_version="v0.3.1",
+        code_version="v0.3.2",
         logs=[],
     )
     db.add(exp)

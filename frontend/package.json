@@ -1,6 +1,6 @@
 {
   "name": "scalper-dashboard",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "Scalper dark trading dashboard (Next.js + TypeScript + Tailwind + shadcn/ui + TradingView Lightweight Charts). Hypothetical performance clearly labeled; no profit guarantees.",
   "scripts": {

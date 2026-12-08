@@ -57,6 +57,14 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _recommended_model_confidence(model: StudioRegisteredModel) -> Decimal | None:
+    hp = ((model.training_params or {}).get("hyperparams")) or {}
+    rec = hp.get("recommended_threshold")
+    if isinstance(rec, (int, float)) and 0.10 <= float(rec) <= 0.95:
+        return Decimal(str(round(min(0.95, max(0.15, float(rec))), 4)))
+    return None
+
+
 async def evaluate_predeployment_checks(
     db: AsyncSession,
     *,
@@ -392,7 +400,10 @@ async def create_studio_deployment(
     dd_dec = Decimal(str(risk_parameters.get("max_drawdown_pct", "10")))
     spread_dec = Decimal(str(risk_parameters.get("max_spread_bps", "6")))
     slip_dec = Decimal(str(risk_parameters.get("max_slippage_bps", "5")))
-    min_conf = Decimal(str(risk_parameters.get("min_ai_confidence", "0.55")))
+    if "min_ai_confidence" in risk_parameters and risk_parameters["min_ai_confidence"] is not None:
+        min_conf = Decimal(str(risk_parameters["min_ai_confidence"]))
+    else:
+        min_conf = _recommended_model_confidence(model) or Decimal("0.55")
 
     cfg = BotConfig(
         bot_id=bot.id,
@@ -693,9 +704,11 @@ async def rollback_studio_deployment(
                 await db.get(BotConfig, bot.active_config_id) if bot.active_config_id else None
             )
             if prev_cfg is not None:
+                target_conf = _recommended_model_confidence(target) or prev_cfg.min_ai_confidence
                 new_cfg = BotConfig(
                     bot_id=bot.id,
                     version=int(max_cfg_v or 1) + 1,
+                    candle_interval=prev_cfg.candle_interval,
                     capital_per_trade_pct=prev_cfg.capital_per_trade_pct,
                     max_position_quote=prev_cfg.max_position_quote,
                     take_profit_pct=prev_cfg.take_profit_pct,
@@ -704,7 +717,7 @@ async def rollback_studio_deployment(
                     max_drawdown_pct=prev_cfg.max_drawdown_pct,
                     max_spread_bps=prev_cfg.max_spread_bps,
                     max_slippage_bps=prev_cfg.max_slippage_bps,
-                    min_ai_confidence=prev_cfg.min_ai_confidence,
+                    min_ai_confidence=target_conf,
                     max_trades_per_day=prev_cfg.max_trades_per_day,
                     strategy_params={
                         **dict(prev_cfg.strategy_params or {}),
@@ -714,6 +727,10 @@ async def rollback_studio_deployment(
                 db.add(new_cfg)
                 await db.flush()
                 bot.active_config_id = new_cfg.id
+                dep.risk_parameters = {
+                    **dict(dep.risk_parameters or {}),
+                    "min_ai_confidence": plain(target_conf),
+                }
 
     dep.logs = [
         *list(dep.logs),
