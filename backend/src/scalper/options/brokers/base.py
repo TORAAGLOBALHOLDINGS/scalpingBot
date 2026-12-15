@@ -190,6 +190,7 @@ class QuoteStreamToken:
     token: str
     websocket_url: str
     level: str | None
+    expires_at: datetime | None = None
 
 
 # ----------------------------------------------------------------------- protocols

@@ -116,6 +116,7 @@ from scalper.options.brokers.tastytrade.dxlink import WsConnectFn, default_dxlin
 from scalper.options.domain.enums import OptionsTradingMode
 from scalper.options.marketdata.chains import ChainFilterSpec, EnrichedOptionLeg
 from scalper.options.marketdata.quotes import OptionQuote, get_options_quote_cache
+from scalper.options.marketdata.redis_bus import hydrate_options_cache_from_redis
 from scalper.options.oms.order_manager import (
     OptionsOrderManager,
     PaperAccountSummary,
@@ -182,18 +183,23 @@ def get_options_dxlink_connect() -> WsConnectFn:
     return default_dxlink_connect
 
 
+OptionsRedisDep = Annotated[Redis, Depends(get_redis)]
+
+
 def get_market_and_risk_service(
     db: DbSession,
     brokerage: Brokerage,
     cfg: Config,
     settings: SettingsDep,
     ctx: ReqCtx,
+    redis: OptionsRedisDep,
     dxlink_connect: Annotated[WsConnectFn, Depends(get_options_dxlink_connect)],
 ) -> OptionsMarketAndRiskService:
     return OptionsMarketAndRiskService(
         db,
         brokerage,
         cfg,
+        redis=redis,
         dxlink_connect=dxlink_connect,
         server_live_enabled=settings.options_live_trading_enabled,
         ip=ctx.ip,
@@ -204,14 +210,16 @@ def get_market_and_risk_service(
 MarketRisk = Annotated[OptionsMarketAndRiskService, Depends(get_market_and_risk_service)]
 
 
-def get_order_manager(
+async def get_order_manager(
     db: DbSession,
     user: VerifiedUser,
     brokerage: Brokerage,
     cfg: Config,
     settings: SettingsDep,
     ctx: ReqCtx,
+    redis: OptionsRedisDep,
 ) -> OptionsOrderManager:
+    await hydrate_options_cache_from_redis(redis, get_options_quote_cache(), include_bars=False)
     return OptionsOrderManager(
         db,
         brokerage,
@@ -689,7 +697,13 @@ async def _compose_overview_out(
 
 
 @router.get("/overview", response_model=OverviewOut)
-async def overview(user: VerifiedUser, db: DbSession, settings: SettingsDep) -> OverviewOut:
+async def overview(
+    user: VerifiedUser,
+    db: DbSession,
+    settings: SettingsDep,
+    redis: OptionsRedisDep,
+) -> OverviewOut:
+    await hydrate_options_cache_from_redis(redis, get_options_quote_cache(), include_bars=False)
     return await _compose_overview_out(db, user, settings)
 
 
@@ -1966,8 +1980,12 @@ async def disable_live_options_account(
 
 
 @router.get("/health", response_model=OptionsHealthOut)
-async def options_subsystem_health(settings: SettingsDep) -> OptionsHealthOut:
+async def options_subsystem_health(
+    settings: SettingsDep,
+    redis: OptionsRedisDep,
+) -> OptionsHealthOut:
     qcache = get_options_quote_cache()
+    await hydrate_options_cache_from_redis(redis, qcache, include_bars=False)
     return OptionsHealthOut(
         status="ok",
         options_live_trading_enabled=settings.options_live_trading_enabled,
@@ -1983,7 +2001,6 @@ async def options_subsystem_health(settings: SettingsDep) -> OptionsHealthOut:
 
 _OPTIONS_SSE_LEASE_TTL_S = 45.0
 _LOCAL_OPTIONS_SSE_CONNS: dict[uuid.UUID, dict[str, float]] = {}
-OptionsRedisDep = Annotated[Redis, Depends(get_redis)]
 
 
 def reset_local_options_sse_leases() -> None:
@@ -2114,6 +2131,9 @@ async def stream_options_live(
                         yield 'event: auth_expired\ndata: {"reason":"session_revoked"}\n\n'
                         break
 
+                    await hydrate_options_cache_from_redis(
+                        redis, get_options_quote_cache(), include_bars=False
+                    )
                     ov = await _compose_overview_out(s, user_row, settings)
                     working_orders = int(
                         (

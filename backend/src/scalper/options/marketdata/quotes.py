@@ -258,14 +258,56 @@ class OptionsQuoteCache:
         with self._lock:
             self._bars[(symbol.upper(), interval)] = ordered
 
+    def upsert_bar(
+        self,
+        bar: UnderlyingBar,
+        interval: str = "5m",
+        *,
+        max_bars: int = 240,
+    ) -> None:
+        key = (bar.symbol.upper(), interval)
+        with self._lock:
+            existing = list(self._bars.get(key, ()))
+            if existing and existing[-1].ts == bar.ts:
+                existing[-1] = bar
+            else:
+                by_ts = {b.ts: b for b in existing}
+                by_ts[bar.ts] = bar
+                existing = sorted(by_ts.values(), key=lambda b: b.ts)
+            if len(existing) > max_bars:
+                existing = existing[-max_bars:]
+            self._bars[key] = existing
+            self.last_stream_event_at = datetime.now(UTC)
+
     def get_bars(self, symbol: str, interval: str = "5m") -> list[UnderlyingBar]:
         with self._lock:
             return list(self._bars.get((symbol.upper(), interval), ()))
+
+    def snapshot_all(
+        self,
+    ) -> tuple[
+        list[UnderlyingQuote],
+        list[OptionQuote],
+        dict[tuple[str, str], list[UnderlyingBar]],
+        datetime | None,
+    ]:
+        with self._lock:
+            return (
+                list(self._underlyings.values()),
+                list(self._options_by_occ.values()),
+                {k: list(v) for k, v in self._bars.items()},
+                self.last_stream_event_at,
+            )
 
     @property
     def option_quotes_count(self) -> int:
         with self._lock:
             return len(self._options_by_occ)
+
+    @property
+    def underlying_quotes_count(self) -> int:
+        with self._lock:
+            return len(self._underlyings)
 
 
 _GLOBAL_QUOTE_CACHE = OptionsQuoteCache()

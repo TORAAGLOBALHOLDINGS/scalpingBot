@@ -1,37 +1,50 @@
 """Options Trading Engine runtime (`python -m scalper.options.engine`).
 
-Runs in its own hardened container (`options-engine`, health/metrics port 9102) so options
-strategy evaluation, position exit management, paper working-order fills, and quote streaming
-are operationally isolated from the scalping `engine` container."""
+Runs in its own hardened container (`options-engine`, health/metrics port 9103) so options
+strategy evaluation, position exit management, paper working-order fills, persistent DXLink
+quote streaming, Redis `options:md:*` publishing, and paper-deployed ML signal scoring are
+operationally isolated from the scalping `engine` container."""
 
 from __future__ import annotations
 
 import asyncio
 import signal
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from prometheus_client import Counter, Gauge, start_http_server
+from redis.asyncio import Redis
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from scalper.core.config import Settings, get_settings
 from scalper.core.db import dispose_engine, get_sessionmaker
 from scalper.core.logging import configure_logging, get_logger
+from scalper.core.redis import close_redis, get_redis
 from scalper.db.models.identity import User
+from scalper.options.brokers.base import QuoteStreamToken
 from scalper.options.brokers.registry import build_broker_adapter
+from scalper.options.brokers.tastytrade.dxlink import PersistentDxlinkStreamer
 from scalper.options.domain.enums import (
+    OptionsAccountStatus,
     OptionsOrderAction,
     OptionsPositionStatus,
     OptionsTradingMode,
 )
 from scalper.options.marketdata.quotes import OptionsQuoteCache, get_options_quote_cache
+from scalper.options.marketdata.redis_bus import publish_options_quotes_to_redis
 from scalper.options.oms.order_manager import OptionsOrderManager, derive_preview_secret
 from scalper.options.persistence.models import (
+    OptionsBrokerageAccount,
+    OptionsContract,
+    OptionsMlModel,
+    OptionsModelDeployment,
     OptionsPosition,
+    OptionsSignal,
     OptionsStrategy,
     OptionsStrategyVersion,
 )
+from scalper.options.research.ml import predict_options_model_score
 from scalper.options.risk.exits import OpenOptionPositionView, evaluate_option_exit
 from scalper.options.services.brokerage import OptionsBrokerageService
 from scalper.options.services.config import OptionsConfigService
@@ -61,6 +74,64 @@ OPTIONS_ENGINE_UP = Gauge(
     "scalper_options_engine_up",
     "1 when the dedicated options-engine loop is healthy",
 )
+OPTIONS_DXLINK_STREAMER_UP = Gauge(
+    "scalper_options_dxlink_streamer_up",
+    "1 when the persistent DXLink WebSocket feed in options-engine is actively streaming",
+)
+
+
+async def _sync_streamer_subscriptions_for_user(
+    db: AsyncSession,
+    user: User,
+    cfg: OptionsConfigService,
+    streamer: PersistentDxlinkStreamer,
+    *,
+    now: datetime,
+) -> None:
+    watchlist = await cfg.get_watchlist(user)
+    underlyings: list[str] = [s.upper() for s in watchlist]
+    for st_syms in (
+        await db.execute(
+            select(OptionsStrategy.underlyings).where(
+                OptionsStrategy.user_id == user.id,
+                OptionsStrategy.enabled_paper.is_(True),
+            )
+        )
+    ).scalars():
+        for raw_s in st_syms or []:
+            su = str(raw_s).upper()
+            if su not in underlyings:
+                underlyings.append(su)
+
+    open_occs = list(
+        (
+            await db.execute(
+                select(OptionsPosition.occ_symbol).where(
+                    OptionsPosition.user_id == user.id,
+                    OptionsPosition.status == OptionsPositionStatus.OPEN,
+                )
+            )
+        ).scalars()
+    )
+    held_opt_map: dict[str, str] = {}
+    if open_occs:
+        for ct in (
+            await db.execute(
+                select(OptionsContract).where(OptionsContract.occ_symbol.in_(open_occs))
+            )
+        ).scalars():
+            if ct.streamer_symbol:
+                held_opt_map[ct.streamer_symbol] = ct.occ_symbol
+            if ct.underlying_symbol.upper() not in underlyings:
+                underlyings.append(ct.underlying_symbol.upper())
+
+    from_ms = int((now - timedelta(hours=36)).timestamp() * 1000)
+    candles = [(sym, "5m", from_ms) for sym in underlyings]
+    streamer.set_subscriptions(
+        underlying_symbols=underlyings,
+        option_streamer_to_occ=held_opt_map if held_opt_map else None,
+        candle_symbols=candles,
+    )
 
 
 async def run_options_engine_cycle(
@@ -68,6 +139,8 @@ async def run_options_engine_cycle(
     settings: Settings,
     cache: OptionsQuoteCache,
     *,
+    streamer: PersistentDxlinkStreamer | None = None,
+    redis: Redis | None = None,
     refresh_live_quotes: bool = True,
     now: datetime | None = None,
 ) -> dict[str, int]:
@@ -79,7 +152,7 @@ async def run_options_engine_cycle(
     keyring = KeyRing.from_settings(settings)
     preview_secret = derive_preview_secret(settings.jwt_secret.get_secret_value())
 
-    # Identify users with open positions OR enabled paper strategies
+    # Identify users with open positions, enabled paper strategies, OR active brokerages
     strat_users = set(
         (
             await db.execute(
@@ -96,22 +169,55 @@ async def run_options_engine_cycle(
             )
         ).scalars()
     )
-    user_ids = strat_users | pos_users
-    stats = {"users": len(user_ids), "exits_submitted": 0, "signals": 0, "entries_submitted": 0}
-    if not user_ids:
+    broker_users = (
+        set(
+            (
+                await db.execute(
+                    select(OptionsBrokerageAccount.user_id).where(
+                        OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE
+                    )
+                )
+            ).scalars()
+        )
+        if streamer is not None
+        else set()
+    )
+    trading_user_ids = strat_users | pos_users
+    all_user_ids = trading_user_ids | broker_users
+    stats = {
+        "users": len(trading_user_ids),
+        "exits_submitted": 0,
+        "signals": 0,
+        "ml_vetoed": 0,
+        "entries_submitted": 0,
+    }
+    if not all_user_ids:
         return stats
 
-    for uid in user_ids:
+    for uid in all_user_ids:
         user = await db.get(User, uid)
         if user is None:
             continue
         brok = OptionsBrokerageService(db, keyring, build_broker_adapter)
         cfg = OptionsConfigService(db)
+
+        if streamer is not None:
+            await _sync_streamer_subscriptions_for_user(db, user, cfg, streamer, now=ts)
+
+        if uid not in trading_user_ids:
+            continue
+
+        def _discover_cb(opt_map: dict[str, str]) -> None:
+            if streamer is not None:
+                streamer.set_subscriptions(option_streamer_to_occ=opt_map)
+
         mr = OptionsMarketAndRiskService(
             db,
             brok,
             cfg,
             quote_cache=cache,
+            redis=redis,
+            on_option_streamers_discovered=_discover_cb if streamer is not None else None,
             server_live_enabled=settings.options_live_trading_enabled,
         )
         oms = OptionsOrderManager(
@@ -126,7 +232,8 @@ async def run_options_engine_cycle(
 
         # Refresh live DXLink scanner bars & archive ATM chain quotes during market open
         if session_state == "open" and refresh_live_quotes:
-            await mr.scan_watchlist(user, refresh_live=True, collect_timeout_s=1.8)
+            if streamer is None or not streamer.is_streaming:
+                await mr.scan_watchlist(user, refresh_live=True, collect_timeout_s=1.8)
             active_syms: list[str] = []
             for p_open in (
                 await db.execute(
@@ -220,9 +327,26 @@ async def run_options_engine_cycle(
                         error=str(exc)[:160],
                     )
 
-        # 2. Automated PAPER strategy signal -> Contract Selector -> 13-Check Risk -> Paper Order
+        # 2. Automated PAPER strategy signal -> ML Scorer -> Selector -> 13-Check Risk -> Order
         if session_state != "open":
             continue
+
+        active_paper_ml = (
+            await db.execute(
+                select(OptionsMlModel)
+                .join(
+                    OptionsModelDeployment,
+                    OptionsModelDeployment.model_id == OptionsMlModel.id,
+                )
+                .where(
+                    OptionsModelDeployment.user_id == user.id,
+                    OptionsModelDeployment.target_environment == OptionsTradingMode.PAPER.value,
+                    OptionsModelDeployment.active.is_(True),
+                )
+                .order_by(OptionsModelDeployment.deployed_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
 
         enabled_strats = list(
             (
@@ -250,6 +374,7 @@ async def run_options_engine_cycle(
             tp_pct = Decimal(str(exit_rules.get("profit_target_pct", "25")))
             sl_pct = Decimal(str(exit_rules.get("stop_threshold_pct", "30")))
             hold_m = int(exit_rules.get("max_hold_minutes", 120))
+            min_ml_score = float((strat.risk_overrides or {}).get("min_ml_score", 0.45))
 
             for sym in strat.underlyings:
                 bars = cache.get_bars(str(sym), strat.timeframe) or cache.get_bars(str(sym), "5m")
@@ -264,17 +389,87 @@ async def run_options_engine_cycle(
                     continue
                 stats["signals"] += 1
 
+                effective_quality = cand.signal_quality
+                ml_score: float | None = None
+                if active_paper_ml is not None:
+                    ml_score = predict_options_model_score(
+                        active_paper_ml.artifact_json,
+                        bars,
+                        task_type=active_paper_ml.task_type,
+                        direction=cand.direction.value,
+                    )
+                    if ml_score is not None and ml_score < min_ml_score:
+                        db.add(
+                            OptionsSignal(
+                                user_id=user.id,
+                                strategy_id=strat.id,
+                                strategy_version=strat.active_version,
+                                underlying_symbol=cand.underlying_symbol,
+                                direction=cand.direction,
+                                signal_quality=cand.signal_quality,
+                                underlying_price=cand.underlying_price,
+                                rationale={
+                                    **cand.rationale,
+                                    "outcome": "ml_vetoed",
+                                    "raw_signal_quality": str(cand.signal_quality),
+                                    "ml_score": round(ml_score, 4),
+                                    "min_ml_score": min_ml_score,
+                                    "deployed_model_id": str(active_paper_ml.id),
+                                },
+                            )
+                        )
+                        OPTIONS_ENGINE_SIGNALS.labels(
+                            strategy_kind=strat.strategy_kind.value,
+                            direction=cand.direction.value,
+                            outcome="ml_vetoed",
+                        ).inc()
+                        stats["ml_vetoed"] += 1
+                        continue
+                    if ml_score is not None:
+                        ml_q = Decimal(str(round(ml_score * 100.0, 2)))
+                        effective_quality = min(
+                            Decimal("100"),
+                            max(
+                                Decimal("0"),
+                                (
+                                    Decimal("0.65") * cand.signal_quality + Decimal("0.35") * ml_q
+                                ).quantize(Decimal("0.01")),
+                            ),
+                        )
+
                 # Rank eligible contracts via Contract Selection Engine (enforces Risk Engine!)
                 rank_rep = await mr.rank_contracts_for_underlying(
                     user,
                     underlying=cand.underlying_symbol,
                     desired_right=cand.direction,
-                    signal_quality=cand.signal_quality,
+                    signal_quality=effective_quality,
                     planned_stop_loss_pct=sl_pct,
-                    refresh_live=refresh_live_quotes,
+                    refresh_live=(
+                        refresh_live_quotes and (streamer is None or not streamer.is_streaming)
+                    ),
                     top_n=3,
                 )
                 if not rank_rep.ranked:
+                    db.add(
+                        OptionsSignal(
+                            user_id=user.id,
+                            strategy_id=strat.id,
+                            strategy_version=strat.active_version,
+                            underlying_symbol=cand.underlying_symbol,
+                            direction=cand.direction,
+                            signal_quality=effective_quality,
+                            underlying_price=cand.underlying_price,
+                            rationale={
+                                **cand.rationale,
+                                "outcome": "no_eligible_contract",
+                                "raw_signal_quality": str(cand.signal_quality),
+                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                                "deployed_model_id": (
+                                    str(active_paper_ml.id) if active_paper_ml is not None else None
+                                ),
+                            },
+                        )
+                    )
                     OPTIONS_ENGINE_SIGNALS.labels(
                         strategy_kind=strat.strategy_kind.value,
                         direction=cand.direction.value,
@@ -296,6 +491,25 @@ async def run_options_engine_cycle(
                     now=ts,
                 )
                 if not prev.decision.approved or prev.preview_token is None:
+                    db.add(
+                        OptionsSignal(
+                            user_id=user.id,
+                            strategy_id=strat.id,
+                            strategy_version=strat.active_version,
+                            underlying_symbol=cand.underlying_symbol,
+                            direction=cand.direction,
+                            occ_symbol=top.leg.occ_symbol,
+                            signal_quality=effective_quality,
+                            underlying_price=cand.underlying_price,
+                            rationale={
+                                **cand.rationale,
+                                "outcome": "risk_rejected",
+                                "reasons": prev.decision.reasons,
+                                "raw_signal_quality": str(cand.signal_quality),
+                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                            },
+                        )
+                    )
                     OPTIONS_ENGINE_SIGNALS.labels(
                         strategy_kind=strat.strategy_kind.value,
                         direction=cand.direction.value,
@@ -304,7 +518,7 @@ async def run_options_engine_cycle(
                     continue
 
                 idem = f"auto-{strat.id}-{top.leg.occ_symbol}-{ts.strftime('%Y%m%d%H%M')}"
-                await oms.submit_order(
+                submitted_order, _created = await oms.submit_order(
                     user,
                     occ_symbol=top.leg.occ_symbol,
                     action=OptionsOrderAction.BUY_TO_OPEN.value,
@@ -320,6 +534,29 @@ async def run_options_engine_cycle(
                     max_hold_minutes=hold_m,
                     now=ts,
                 )
+                db.add(
+                    OptionsSignal(
+                        user_id=user.id,
+                        strategy_id=strat.id,
+                        strategy_version=strat.active_version,
+                        underlying_symbol=cand.underlying_symbol,
+                        direction=cand.direction,
+                        occ_symbol=top.leg.occ_symbol,
+                        signal_quality=effective_quality,
+                        underlying_price=cand.underlying_price,
+                        acted_order_id=submitted_order.id,
+                        rationale={
+                            **cand.rationale,
+                            "outcome": "paper_order_submitted",
+                            "raw_signal_quality": str(cand.signal_quality),
+                            "effective_signal_quality": str(effective_quality),
+                            "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                            "deployed_model_id": (
+                                str(active_paper_ml.id) if active_paper_ml is not None else None
+                            ),
+                        },
+                    )
+                )
                 OPTIONS_ENGINE_SIGNALS.labels(
                     strategy_kind=strat.strategy_kind.value,
                     direction=cand.direction.value,
@@ -329,7 +566,39 @@ async def run_options_engine_cycle(
 
         await db.commit()
 
+    if redis is not None:
+        await publish_options_quotes_to_redis(
+            redis,
+            cache,
+            streamer_up=bool(streamer and streamer.is_streaming),
+            subscribed_underlyings=streamer.subscribed_underlyings_count if streamer else 0,
+            subscribed_options=streamer.subscribed_options_count if streamer else 0,
+        )
+
     return stats
+
+
+async def _fetch_primary_quote_token(
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> QuoteStreamToken | None:
+    keyring = KeyRing.from_settings(settings)
+    async with sm() as db:
+        acct = (
+            await db.execute(
+                select(OptionsBrokerageAccount)
+                .where(OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE)
+                .order_by(OptionsBrokerageAccount.created_at.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if acct is None:
+            return None
+        brok = OptionsBrokerageService(db, keyring, build_broker_adapter)
+        async with brok._adapter(acct) as adapter:
+            tok = await adapter.get_quote_stream_token()
+        await db.commit()
+        return tok
 
 
 async def main() -> int:
@@ -353,11 +622,38 @@ async def main() -> int:
 
     sm = get_sessionmaker()
     cache = get_options_quote_cache()
+    redis = get_redis()
+
+    async def _on_streamer_flush(up: bool, sub_u: int, sub_o: int) -> None:
+        OPTIONS_DXLINK_STREAMER_UP.set(1 if up else 0)
+        await publish_options_quotes_to_redis(
+            redis,
+            cache,
+            streamer_up=up,
+            subscribed_underlyings=sub_u,
+            subscribed_options=sub_o,
+        )
+
+    streamer = PersistentDxlinkStreamer(
+        lambda: _fetch_primary_quote_token(sm, settings),
+        cache,
+        on_flush=_on_streamer_flush,
+        flush_interval_s=1.0,
+    )
+    streamer_task = asyncio.create_task(streamer.run(stop_event), name="options-dxlink-streamer")
+
     try:
         while not stop_event.is_set():
             try:
                 async with sm() as db:
-                    await run_options_engine_cycle(db, settings, cache, refresh_live_quotes=True)
+                    await run_options_engine_cycle(
+                        db,
+                        settings,
+                        cache,
+                        streamer=streamer,
+                        redis=redis,
+                        refresh_live_quotes=True,
+                    )
             except Exception as exc:
                 log.exception("options_engine_cycle_error", error=str(exc)[:200])
             try:
@@ -365,7 +661,15 @@ async def main() -> int:
             except TimeoutError:
                 continue
     finally:
+        stop_event.set()
+        streamer_task.cancel()
+        try:
+            await streamer_task
+        except (asyncio.CancelledError, Exception):  # noqa: S110
+            pass
+        OPTIONS_DXLINK_STREAMER_UP.set(0)
         OPTIONS_ENGINE_UP.set(0)
+        await close_redis()
         await dispose_engine()
         log.info("options_engine_stopped")
     return 0

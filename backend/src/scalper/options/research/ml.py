@@ -93,6 +93,91 @@ def purged_walk_forward_splits(
     return splits
 
 
+def _compute_causal_feature_series(
+    ordered: Sequence[UnderlyingBar],
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    closes = np.array([float(b.close) for b in ordered], dtype=np.float64)
+    opens = np.array([float(b.open) for b in ordered], dtype=np.float64)
+    highs = np.array([float(b.high) for b in ordered], dtype=np.float64)
+    lows = np.array([float(b.low) for b in ordered], dtype=np.float64)
+    vols = np.array([max(0.0, float(b.volume)) for b in ordered], dtype=np.float64)
+
+    ema9 = np.zeros_like(closes)
+    ema20 = np.zeros_like(closes)
+    ema9[0] = closes[0]
+    ema20[0] = closes[0]
+    a9, a20 = 2.0 / 10.0, 2.0 / 21.0
+    for idx in range(1, len(closes)):
+        ema9[idx] = a9 * closes[idx] + (1.0 - a9) * ema9[idx - 1]
+        ema20[idx] = a20 * closes[idx] + (1.0 - a20) * ema20[idx - 1]
+    return closes, opens, highs, lows, vols, ema9, ema20
+
+
+def _feature_map_at_index(
+    t: int,
+    ordered: Sequence[UnderlyingBar],
+    closes: np.ndarray,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    vols: np.ndarray,
+    ema9: np.ndarray,
+    ema20: np.ndarray,
+) -> dict[str, float] | None:
+    px = float(closes[t])
+    if px <= 0 or t < 20:
+        return None
+    tp_win = (highs[t - 19 : t + 1] + lows[t - 19 : t + 1] + closes[t - 19 : t + 1]) / 3.0
+    v_win = vols[t - 19 : t + 1]
+    vwap = float(np.sum(tp_win * v_win) / np.sum(v_win)) if np.sum(v_win) > 0 else px
+
+    trs = np.maximum(
+        highs[t - 13 : t + 1] - lows[t - 13 : t + 1],
+        np.maximum(
+            np.abs(highs[t - 13 : t + 1] - closes[t - 14 : t]),
+            np.abs(lows[t - 13 : t + 1] - closes[t - 14 : t]),
+        ),
+    )
+    atr = max(1e-6, float(np.mean(trs)))
+    prior_vol = float(np.mean(vols[t - 15 : t])) if np.mean(vols[t - 15 : t]) > 0 else 1.0
+    rvol = float(vols[t]) / prior_vol
+    bar_rng = max(1e-6, float(highs[t] - lows[t]))
+    dt = ordered[t].ts
+    minute_norm = ((dt.hour * 60 + dt.minute) % 1440) / 1440.0
+
+    return {
+        "vwap_distance_pct": ((px - vwap) / vwap) * 100.0 if vwap > 0 else 0.0,
+        "ema_9_20_spread_pct": ((float(ema9[t]) - float(ema20[t])) / px) * 100.0,
+        "relative_volume": min(10.0, rvol),
+        "atr_pct": (atr / px) * 100.0,
+        "roc_4_pct": ((px - float(closes[t - 4])) / float(closes[t - 4])) * 100.0
+        if closes[t - 4] > 0
+        else 0.0,
+        "bar_range_atr_ratio": bar_rng / atr,
+        "candle_body_ratio": (float(closes[t]) - float(opens[t])) / bar_rng,
+        "intraday_minute_norm": minute_norm,
+    }
+
+
+def extract_latest_options_features(bars: Sequence[UnderlyingBar]) -> dict[str, float] | None:
+    """Compute causal options ML feature map at the latest finalized bar (zero lookahead)."""
+    ordered = sorted(bars, key=lambda b: b.ts)
+    if len(ordered) < 21:
+        return None
+    closes, opens, highs, lows, vols, ema9, ema20 = _compute_causal_feature_series(ordered)
+    return _feature_map_at_index(
+        len(ordered) - 1, ordered, closes, opens, highs, lows, vols, ema9, ema20
+    )
+
+
 def build_options_feature_dataset(
     bars_by_symbol: dict[str, Sequence[UnderlyingBar]],
     selected_features: Sequence[str],
@@ -113,30 +198,13 @@ def build_options_feature_dataset(
         if len(ordered) < 25 + horizon_bars:
             continue
 
-        closes = np.array([float(b.close) for b in ordered], dtype=np.float64)
-        opens = np.array([float(b.open) for b in ordered], dtype=np.float64)
-        highs = np.array([float(b.high) for b in ordered], dtype=np.float64)
-        lows = np.array([float(b.low) for b in ordered], dtype=np.float64)
-        vols = np.array([max(0.0, float(b.volume)) for b in ordered], dtype=np.float64)
-
-        # Causal rolling EMAs & VWAP
-        ema9 = np.zeros_like(closes)
-        ema20 = np.zeros_like(closes)
-        ema9[0] = closes[0]
-        ema20[0] = closes[0]
-        a9, a20 = 2.0 / 10.0, 2.0 / 21.0
-        for idx in range(1, len(closes)):
-            ema9[idx] = a9 * closes[idx] + (1.0 - a9) * ema9[idx - 1]
-            ema20[idx] = a20 * closes[idx] + (1.0 - a20) * ema20[idx - 1]
+        closes, opens, highs, lows, vols, ema9, ema20 = _compute_causal_feature_series(ordered)
 
         for t in range(20, len(ordered) - horizon_bars):
-            px = closes[t]
-            if px <= 0:
+            fmap = _feature_map_at_index(t, ordered, closes, opens, highs, lows, vols, ema9, ema20)
+            if fmap is None:
                 continue
-            tp_win = (highs[t - 19 : t + 1] + lows[t - 19 : t + 1] + closes[t - 19 : t + 1]) / 3.0
-            v_win = vols[t - 19 : t + 1]
-            vwap = float(np.sum(tp_win * v_win) / np.sum(v_win)) if np.sum(v_win) > 0 else px
-
+            px = float(closes[t])
             trs = np.maximum(
                 highs[t - 13 : t + 1] - lows[t - 13 : t + 1],
                 np.maximum(
@@ -145,29 +213,11 @@ def build_options_feature_dataset(
                 ),
             )
             atr = max(1e-6, float(np.mean(trs)))
-            prior_vol = float(np.mean(vols[t - 15 : t])) if np.mean(vols[t - 15 : t]) > 0 else 1.0
-            rvol = vols[t] / prior_vol
-            bar_rng = max(1e-6, highs[t] - lows[t])
-            dt = ordered[t].ts
-            minute_norm = ((dt.hour * 60 + dt.minute) % 1440) / 1440.0
-
-            fmap = {
-                "vwap_distance_pct": ((px - vwap) / vwap) * 100.0 if vwap > 0 else 0.0,
-                "ema_9_20_spread_pct": ((ema9[t] - ema20[t]) / px) * 100.0,
-                "relative_volume": min(10.0, rvol),
-                "atr_pct": (atr / px) * 100.0,
-                "roc_4_pct": ((px - closes[t - 4]) / closes[t - 4]) * 100.0
-                if closes[t - 4] > 0
-                else 0.0,
-                "bar_range_atr_ratio": bar_rng / atr,
-                "candle_body_ratio": (closes[t] - opens[t]) / bar_rng,
-                "intraday_minute_norm": minute_norm,
-            }
 
             # Forward target computed strictly on (t + 1 .. t + horizon_bars]
             fwd_high = float(np.max(highs[t + 1 : t + 1 + horizon_bars]))
             fwd_low = float(np.min(lows[t + 1 : t + 1 + horizon_bars]))
-            fwd_close = closes[t + horizon_bars]
+            fwd_close = float(closes[t + horizon_bars])
 
             if task_type == "breakout_probability":
                 label = 1 if max(fwd_high - px, px - fwd_low) >= 0.85 * atr else 0
@@ -337,12 +387,41 @@ def train_and_evaluate_options_experiment(
     }
     validated = len(fold_reports) >= 2 and oos_brier <= 0.26
 
+    # Fit pure-JSON inference head (zero pickle!) on full standardized sample
+    full_scaler = StandardScaler()
+    x_full_s = full_scaler.fit_transform(x)
+    pos_rate = max(1e-4, min(1.0 - 1e-4, float(np.mean(y))))
+    if len(np.unique(y)) < 2:
+        lin_weights = [0.0 for _ in feature_names]
+        lin_intercept = round(math.log(pos_rate / (1.0 - pos_rate)), 6)
+    else:
+        final_est, backend_used = _build_estimator(algorithm, hyperparameters)
+        final_est.fit(x_full_s, y)
+        if hasattr(final_est, "coef_") and hasattr(final_est, "intercept_"):
+            lin_weights = [round(float(w), 6) for w in final_est.coef_[0]]
+            lin_intercept = round(float(final_est.intercept_[0]), 6)
+        else:
+            # Closed-form ridge distillation of tree ensemble log-odds into pure JSON weights
+            p_hat = np.clip(final_est.predict_proba(x_full_s)[:, 1], 1e-4, 1.0 - 1e-4)
+            logits = np.log(p_hat / (1.0 - p_hat))
+            x_aug = np.column_stack([x_full_s, np.ones(len(x_full_s), dtype=np.float64)])
+            reg = np.eye(x_aug.shape[1], dtype=np.float64) * 0.1
+            reg[-1, -1] = 0.0
+            beta = np.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ logits)
+            lin_weights = [round(float(w), 6) for w in beta[:-1]]
+            lin_intercept = round(float(beta[-1]), 6)
+
     artifact = {
-        "format": "options_ml_summary_v1",
+        "format": "options_ml_inference_v2",
         "backend": backend_used,
         "features": feature_names,
         "feature_importances": last_importances,
         "hyperparameters": hyperparameters,
+        "scaler_mean": [round(float(m), 6) for m in full_scaler.mean_],
+        "scaler_scale": [round(float(s if s > 1e-9 else 1.0), 6) for s in full_scaler.scale_],
+        "linear_weights": lin_weights,
+        "linear_intercept": lin_intercept,
+        "base_positive_rate": round(pos_rate, 4),
     }
     return TrainedExperimentOutput(
         in_sample_metrics=in_sample,
@@ -352,3 +431,49 @@ def train_and_evaluate_options_experiment(
         validated=validated,
         artifact_json=artifact,
     )
+
+
+DIRECTIONAL_ML_TASKS: frozenset[str] = frozenset(
+    {"directional_movement", "entry_quality_scoring", "contract_ranking"}
+)
+
+
+def predict_options_model_score(
+    artifact_json: dict[str, Any],
+    bars: Sequence[UnderlyingBar],
+    *,
+    task_type: str = "breakout_probability",
+    direction: str = "call",
+) -> float | None:
+    """Evaluate a pure-JSON `OptionsMlModel.artifact_json` against causal `UnderlyingBar` history.
+
+    Returns a score in `[0.0, 1.0]` aligned with `direction` (`"call"` or `"put"`), or `None`
+    if fewer than 21 bars are available. Never uses pickle.
+    """
+    fmap = extract_latest_options_features(bars)
+    if fmap is None:
+        return None
+
+    feats = list(artifact_json.get("features") or ())
+    weights = list(artifact_json.get("linear_weights") or ())
+    means = list(artifact_json.get("scaler_mean") or ())
+    scales = list(artifact_json.get("scaler_scale") or ())
+
+    if feats and len(feats) == len(weights) == len(means) == len(scales):
+        logit = float(artifact_json.get("linear_intercept", 0.0))
+        for fname, w, mu, sc in zip(feats, weights, means, scales, strict=True):
+            raw_v = float(fmap.get(str(fname), 0.0))
+            denom = max(1e-9, abs(float(sc)))
+            z = max(-6.0, min(6.0, (raw_v - float(mu)) / denom))
+            logit += float(w) * z
+        clamped = max(-20.0, min(20.0, logit))
+        raw_prob = 1.0 / (1.0 + math.exp(-clamped))
+    else:
+        raw_prob = float(artifact_json.get("base_positive_rate", 0.5))
+
+    aligned = (
+        (1.0 - raw_prob)
+        if (task_type in DIRECTIONAL_ML_TASKS and direction.lower() == "put")
+        else raw_prob
+    )
+    return max(0.0, min(1.0, aligned))

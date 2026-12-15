@@ -3,10 +3,12 @@ Explorer) and M4 (Contract Selection scorer & 13-check pre-trade ``OptionsRiskEn
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,6 +41,7 @@ from scalper.options.marketdata.quotes import (
     OptionsQuoteCache,
     get_options_quote_cache,
 )
+from scalper.options.marketdata.redis_bus import hydrate_options_cache_from_redis
 from scalper.options.marketdata.scanner import UnderlyingScanRow, compute_underlying_scan
 from scalper.options.persistence.models import (
     OptionsAccountSnapshot,
@@ -103,6 +106,8 @@ class OptionsMarketAndRiskService:
         config: OptionsConfigService,
         *,
         quote_cache: OptionsQuoteCache | None = None,
+        redis: Redis | None = None,
+        on_option_streamers_discovered: Callable[[dict[str, str]], None] | None = None,
         dxlink_connect: WsConnectFn = default_dxlink_connect,
         server_live_enabled: bool = False,
         ip: str | None = None,
@@ -112,6 +117,8 @@ class OptionsMarketAndRiskService:
         self.brokerage = brokerage
         self.config = config
         self.cache = quote_cache or get_options_quote_cache()
+        self.redis = redis
+        self.on_option_streamers_discovered = on_option_streamers_discovered
         self.dxlink_connect = dxlink_connect
         self.server_live_enabled = server_live_enabled
         self.ip = ip
@@ -209,9 +216,28 @@ class OptionsMarketAndRiskService:
         symbols = await self.config.get_watchlist(user)
         acct = await self._primary_account(user)
         data_status = "no_broker_connected"
+        bus_health = await hydrate_options_cache_from_redis(
+            self.redis, self.cache, underlying_symbols=symbols
+        )
 
-        if acct is not None and refresh_live:
-            from_ms = int((datetime.now(UTC) - timedelta(hours=36)).timestamp() * 1000)
+        now_utc = datetime.now(UTC)
+        bus_fresh = bool(
+            bus_health
+            and bus_health.get("streamer_up")
+            and symbols
+            and all(
+                (q := self.cache.get_underlying_quote(s)) is not None
+                and q.ts is not None
+                and (now_utc - q.ts).total_seconds() <= 15.0
+                and bool(self.cache.get_bars(s, "5m"))
+                for s in symbols
+            )
+        )
+
+        if acct is not None and refresh_live and bus_fresh:
+            data_status = "dxlink_persistent_redis"
+        elif acct is not None and refresh_live:
+            from_ms = int((now_utc - timedelta(hours=36)).timestamp() * 1000)
             candle_reqs = [(s, "5m", from_ms) for s in symbols]
             try:
                 async with self.brokerage._adapter(acct) as adapter:
@@ -329,9 +355,27 @@ class OptionsMarketAndRiskService:
         except BrokerError as exc:
             raise map_broker_error(exc) from None
 
+        await hydrate_options_cache_from_redis(
+            self.redis, self.cache, underlying_symbols=[sym], include_bars=False
+        )
         flt = filters or ChainFilterSpec()
         target_exp = select_target_expiration(raw_chain, profile, flt.expiration)
         data_status = "chain_only"
+
+        if target_exp is not None:
+            uq_cur = self.cache.get_underlying_quote(sym)
+            discovered = _pick_strikes_for_streaming(
+                target_exp, uq_cur.mark if uq_cur is not None else None, max_strikes=40
+            )
+            if self.on_option_streamers_discovered is not None and discovered:
+                self.on_option_streamers_discovered(discovered)
+            if discovered:
+                await hydrate_options_cache_from_redis(
+                    self.redis,
+                    self.cache,
+                    occ_symbols=list(discovered.values()),
+                    include_bars=False,
+                )
 
         if qtok is not None and target_exp is not None and refresh_live:
             # First ensure underlying quote is known (or fetched concurrently with center strikes)
@@ -339,34 +383,51 @@ class OptionsMarketAndRiskService:
             opt_map = _pick_strikes_for_streaming(
                 target_exp, uq.mark if uq is not None else None, max_strikes=40
             )
-            try:
-                ev_count = await collect_dxlink_snapshot(
-                    qtok,
-                    self.cache,
-                    underlying_symbols=[sym],
-                    option_streamer_to_occ=opt_map,
-                    collect_timeout_s=collect_timeout_s,
-                    connect=self.dxlink_connect,
-                )
-                # Refine centered strikes if underlying price first arrived during this batch
-                uq_after = self.cache.get_underlying_quote(sym)
-                if uq is None and uq_after is not None and uq_after.mark is not None:
-                    refined = _pick_strikes_for_streaming(target_exp, uq_after.mark, max_strikes=30)
-                    missing = {
-                        k: v for k, v in refined.items() if self.cache.get_option_quote(v) is None
-                    }
-                    if missing:
-                        ev_count += await collect_dxlink_snapshot(
-                            qtok,
-                            self.cache,
-                            option_streamer_to_occ=missing,
-                            collect_timeout_s=1.2,
-                            connect=self.dxlink_connect,
+            now_chk = datetime.now(UTC)
+            fresh_stream_hits = sum(
+                1
+                for occ in opt_map.values()
+                if (oq := self.cache.get_option_quote(occ)) is not None
+                and oq.quote_ts is not None
+                and (now_chk - oq.quote_ts).total_seconds() <= float(profile.max_quote_age_seconds)
+            )
+            if opt_map and fresh_stream_hits >= max(4, len(opt_map) // 2):
+                data_status = f"dxlink_persistent_quotes_{fresh_stream_hits}"
+            else:
+                try:
+                    ev_count = await collect_dxlink_snapshot(
+                        qtok,
+                        self.cache,
+                        underlying_symbols=[sym],
+                        option_streamer_to_occ=opt_map,
+                        collect_timeout_s=collect_timeout_s,
+                        connect=self.dxlink_connect,
+                    )
+                    # Refine centered strikes if underlying price first arrived during this batch
+                    uq_after = self.cache.get_underlying_quote(sym)
+                    if uq is None and uq_after is not None and uq_after.mark is not None:
+                        refined = _pick_strikes_for_streaming(
+                            target_exp, uq_after.mark, max_strikes=30
                         )
-                data_status = f"dxlink_{qtok.level or 'live'}_events_{ev_count}"
-            except (AppError, BrokerError) as exc:
-                log.warning("options_chain_dxlink_degraded", symbol=sym, error=str(exc)[:160])
-                data_status = "dxlink_degraded_cached"
+                        if self.on_option_streamers_discovered is not None and refined:
+                            self.on_option_streamers_discovered(refined)
+                        missing = {
+                            k: v
+                            for k, v in refined.items()
+                            if self.cache.get_option_quote(v) is None
+                        }
+                        if missing:
+                            ev_count += await collect_dxlink_snapshot(
+                                qtok,
+                                self.cache,
+                                option_streamer_to_occ=missing,
+                                collect_timeout_s=1.2,
+                                connect=self.dxlink_connect,
+                            )
+                    data_status = f"dxlink_{qtok.level or 'live'}_events_{ev_count}"
+                except (AppError, BrokerError) as exc:
+                    log.warning("options_chain_dxlink_degraded", symbol=sym, error=str(exc)[:160])
+                    data_status = "dxlink_degraded_cached"
 
         now = datetime.now(UTC)
         enriched = build_enriched_chain(

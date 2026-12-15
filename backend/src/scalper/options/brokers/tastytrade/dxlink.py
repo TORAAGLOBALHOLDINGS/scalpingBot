@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
@@ -197,10 +197,13 @@ def apply_dxlink_feed_data(
             vw = _opt_finite_dec(ev.get("vwap"))
             if ts is None or o is None or h is None or lo is None or c is None or lo <= 0:
                 continue
+            bar = UnderlyingBar(base_sym, ts, o, h, lo, c, max(Decimal(0), v), vw)
             if candle_collector is not None:
                 bucket = candle_collector.setdefault((base_sym, interval), {})
-                bucket[ts] = UnderlyingBar(base_sym, ts, o, h, lo, c, max(Decimal(0), v), vw)
-                applied += 1
+                bucket[ts] = bar
+            else:
+                cache.upsert_bar(bar, interval)
+            applied += 1
             continue
 
         is_option = sym.startswith(".") or sym in option_streamer_to_occ
@@ -447,3 +450,337 @@ async def collect_dxlink_snapshot(
         cache.put_bars(base_sym, interval, list(by_ts.values()))
 
     return total_applied
+
+
+TokenProviderFn = Callable[[], Awaitable[QuoteStreamToken | None]]
+FlushCallbackFn = Callable[[bool, int, int], Awaitable[None]]
+
+
+def _build_subscription_items(
+    underlyings: Sequence[str],
+    option_streamers: Sequence[str],
+    candles: Sequence[tuple[str, str, int]],
+) -> list[dict[str, Any]]:
+    subs: list[dict[str, Any]] = []
+    for u in dict.fromkeys(s.upper() for s in underlyings if s):
+        subs.extend(
+            [
+                {"type": "Quote", "symbol": u},
+                {"type": "Trade", "symbol": u},
+                {"type": "Summary", "symbol": u},
+            ]
+        )
+    for streamer in dict.fromkeys(s for s in option_streamers if s):
+        subs.extend(
+            [
+                {"type": "Quote", "symbol": streamer},
+                {"type": "Trade", "symbol": streamer},
+                {"type": "Summary", "symbol": streamer},
+                {"type": "Greeks", "symbol": streamer},
+            ]
+        )
+    for u_sym, interval, from_ms in candles:
+        subs.append(
+            {
+                "type": "Candle",
+                "symbol": f"{u_sym.upper()}{{={interval}}}",
+                "fromTime": int(from_ms),
+            }
+        )
+    return subs
+
+
+class PersistentDxlinkStreamer:
+    """Auto-reconnecting persistent DXLink WebSocket feed with incremental symbol subscriptions
+    and periodic Redis quote-bus flushing."""
+
+    def __init__(
+        self,
+        token_provider: TokenProviderFn,
+        cache: OptionsQuoteCache,
+        *,
+        connect: WsConnectFn = default_dxlink_connect,
+        on_flush: FlushCallbackFn | None = None,
+        flush_interval_s: float = 1.0,
+        recv_poll_s: float = 0.75,
+        backoff_base_s: float = 1.0,
+        backoff_max_s: float = 30.0,
+    ) -> None:
+        self._token_provider = token_provider
+        self._cache = cache
+        self._connect = connect
+        self._on_flush = on_flush
+        self._flush_interval_s = max(0.1, flush_interval_s)
+        self._recv_poll_s = max(0.05, recv_poll_s)
+        self._backoff_base_s = max(0.01, backoff_base_s)
+        self._backoff_max_s = max(self._backoff_base_s, backoff_max_s)
+
+        self._desired_underlyings: set[str] = set()
+        self._desired_options: dict[str, str] = {}  # streamer_symbol -> occ_symbol
+        self._desired_candles: dict[tuple[str, str], int] = {}  # (SYM, interval) -> from_ms
+        self._subs_event = asyncio.Event()
+
+        self.is_streaming: bool = False
+        self.total_events_applied: int = 0
+        self.reconnects_count: int = 0
+
+    @property
+    def subscribed_underlyings_count(self) -> int:
+        return len(self._desired_underlyings)
+
+    @property
+    def subscribed_options_count(self) -> int:
+        return len(self._desired_options)
+
+    def set_subscriptions(
+        self,
+        *,
+        underlying_symbols: Sequence[str] = (),
+        option_streamer_to_occ: Mapping[str, str] | None = None,
+        candle_symbols: Sequence[tuple[str, str, int]] = (),
+        merge_options: bool = True,
+    ) -> None:
+        changed = False
+        new_u = {s.upper() for s in underlying_symbols if s}
+        if not new_u.issubset(self._desired_underlyings):
+            self._desired_underlyings |= new_u
+            changed = True
+
+        if option_streamer_to_occ is not None:
+            if not merge_options:
+                if dict(option_streamer_to_occ) != self._desired_options:
+                    self._desired_options = dict(option_streamer_to_occ)
+                    changed = True
+            else:
+                for st_sym, occ in option_streamer_to_occ.items():
+                    if st_sym and occ and self._desired_options.get(st_sym) != occ:
+                        self._desired_options[st_sym] = occ
+                        changed = True
+            for st_sym, occ in self._desired_options.items():
+                self._cache.bind_streamer_symbol(occ, st_sym)
+
+        for u_sym, interval, from_ms in candle_symbols:
+            key = (u_sym.upper(), interval)
+            if key not in self._desired_candles:
+                self._desired_candles[key] = int(from_ms)
+                changed = True
+
+        if changed:
+            self._subs_event.set()
+
+    async def _flush(self, up: bool) -> None:
+        if self._on_flush is not None:
+            await self._on_flush(
+                up,
+                len(self._desired_underlyings),
+                len(self._desired_options),
+            )
+
+    async def _wait_stop_or_timeout(self, stop_event: asyncio.Event, timeout_s: float) -> bool:
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=timeout_s)
+            return True
+        except TimeoutError:
+            return stop_event.is_set()
+
+    async def _stream_single_connection(
+        self,
+        quote_token: QuoteStreamToken,
+        stop_event: asyncio.Event,
+    ) -> None:
+        ws = await self._connect(quote_token.websocket_url)
+        active_u: set[str] = set()
+        active_opts: set[str] = set()
+        active_candles: set[tuple[str, str]] = set()
+        channel_opened = False
+        last_flush = 0.0
+        last_keepalive_sent = time.monotonic()
+
+        token_rotate_at: float | None = None
+        if quote_token.expires_at is not None:
+            ttl = max(30.0, (quote_token.expires_at - datetime.now(UTC)).total_seconds() - 60.0)
+            token_rotate_at = time.monotonic() + ttl
+
+        async def _push_pending_subs(*, reset: bool) -> None:
+            nonlocal active_u, active_opts, active_candles
+            if reset:
+                add_u = sorted(self._desired_underlyings)
+                add_opts = sorted(self._desired_options.keys())
+                add_candles = [
+                    (sym, iv, ms) for (sym, iv), ms in sorted(self._desired_candles.items())
+                ]
+                active_u = set(add_u)
+                active_opts = set(add_opts)
+                active_candles = set(self._desired_candles.keys())
+            else:
+                add_u = sorted(self._desired_underlyings - active_u)
+                add_opts = sorted(set(self._desired_options.keys()) - active_opts)
+                add_candles = [
+                    (sym, iv, ms)
+                    for (sym, iv), ms in sorted(self._desired_candles.items())
+                    if (sym, iv) not in active_candles
+                ]
+                active_u |= set(add_u)
+                active_opts |= set(add_opts)
+                active_candles |= {(s, iv) for s, iv, _ in add_candles}
+
+            items = _build_subscription_items(add_u, add_opts, add_candles)
+            if not items:
+                return
+            for start_i in range(0, len(items), 120):
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "FEED_SUBSCRIPTION",
+                            "channel": FEED_CHANNEL,
+                            "reset": bool(reset and start_i == 0),
+                            "add": items[start_i : start_i + 120],
+                        }
+                    )
+                )
+
+        try:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "SETUP",
+                        "channel": 0,
+                        "version": DXLINK_VERSION,
+                        "keepaliveTimeout": 60,
+                        "acceptKeepaliveTimeout": 60,
+                    }
+                )
+            )
+
+            while not stop_event.is_set():
+                now_m = time.monotonic()
+                if token_rotate_at is not None and now_m >= token_rotate_at:
+                    log.info("options_dxlink_rotating_expiring_token")
+                    break
+
+                if channel_opened and self._subs_event.is_set():
+                    self._subs_event.clear()
+                    await _push_pending_subs(reset=False)
+
+                if channel_opened and now_m - last_keepalive_sent >= 25.0:
+                    await ws.send(json.dumps({"type": "KEEPALIVE", "channel": 0}))
+                    last_keepalive_sent = now_m
+
+                if channel_opened and now_m - last_flush >= self._flush_interval_s:
+                    await self._flush(True)
+                    last_flush = now_m
+
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=self._recv_poll_s)
+                except TimeoutError:
+                    continue
+
+                text = raw.decode() if isinstance(raw, bytes) else raw
+                msg = json.loads(text, parse_float=Decimal)
+                if not isinstance(msg, dict):
+                    continue
+                mtype = str(msg.get("type") or "")
+
+                if mtype == "KEEPALIVE":
+                    await ws.send(json.dumps({"type": "KEEPALIVE", "channel": 0}))
+                    last_keepalive_sent = time.monotonic()
+                elif mtype == "ERROR":
+                    err = str(msg.get("error") or "")
+                    if "AUTH" in err.upper() or "UNAUTHORIZED" in err.upper():
+                        raise BrokerAuthError("DXLink rejected quote token")
+                    raise BrokerUnavailable(f"DXLink error frame: {err[:120]}")
+                elif mtype == "AUTH_STATE":
+                    state = str(msg.get("state") or "").upper()
+                    if state == "UNAUTHORIZED":
+                        await ws.send(
+                            json.dumps({"type": "AUTH", "channel": 0, "token": quote_token.token})
+                        )
+                    elif state == "AUTHORIZED":
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "CHANNEL_REQUEST",
+                                    "channel": FEED_CHANNEL,
+                                    "service": "FEED",
+                                    "parameters": {"contract": "AUTO"},
+                                }
+                            )
+                        )
+                elif mtype == "CHANNEL_OPENED" and int(msg.get("channel") or 0) == FEED_CHANNEL:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "FEED_SETUP",
+                                "channel": FEED_CHANNEL,
+                                "acceptDataFormat": "FULL",
+                                "acceptAggregationPeriod": 0.05,
+                                "acceptEventFields": ACCEPT_EVENT_FIELDS,
+                            }
+                        )
+                    )
+                    self._subs_event.clear()
+                    await _push_pending_subs(reset=True)
+                    channel_opened = True
+                    self.is_streaming = True
+                    await self._flush(True)
+                    last_flush = time.monotonic()
+                elif mtype == "FEED_DATA":
+                    applied = apply_dxlink_feed_data(
+                        msg.get("data"),
+                        self._cache,
+                        option_streamer_to_occ=self._desired_options,
+                        candle_collector=None,
+                    )
+                    self.total_events_applied += applied
+        finally:
+            self.is_streaming = False
+            try:
+                await ws.close()
+            except Exception:  # noqa: S110 - best-effort socket close
+                pass
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        attempt = 0
+        while not stop_event.is_set():
+            has_subs = bool(
+                self._desired_underlyings or self._desired_options or self._desired_candles
+            )
+            if not has_subs:
+                await self._flush(False)
+                if await self._wait_stop_or_timeout(stop_event, 2.0):
+                    break
+                continue
+
+            try:
+                qtok = await self._token_provider()
+            except Exception as exc:
+                log.warning("options_dxlink_token_fetch_failed", error=str(exc)[:160])
+                qtok = None
+
+            if qtok is None:
+                await self._flush(False)
+                if await self._wait_stop_or_timeout(stop_event, 5.0):
+                    break
+                continue
+
+            try:
+                await self._stream_single_connection(qtok, stop_event)
+                attempt = 0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.reconnects_count += 1
+                delay = min(self._backoff_max_s, self._backoff_base_s * (2 ** min(attempt, 6)))
+                attempt += 1
+                log.warning(
+                    "options_dxlink_stream_reconnecting",
+                    attempt=attempt,
+                    backoff_s=round(delay, 2),
+                    error=str(exc)[:160],
+                )
+                await self._flush(False)
+                if await self._wait_stop_or_timeout(stop_event, delay):
+                    break
+
+        self.is_streaming = False
+        await self._flush(False)
