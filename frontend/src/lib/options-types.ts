@@ -755,3 +755,44 @@ export interface OptionsSubsystemHealth {
   unresolved_unknown_orders_count: number;
   required_confirmation_phrase: string;
 }
+
+export interface OptionsTournamentEntry {
+  rank: number;
+  strategy_id: string | null;
+  strategy_kind: OptionsStrategyKind;
+  variant_label: string;
+  parameters: Record<string, unknown>;
+  exit_rules: Record<string, unknown>;
+  tournament_score: string;
+  data_quality: string;
+  is_approximation: boolean;
+  train_trades: number;
+  train_net_pnl: string;
+  train_expectancy: string | null;
+  train_win_rate: string | null;
+  oos_trades: number;
+  oos_net_pnl: string;
+  oos_expectancy: string | null;
+  oos_win_rate: string | null;
+  oos_profit_factor: string | null;
+  oos_max_drawdown_pct: string;
+  oos_total_fees: string;
+  oos_fee_drag_pct: string | null;
+}
+
+export interface OptionsWalkForwardTournament {
+  data_quality: string;
+  is_approximation: boolean;
+  data_quality_notice: string;
+  underlyings: string[];
+  train_bar_count: number;
+  oos_bar_count: number;
+  purge_bars: number;
+  train_start_ts: string | null;
+  train_end_ts: string | null;
+  oos_start_ts: string | null;
+  oos_end_ts: string | null;
+  candidates_evaluated: number;
+  persisted_winner_run_id: string | null;
+  entries: OptionsTournamentEntry[];
+}

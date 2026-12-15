@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Database, Download, Play, Upload } from "lucide-react";
+import { AlertTriangle, Award, Database, Download, Play, Sparkles, Upload } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { ErrorBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +12,8 @@ import type {
   OptionsHistoricalQuoteImportResult,
   OptionsQuoteArchiveCoverage,
   OptionsStrategy,
+  OptionsTournamentEntry,
+  OptionsWalkForwardTournament,
 } from "@/lib/options-types";
 
 function money(v: string | null | undefined): string {
@@ -37,6 +39,8 @@ export default function OptionsBacktestingPage() {
   const [importFormat, setImportFormat] = useState<"csv" | "jsonl">("csv");
   const [importPayload, setImportPayload] = useState("");
   const [importResult, setImportResult] = useState<OptionsHistoricalQuoteImportResult | null>(null);
+  const [tournament, setTournament] = useState<OptionsWalkForwardTournament | null>(null);
+  const [promoNotice, setPromoNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -141,6 +145,80 @@ export default function OptionsBacktestingPage() {
     } catch (err) {
       setError(
         err instanceof ApiClientError ? err.message : "Historical option chain import failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunTournament = async () => {
+    setBusy(true);
+    setError(null);
+    setPromoNotice(null);
+    try {
+      const syms = underlyingsCsv
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const res = await apiFetch<OptionsWalkForwardTournament>(
+        "/api/options/backtests/tournament",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            underlyings: syms,
+            start_date: startDate,
+            end_date: endDate,
+            min_dte: Number(minDte),
+            max_dte: Number(maxDte),
+            starting_capital: capital,
+            slippage_bps: slippageBps,
+            train_ratio: 0.7,
+            purge_bars: 2,
+            persist_winner_run: true,
+            refresh_live_bars: refreshBars,
+          }),
+        }
+      );
+      setTournament(res);
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError ? err.message : "Walk-forward tournament execution failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePromoteToPaper = async (entry: OptionsTournamentEntry) => {
+    if (!entry.strategy_id) return;
+    setBusy(true);
+    setError(null);
+    setPromoNotice(null);
+    try {
+      const syms = underlyingsCsv
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const updated = await apiFetch<OptionsStrategy>(
+        `/api/options/strategies/${entry.strategy_id}/promote-paper`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            variant_label: entry.variant_label,
+            parameters: entry.parameters,
+            exit_rules: entry.exit_rules,
+            underlyings: syms.length > 0 ? syms : null,
+          }),
+        }
+      );
+      setPromoNotice(
+        `Promoted ${updated.name} (${entry.variant_label}) to v${updated.active_version} in PAPER mode (LIVE remains disabled).`
+      );
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError ? err.message : "Failed to promote tournament variant."
       );
     } finally {
       setBusy(false);
@@ -334,13 +412,131 @@ export default function OptionsBacktestingPage() {
                 />
                 Pull latest DXLink 5m bars
               </label>
-              <Button type="submit" size="sm" disabled={busy}>
-                <Play className="h-3.5 w-3.5" /> Run Anti-Lookahead Backtest
-              </Button>
+              <div className="flex flex-wrap gap-1.5">
+                <Button type="submit" size="sm" disabled={busy}>
+                  <Play className="h-3.5 w-3.5" /> Run Anti-Lookahead Backtest
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  data-testid="options-run-tournament-btn"
+                  onClick={() => void handleRunTournament()}
+                >
+                  <Sparkles className="h-3.5 w-3.5" /> Run 4-Strategy Walk-Forward Tournament
+                </Button>
+              </div>
             </div>
           </form>
         </CardContent>
       </Card>
+
+      {promoNotice && (
+        <div
+          data-testid="options-tournament-promo-banner"
+          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-200"
+        >
+          {promoNotice}
+        </div>
+      )}
+
+      {tournament && (
+        <Card data-testid="options-tournament-card">
+          <CardHeader className="pb-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <Award className="h-4 w-4 text-violet-300" />
+                Walk-Forward Strategy Tournament &amp; Fee-Aware Optimizer (
+                {tournament.candidates_evaluated} variants · {tournament.train_bar_count} Train /{" "}
+                {tournament.oos_bar_count} OOS bars · {tournament.purge_bars} embargo)
+              </CardTitle>
+              <Badge variant={tournament.is_approximation ? "amber" : "emerald"}>
+                {tournament.data_quality}
+              </Badge>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            <div
+              className={
+                tournament.is_approximation
+                  ? "flex items-start gap-2 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-2 text-amber-100"
+                  : "rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-emerald-100"
+              }
+            >
+              {tournament.is_approximation && (
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+              )}
+              <span>{tournament.data_quality_notice}</span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-border text-[11px] uppercase text-slate-400">
+                  <tr>
+                    <th className="py-2 pr-3">Rank</th>
+                    <th className="py-2 pr-3">Strategy &amp; Variant</th>
+                    <th className="py-2 pr-3">WF Score</th>
+                    <th className="py-2 pr-3">Train (Trades / Exp)</th>
+                    <th className="py-2 pr-3">OOS (Trades / Win%)</th>
+                    <th className="py-2 pr-3">OOS Net P&amp;L / Exp</th>
+                    <th className="py-2 pr-3">OOS Fee Drag</th>
+                    <th className="py-2 pr-3">TP / SL / Hold</th>
+                    <th className="py-2">Action (PAPER Only)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border font-mono">
+                  {tournament.entries.slice(0, 8).map((entry) => (
+                    <tr key={entry.variant_label}>
+                      <td className="py-2 pr-3 font-bold">#{entry.rank}</td>
+                      <td className="py-2 pr-3">
+                        <div className="text-slate-100">{entry.variant_label}</div>
+                        <div className="text-[10px] text-slate-400">{entry.strategy_kind}</div>
+                      </td>
+                      <td className="py-2 pr-3">{entry.tournament_score}</td>
+                      <td className="py-2 pr-3">
+                        {entry.train_trades} / {money(entry.train_expectancy)}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {entry.oos_trades} /{" "}
+                        {entry.oos_win_rate !== null
+                          ? `${Number(entry.oos_win_rate).toFixed(0)}%`
+                          : "—"}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {money(entry.oos_net_pnl)} / {money(entry.oos_expectancy)}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {entry.oos_fee_drag_pct !== null
+                          ? `${Number(entry.oos_fee_drag_pct).toFixed(1)}%`
+                          : "—"}
+                      </td>
+                      <td className="py-2 pr-3 text-[11px]">
+                        +{String(entry.exit_rules.profit_target_pct ?? "—")}% / -
+                        {String(entry.exit_rules.stop_threshold_pct ?? "—")}% /{" "}
+                        {String(entry.exit_rules.max_hold_minutes ?? "—")}m
+                      </td>
+                      <td className="py-2">
+                        {entry.strategy_id && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={busy}
+                            data-testid={`promote-paper-btn-${entry.rank}`}
+                            onClick={() => void handlePromoteToPaper(entry)}
+                          >
+                            Promote to PAPER
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {activeRun && (
         <Card data-testid="options-backtest-result">

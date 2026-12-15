@@ -186,9 +186,11 @@ def run_options_backtest(
     spec: BacktestConfigSpec,
     *,
     historical_quotes_by_symbol: dict[str, Sequence[HistoricalOptionQuotePoint]] | None = None,
+    start_eval_index_by_symbol: dict[str, int] | None = None,
 ) -> BacktestExecutionSummary:
     """Execute a strict chronological options backtest across one or more underlyings."""
     hist_map = historical_quotes_by_symbol or {}
+    start_idx_map = start_eval_index_by_symbol or {}
     cash = spec.starting_capital
     equity_curve: list[dict[str, Any]] = []
     trades_ledger: list[dict[str, Any]] = []
@@ -212,7 +214,8 @@ def run_options_backtest(
         active_pos: dict[str, Any] | None = None
 
         # Iterate up to len(ordered) - 1 so decisions at bar i execute on bar i + 1 (no look-ahead!)
-        for i in range(5, len(ordered) - 1):
+        first_i = max(5, start_idx_map.get(sym.upper(), start_idx_map.get(sym, 5)))
+        for i in range(first_i, len(ordered) - 1):
             visible_bars = ordered[: i + 1]
             exec_bar = ordered[i + 1]
             exec_spot = exec_bar.open if exec_bar.open > 0 else exec_bar.close

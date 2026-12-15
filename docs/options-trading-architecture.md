@@ -28,7 +28,7 @@ flowchart TB
     OMS["oms/ State Machine, Preview HMAC, Idempotency, Reconciler"]
     PAPER["paper/ Isolated Paper Account, Bid/Ask Fills, T+1 Settlement"]
     STRAT["strategies/ VWAP Retest, ORB, Momentum Pullback, Trend Cont."]
-    BT["backtest/ Anti-Lookahead Engine + Data-Quality Labeling"]
+    BT["backtest/ Anti-Lookahead Engine + Data-Quality Labeling + Walk-Forward Tournament"]
     RES["research/ Purged Walk-Forward ML + Read-Only Grounded GenAI"]
   end
 

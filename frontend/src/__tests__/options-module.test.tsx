@@ -1037,6 +1037,69 @@ describe("Options Trading Module UI & Strict Separation", () => {
             { status: 201 }
           );
         }
+        if (url.endsWith("/api/options/backtests/tournament") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              data_quality: "qualified_historical_chains",
+              is_approximation: false,
+              data_quality_notice: "QUALIFIED HISTORICAL OPTIONS DATA",
+              underlyings: ["F"],
+              train_bar_count: 55,
+              oos_bar_count: 25,
+              purge_bars: 2,
+              train_start_ts: "2026-12-15T14:30:00Z",
+              train_end_ts: "2026-12-15T19:00:00Z",
+              oos_start_ts: "2026-12-15T19:15:00Z",
+              oos_end_ts: "2026-12-15T21:00:00Z",
+              candidates_evaluated: 16,
+              persisted_winner_run_id: "bt-win-1",
+              entries: [
+                {
+                  rank: 1,
+                  strategy_id: "st-1",
+                  strategy_kind: "vwap_breakout_retest",
+                  variant_label: "vwap_fee_aware_asymmetric",
+                  parameters: { min_rvol: "1.25" },
+                  exit_rules: {
+                    profit_target_pct: "35",
+                    stop_threshold_pct: "25",
+                    max_hold_minutes: 120,
+                  },
+                  tournament_score: "8.40",
+                  data_quality: "qualified_historical_chains",
+                  is_approximation: false,
+                  train_trades: 3,
+                  train_net_pnl: "6.45",
+                  train_expectancy: "2.15",
+                  train_win_rate: "66.7",
+                  oos_trades: 2,
+                  oos_net_pnl: "5.70",
+                  oos_expectancy: "2.85",
+                  oos_win_rate: "100",
+                  oos_profit_factor: null,
+                  oos_max_drawdown_pct: "0",
+                  oos_total_fees: "2.30",
+                  oos_fee_drag_pct: "28.8",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/strategies/st-1/promote-paper") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              id: "st-1",
+              name: "VWAP Breakout & Retest",
+              strategy_kind: "vwap_breakout_retest",
+              active_version: 2,
+              underlyings: ["F"],
+              enabled_paper: true,
+              enabled_live: false,
+            }),
+            { status: 200 }
+          );
+        }
         if (url.includes("/api/options/performance/rollup") && init?.method === "POST") {
           return new Response(
             JSON.stringify({
@@ -1132,6 +1195,19 @@ describe("Options Trading Module UI & Strict Separation", () => {
     await user.click(screen.getByRole("button", { name: /Import Historical Chain Quotes/i }));
     await waitFor(() => {
       expect(screen.getByTestId("options-quote-import-summary")).toHaveTextContent("48");
+    });
+
+    await user.click(screen.getByTestId("options-run-tournament-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-tournament-card")).toHaveTextContent(
+        "vwap_fee_aware_asymmetric"
+      );
+    });
+    await user.click(screen.getByTestId("promote-paper-btn-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-tournament-promo-banner")).toHaveTextContent(
+        "v2 in PAPER mode (LIVE remains disabled)"
+      );
     });
     unmount();
 

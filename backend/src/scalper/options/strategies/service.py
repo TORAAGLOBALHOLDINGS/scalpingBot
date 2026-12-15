@@ -460,6 +460,65 @@ class OptionsStrategyService:
             metrics=await self._metrics_for(user.id, strat.id),
         )
 
+    async def promote_tournament_variant_to_paper(
+        self,
+        user: User,
+        strategy_id: uuid.UUID,
+        *,
+        variant_label: str,
+        parameters: dict[str, Any],
+        exit_rules: dict[str, Any],
+        underlyings: list[str] | None = None,
+    ) -> StrategyView:
+        """Create a new immutable strategy version from a walk-forward tournament variant and
+        enable it in PAPER mode only (`enabled_live` is NEVER auto-enabled, §5)."""
+        strat = await self._get(user, strategy_id)
+        cur_ver = await self._active_version(strat)
+        if underlyings:
+            strat.underlyings = normalize_symbols(underlyings)
+
+        new_ver_num = strat.active_version + 1
+        note = f"Promoted to PAPER from walk-forward tournament ({variant_label})"[:255]
+        new_ver = OptionsStrategyVersion(
+            user_id=user.id,
+            strategy_id=strat.id,
+            version=new_ver_num,
+            parameters=dict(parameters),
+            entry_rules=dict(cur_ver.entry_rules),
+            exit_rules=dict(exit_rules),
+            backtest_config=dict(cur_ver.backtest_config),
+            notes=note,
+        )
+        self.db.add(new_ver)
+        strat.active_version = new_ver_num
+        strat.enabled_paper = True
+        # Strict §5 invariant: never auto-deploy tournament promotions into live trading!
+        if strat.is_experimental:
+            strat.enabled_live = False
+
+        record_audit(
+            self.db,
+            action="options.strategy.promote_paper_tournament",
+            user_id=user.id,
+            entity_type="options_strategy",
+            entity_id=strat.id,
+            ip_address=self.ip,
+            request_id=self.request_id,
+            details={
+                "variant_label": variant_label,
+                "new_version": new_ver_num,
+                "enabled_paper": True,
+                "enabled_live": strat.enabled_live,
+            },
+        )
+        await self.db.commit()
+        await self.db.refresh(strat)
+        return StrategyView(
+            strategy=strat,
+            active_version_row=new_ver,
+            metrics=await self._metrics_for(user.id, strat.id),
+        )
+
     async def list_versions(
         self, user: User, strategy_id: uuid.UUID
     ) -> list[OptionsStrategyVersion]:

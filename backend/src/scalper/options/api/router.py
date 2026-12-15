@@ -94,6 +94,7 @@ from scalper.options.api.schemas import (
     PerformanceSnapshotOut,
     PositionCloseRequest,
     PositionDiscrepancyOut,
+    PromoteTournamentVariantRequest,
     QuoteArchiveCoverageOut,
     RankedContractOut,
     ReconciliationReportOut,
@@ -113,7 +114,10 @@ from scalper.options.api.schemas import (
     StrategyToggleRequest,
     StrategyUpdateRequest,
     SupportedBrokerOut,
+    TournamentEntryOut,
     UnderlyingScanOut,
+    WalkForwardTournamentOut,
+    WalkForwardTournamentRequest,
     WatchlistOut,
     WatchlistUpdate,
 )
@@ -1587,6 +1591,26 @@ async def promote_options_strategy_from_experimental(
     return _strategy_out(await svc.promote_from_experimental(user, strategy_id))
 
 
+@router.post("/strategies/{strategy_id}/promote-paper", response_model=OptionsStrategyOut)
+async def promote_tournament_variant_to_paper_strategy(
+    strategy_id: uuid.UUID,
+    body: PromoteTournamentVariantRequest,
+    user: VerifiedUser,
+    svc: StrategySvc,
+    limiter: Limiter,
+) -> OptionsStrategyOut:
+    await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
+    view = await svc.promote_tournament_variant_to_paper(
+        user,
+        strategy_id,
+        variant_label=body.variant_label,
+        parameters=body.parameters,
+        exit_rules=body.exit_rules,
+        underlyings=body.underlyings,
+    )
+    return _strategy_out(view)
+
+
 @router.get("/strategies/{strategy_id}/versions", response_model=list[OptionsStrategyVersionOut])
 async def list_options_strategy_versions(
     strategy_id: uuid.UUID, user: VerifiedUser, svc: StrategySvc
@@ -1720,6 +1744,73 @@ async def create_options_backtest(
         refresh_live_bars=body.refresh_live_bars,
     )
     return _backtest_out(run, res, include_ledger=True)
+
+
+@router.post("/backtests/tournament", response_model=WalkForwardTournamentOut)
+async def run_options_walk_forward_tournament(
+    body: WalkForwardTournamentRequest,
+    user: VerifiedUser,
+    svc: BacktestSvc,
+    limiter: Limiter,
+) -> WalkForwardTournamentOut:
+    await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
+    summary, strat_map, winner_run_id = await svc.run_tournament(
+        user,
+        strategy_kinds=body.strategy_kinds,
+        underlyings=body.underlyings,
+        start_date=body.start_date,
+        end_date=body.end_date,
+        min_dte=body.min_dte,
+        max_dte=body.max_dte,
+        starting_capital=body.starting_capital,
+        max_premium_per_trade=body.max_premium_per_trade,
+        slippage_bps=body.slippage_bps,
+        train_ratio=body.train_ratio,
+        purge_bars=body.purge_bars,
+        persist_winner_run=body.persist_winner_run,
+        refresh_live_bars=body.refresh_live_bars,
+    )
+    return WalkForwardTournamentOut(
+        data_quality=summary.data_quality,
+        is_approximation=summary.is_approximation,
+        data_quality_notice=summary.data_quality_notice,
+        underlyings=summary.underlyings,
+        train_bar_count=summary.train_bar_count,
+        oos_bar_count=summary.oos_bar_count,
+        purge_bars=summary.purge_bars,
+        train_start_ts=summary.train_start_ts,
+        train_end_ts=summary.train_end_ts,
+        oos_start_ts=summary.oos_start_ts,
+        oos_end_ts=summary.oos_end_ts,
+        candidates_evaluated=summary.candidates_evaluated,
+        persisted_winner_run_id=winner_run_id,
+        entries=[
+            TournamentEntryOut(
+                rank=e.rank,
+                strategy_id=strat_map.get(e.strategy_kind),
+                strategy_kind=e.strategy_kind,
+                variant_label=e.variant_label,
+                parameters=e.parameters,
+                exit_rules=e.exit_rules,
+                tournament_score=e.tournament_score,
+                data_quality=e.data_quality,
+                is_approximation=e.is_approximation,
+                train_trades=e.train_trades,
+                train_net_pnl=e.train_net_pnl,
+                train_expectancy=e.train_expectancy,
+                train_win_rate=e.train_win_rate,
+                oos_trades=e.oos_trades,
+                oos_net_pnl=e.oos_net_pnl,
+                oos_expectancy=e.oos_expectancy,
+                oos_win_rate=e.oos_win_rate,
+                oos_profit_factor=e.oos_profit_factor,
+                oos_max_drawdown_pct=e.oos_max_drawdown_pct,
+                oos_total_fees=e.oos_total_fees,
+                oos_fee_drag_pct=e.oos_fee_drag_pct,
+            )
+            for e in summary.entries
+        ],
+    )
 
 
 @router.get("/backtests", response_model=list[BacktestRunOut])

@@ -890,6 +890,17 @@ class StrategyToggleRequest(BaseModel):
     confirmed_live: bool = False
 
 
+class PromoteTournamentVariantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    variant_label: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)
+    ]
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    exit_rules: dict[str, Any] = Field(default_factory=dict)
+    underlyings: list[str] | None = None
+
+
 class OptionsSignalOut(BaseModel):
     id: uuid.UUID
     strategy_id: uuid.UUID | None
@@ -955,6 +966,65 @@ class BacktestRunOut(BaseModel):
     equity_curve: list[dict[str, Any]]
     trades_ledger: list[dict[str, Any]]
     created_at: datetime
+
+
+class WalkForwardTournamentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_kinds: list[OptionsStrategyKind] | None = None
+    underlyings: list[str] | None = None
+    start_date: date
+    end_date: date
+    min_dte: int | None = Field(default=None, ge=0, le=365)
+    max_dte: int | None = Field(default=None, ge=0, le=365)
+    starting_capital: Decimal = Field(default=Decimal("100"), gt=0, le=Decimal("1000000"))
+    max_premium_per_trade: Decimal | None = Field(default=None, gt=0, le=Decimal("1000000"))
+    slippage_bps: Decimal = Field(default=Decimal("25"), ge=0, le=1000)
+    train_ratio: float = Field(default=0.70, ge=0.50, le=0.85)
+    purge_bars: int = Field(default=2, ge=1, le=20)
+    persist_winner_run: bool = True
+    refresh_live_bars: bool = False
+
+
+class TournamentEntryOut(BaseModel):
+    rank: int
+    strategy_id: uuid.UUID | None
+    strategy_kind: OptionsStrategyKind
+    variant_label: str
+    parameters: dict[str, Any]
+    exit_rules: dict[str, Any]
+    tournament_score: DecimalStr
+    data_quality: str
+    is_approximation: bool
+    train_trades: int
+    train_net_pnl: DecimalStr
+    train_expectancy: DecimalStr | None
+    train_win_rate: DecimalStr | None
+    oos_trades: int
+    oos_net_pnl: DecimalStr
+    oos_expectancy: DecimalStr | None
+    oos_win_rate: DecimalStr | None
+    oos_profit_factor: DecimalStr | None
+    oos_max_drawdown_pct: DecimalStr
+    oos_total_fees: DecimalStr
+    oos_fee_drag_pct: DecimalStr | None
+
+
+class WalkForwardTournamentOut(BaseModel):
+    data_quality: str
+    is_approximation: bool
+    data_quality_notice: str
+    underlyings: list[str]
+    train_bar_count: int
+    oos_bar_count: int
+    purge_bars: int
+    train_start_ts: datetime | None
+    train_end_ts: datetime | None
+    oos_start_ts: datetime | None
+    oos_end_ts: datetime | None
+    candidates_evaluated: int
+    persisted_winner_run_id: uuid.UUID | None
+    entries: list[TournamentEntryOut]
 
 
 class JournalEntryCreateRequest(BaseModel):

@@ -137,6 +137,47 @@ async def test_m7_m8_m9_backtest_journal_performance_ml_genai_and_live_gate(
         assert bt_qual["is_approximation"] is False
         assert bt_qual["data_quality"] == "qualified_historical_chains"
 
+        # --- M7d: 4-Strategy Walk-Forward Tournament & PAPER-Only Promotion (§5 & §9)
+        tour_r = await api.client.post(
+            "/api/options/backtests/tournament",
+            json={
+                "underlyings": ["F"],
+                "start_date": "2026-12-15",
+                "end_date": "2026-12-15",
+                "starting_capital": "200",
+                "max_premium_per_trade": "50",
+                "slippage_bps": "20",
+                "train_ratio": 0.65,
+                "purge_bars": 2,
+                "persist_winner_run": True,
+                "refresh_live_bars": False,
+            },
+        )
+        assert tour_r.status_code == 200, tour_r.text
+        tour_json = tour_r.json()
+        assert tour_json["is_approximation"] is False
+        assert tour_json["data_quality"] == "qualified_historical_chains"
+        assert tour_json["candidates_evaluated"] == 16
+        assert tour_json["persisted_winner_run_id"] is not None
+        winner = tour_json["entries"][0]
+        assert winner["rank"] == 1
+        assert winner["strategy_id"] is not None
+
+        promo_r = await api.client.post(
+            f"/api/options/strategies/{winner['strategy_id']}/promote-paper",
+            json={
+                "variant_label": winner["variant_label"],
+                "parameters": winner["parameters"],
+                "exit_rules": winner["exit_rules"],
+                "underlyings": ["F"],
+            },
+        )
+        assert promo_r.status_code == 200, promo_r.text
+        promo_strat = promo_r.json()
+        assert promo_strat["active_version"] >= 2
+        assert promo_strat["enabled_paper"] is True
+        assert promo_strat["enabled_live"] is False
+
         # --- M7c: Empirical 6-factor contract-scoring weight calibration (§6)
         recent_base = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(
             hours=3

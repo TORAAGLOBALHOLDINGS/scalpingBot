@@ -104,3 +104,8 @@ Required columns: `occ_symbol`, `ts`, `bid`, `ask` (optional: `delta`, `gamma`, 
 To calibrate the 6-factor `ContractScoringWeights` against archived multi-strike chain snapshots in `options_market_quotes` using a chronological 70% Train / 30% Out-of-Sample split (with anti-lottery bounds `delta_suitability >= 10%` and `affordability <= 25%`):
 - Click **Calibrate on Historical Chains** on **Options Trading → Contract Analysis** (`POST /api/options/selection/weights/calibrate`).
 - Manual weight edits (`PUT /api/options/selection/weights`) automatically reset `empirically_validated` back to `false` to preserve provenance honesty.
+
+### D. Multi-Strategy Walk-Forward Tournament & Fee-Aware Optimizer (§5 & §9)
+To evaluate parameter + exit-rule candidates across all 4 canonical strategies (`vwap_breakout_retest`, `opening_range_breakout`, `momentum_pullback`, `trend_continuation`) using a chronological 70% Train / 30% Out-of-Sample purged split net of round-trip commissions and clearing fees:
+- Click **Run 4-Strategy Walk-Forward Tournament** on **Options Trading → Backtesting** (`POST /api/options/backtests/tournament`).
+- Promote a validated variant via **Promote to PAPER** (`POST /api/options/strategies/{id}/promote-paper`), which creates a new immutable `OptionsStrategyVersion` enabled in `PAPER` mode while keeping `enabled_live = false`.

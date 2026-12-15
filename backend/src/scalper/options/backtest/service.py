@@ -31,6 +31,10 @@ from scalper.options.backtest.importer import (
     import_historical_option_quotes,
     list_quote_archive_coverage,
 )
+from scalper.options.backtest.tournament import (
+    WalkForwardTournamentSummary,
+    run_walk_forward_tournament,
+)
 from scalper.options.domain.enums import OptionsStrategyKind
 from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
 from scalper.options.marketdata.quotes import (
@@ -47,6 +51,7 @@ from scalper.options.persistence.models import (
 )
 from scalper.options.services.config import OptionsConfigService, normalize_symbols
 from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
+from scalper.options.strategies.service import OptionsStrategyService
 
 
 class OptionsBacktestService:
@@ -327,6 +332,174 @@ class OptionsBacktestService:
         await self.db.refresh(run)
         await self.db.refresh(res)
         return run, res
+
+    async def run_tournament(
+        self,
+        user: User,
+        *,
+        strategy_kinds: list[OptionsStrategyKind] | None = None,
+        underlyings: list[str] | None = None,
+        start_date: date,
+        end_date: date,
+        min_dte: int | None = None,
+        max_dte: int | None = None,
+        starting_capital: Decimal | None = None,
+        max_premium_per_trade: Decimal | None = None,
+        slippage_bps: Decimal = Decimal("25"),
+        train_ratio: float = 0.70,
+        purge_bars: int = 2,
+        persist_winner_run: bool = True,
+        refresh_live_bars: bool = False,
+    ) -> tuple[
+        WalkForwardTournamentSummary,
+        dict[OptionsStrategyKind, uuid.UUID],
+        uuid.UUID | None,
+    ]:
+        if start_date > end_date:
+            raise AppError(422, "invalid_date_range", "start_date must be <= end_date.")
+
+        strat_svc = OptionsStrategyService(self.db, self.config, quote_cache=self.cache)
+        await strat_svc.ensure_builtin_strategies(user)
+        user_strats = list(
+            (
+                await self.db.execute(
+                    select(OptionsStrategy)
+                    .where(OptionsStrategy.user_id == user.id)
+                    .order_by(OptionsStrategy.created_at.asc())
+                )
+            ).scalars()
+        )
+        strategy_id_by_kind: dict[OptionsStrategyKind, uuid.UUID] = {}
+        for st in user_strats:
+            if st.strategy_kind not in strategy_id_by_kind:
+                strategy_id_by_kind[st.strategy_kind] = st.id
+
+        prof = await self.config.get_default_profile(user)
+        syms = normalize_symbols(underlyings or list(prof.allowed_underlyings)[:3])
+
+        if refresh_live_bars:
+            await self.market_risk.scan_watchlist(user, refresh_live=True, collect_timeout_s=2.0)
+
+        bars_map: dict[str, Sequence[UnderlyingBar]] = {}
+        for s in syms:
+            bars_map[s] = [
+                b for b in self.cache.get_bars(s, "5m") if start_date <= b.ts.date() <= end_date
+            ]
+
+        loaded, db_derived_bars = await self._load_historical_quotes(syms, start_date, end_date)
+        quotes_map: dict[str, Sequence[HistoricalOptionQuotePoint]] = {
+            k: v for k, v in loaded.items() if v
+        }
+        for s in syms:
+            if not bars_map.get(s) and db_derived_bars.get(s):
+                bars_map[s] = db_derived_bars[s]
+
+        cap = starting_capital if starting_capital is not None else prof.starting_capital
+        default_prem_cap = (
+            min(cap, prof.max_premium_per_trade)
+            if cap <= Decimal("200")
+            else min(cap, max(prof.max_premium_per_trade, cap * Decimal("0.25")))
+        )
+        max_prem = max_premium_per_trade if max_premium_per_trade is not None else default_prem_cap
+        eff_min_dte = min_dte if min_dte is not None else prof.min_dte
+        eff_max_dte = max_dte if max_dte is not None else prof.max_dte
+        if eff_min_dte > eff_max_dte:
+            raise AppError(422, "invalid_dte_range", "min_dte must be <= max_dte.")
+
+        base_spec = BacktestConfigSpec(
+            strategy_kind=OptionsStrategyKind.VWAP_BREAKOUT_RETEST,
+            min_dte=eff_min_dte,
+            max_dte=eff_max_dte,
+            starting_capital=cap,
+            max_premium_per_trade=max_prem,
+            commission_open=prof.commission_per_contract_open,
+            commission_close=prof.commission_per_contract_close,
+            fees_per_contract=prof.fees_per_contract,
+            slippage_bps=slippage_bps,
+            allow_overnight=prof.allow_overnight,
+            force_exit_time=prof.force_exit_time,
+            timezone=prof.timezone,
+        )
+
+        summary = run_walk_forward_tournament(
+            bars_map,
+            historical_quotes_by_symbol=quotes_map or None,
+            strategy_kinds=strategy_kinds,
+            base_spec=base_spec,
+            train_ratio=train_ratio,
+            purge_bars=purge_bars,
+        )
+
+        winner_run_id: uuid.UUID | None = None
+        if persist_winner_run and summary.entries:
+            top = summary.entries[0]
+            oos_s = top.oos_summary
+            now = datetime.now(UTC)
+            win_strat_id = strategy_id_by_kind.get(top.strategy_kind)
+            run = OptionsBacktestRun(
+                user_id=user.id,
+                strategy_id=win_strat_id,
+                strategy_version=1,
+                strategy_kind=top.strategy_kind,
+                underlyings=syms,
+                start_date=start_date,
+                end_date=end_date,
+                min_dte=eff_min_dte,
+                max_dte=eff_max_dte,
+                starting_capital=cap,
+                slippage_bps=slippage_bps,
+                data_quality=oos_s.data_quality,
+                is_approximation=top.is_approximation,
+                data_quality_notice=summary.data_quality_notice,
+                parameters={
+                    "tournament_variant": top.variant_label,
+                    "parameters": top.parameters,
+                    "exit_rules": top.exit_rules,
+                },
+                status="completed",
+                completed_at=now,
+            )
+            self.db.add(run)
+            await self.db.flush()
+            self.db.add(
+                OptionsBacktestResult(
+                    user_id=user.id,
+                    run_id=run.id,
+                    trades_count=oos_s.trades_count,
+                    win_rate=oos_s.win_rate,
+                    avg_return_pct=oos_s.avg_return_pct,
+                    avg_win=oos_s.avg_win,
+                    avg_loss=oos_s.avg_loss,
+                    profit_factor=oos_s.profit_factor,
+                    max_drawdown_pct=oos_s.max_drawdown_pct,
+                    expectancy=oos_s.expectancy,
+                    sharpe_ratio=oos_s.sharpe_ratio,
+                    total_fees=oos_s.total_fees,
+                    total_slippage=oos_s.total_slippage,
+                    net_pnl=oos_s.net_pnl,
+                    ending_equity=oos_s.ending_equity,
+                    equity_curve=oos_s.equity_curve,
+                    trades_ledger=oos_s.trades_ledger,
+                )
+            )
+            winner_run_id = run.id
+
+        record_audit(
+            self.db,
+            action="options.backtest.tournament",
+            user_id=user.id,
+            entity_type="options_backtest_run",
+            entity_id=winner_run_id,
+            details={
+                "underlyings": syms,
+                "candidates_evaluated": summary.candidates_evaluated,
+                "data_quality": summary.data_quality,
+                "is_approximation": summary.is_approximation,
+                "winner_variant": summary.entries[0].variant_label if summary.entries else None,
+            },
+        )
+        await self.db.commit()
+        return summary, strategy_id_by_kind, winner_run_id
 
     async def list_backtests(
         self, user: User, *, limit: int = 50
