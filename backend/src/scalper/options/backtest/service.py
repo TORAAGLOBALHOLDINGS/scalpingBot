@@ -37,6 +37,7 @@ from scalper.options.backtest.tournament import (
 )
 from scalper.options.domain.enums import OptionsStrategyKind
 from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
+from scalper.options.marketdata.bar_store import load_underlying_bars, merge_bar_series
 from scalper.options.marketdata.calendar import NY
 from scalper.options.marketdata.quotes import (
     OptionsQuoteCache,
@@ -261,11 +262,18 @@ class OptionsBacktestService:
         if override_bars is not None:
             bars_map = dict(override_bars)
         else:
+            persisted = await load_underlying_bars(
+                self.db,
+                syms,
+                timeframe="5m",
+                start_dt=datetime.combine(start_date, time.min, tzinfo=UTC),
+                end_dt=datetime.combine(end_date, time.max, tzinfo=UTC),
+            )
             for s in syms:
                 cached_bars = [
                     b for b in self.cache.get_bars(s, "5m") if start_date <= b.ts.date() <= end_date
                 ]
-                bars_map[s] = cached_bars
+                bars_map[s] = merge_bar_series(persisted.get(s, ()), cached_bars)
 
         quotes_map: dict[str, Sequence[HistoricalOptionQuotePoint]]
         db_derived_bars: dict[str, list[UnderlyingBar]] = {}
@@ -412,11 +420,19 @@ class OptionsBacktestService:
         if refresh_live_bars:
             await self.market_risk.scan_watchlist(user, refresh_live=True, collect_timeout_s=2.0)
 
+        persisted = await load_underlying_bars(
+            self.db,
+            syms,
+            timeframe="5m",
+            start_dt=datetime.combine(start_date, time.min, tzinfo=UTC),
+            end_dt=datetime.combine(end_date, time.max, tzinfo=UTC),
+        )
         bars_map: dict[str, Sequence[UnderlyingBar]] = {}
         for s in syms:
-            bars_map[s] = [
+            cached_bars = [
                 b for b in self.cache.get_bars(s, "5m") if start_date <= b.ts.date() <= end_date
             ]
+            bars_map[s] = merge_bar_series(persisted.get(s, ()), cached_bars)
 
         loaded, db_derived_bars = await self._load_historical_quotes(syms, start_date, end_date)
         quotes_map: dict[str, Sequence[HistoricalOptionQuotePoint]] = {

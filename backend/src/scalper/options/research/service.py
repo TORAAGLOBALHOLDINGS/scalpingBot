@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -16,6 +16,7 @@ from scalper.core.audit import record_audit
 from scalper.core.errors import AppError
 from scalper.db.models.identity import User
 from scalper.options.domain.enums import OptionsTradingMode
+from scalper.options.marketdata.bar_store import load_underlying_bars, merge_bar_series
 from scalper.options.marketdata.quotes import (
     OptionsQuoteCache,
     UnderlyingBar,
@@ -114,8 +115,14 @@ class OptionsResearchService:
         if override_bars is not None:
             bars_map = dict(override_bars)
         else:
+            persisted = await load_underlying_bars(
+                self.db,
+                syms,
+                timeframe="5m",
+                start_dt=datetime.now(UTC) - timedelta(days=21),
+            )
             for s in syms:
-                bars_map[s] = self.cache.get_bars(s, "5m")
+                bars_map[s] = merge_bar_series(persisted.get(s, ()), self.cache.get_bars(s, "5m"))
 
         x, y, used_feats = build_options_feature_dataset(
             bars_map,
@@ -394,10 +401,17 @@ class OptionsResearchService:
         if override_bars is not None:
             bars_map = dict(override_bars)
         else:
+            ref_now = now or datetime.now(UTC)
+            persisted = await load_underlying_bars(
+                self.db,
+                syms,
+                timeframe="5m",
+                start_dt=ref_now - timedelta(days=21),
+            )
             for s in syms:
-                bars = self.cache.get_bars(s, "5m")
-                if bars:
-                    bars_map[s] = bars
+                merged = merge_bar_series(persisted.get(s, ()), self.cache.get_bars(s, "5m"))
+                if merged:
+                    bars_map[s] = merged
 
         active_deps = list(
             (

@@ -110,17 +110,29 @@ def _score_affordability(
     pref_min: Decimal,
     pref_max: Decimal,
     max_debit: Decimal,
+    round_trip_fees: Decimal = ZERO,
 ) -> Decimal:
-    """Peak inside ``[pref_min, pref_max]`` — does NOT reward ultra-cheap penny contracts!"""
+    """Peak inside ``[pref_min, pref_max]`` and penalize round-trip fee drag (> 8% of debit)."""
     if debit <= ZERO or debit > max_debit:
         return ZERO
     if pref_min <= debit <= pref_max:
-        return ONE
-    if debit < pref_min and pref_min > ZERO:
+        base = ONE
+    elif debit < pref_min and pref_min > ZERO:
         # Penalize contracts far below preferred range (typically illiquid far-OTM contracts)
-        return Decimal("0.35") + Decimal("0.65") * _clamp01(debit / pref_min)
-    span = max(Decimal("0.01"), max_debit - pref_max)
-    return Decimal("0.40") + Decimal("0.60") * _clamp01(ONE - (debit - pref_max) / span)
+        base = Decimal("0.35") + Decimal("0.65") * _clamp01(debit / pref_min)
+    else:
+        span = max(Decimal("0.01"), max_debit - pref_max)
+        base = Decimal("0.40") + Decimal("0.60") * _clamp01(ONE - (debit - pref_max) / span)
+
+    if round_trip_fees > ZERO:
+        fee_ratio = round_trip_fees / debit
+        if fee_ratio > Decimal("0.08"):
+            fee_mult = max(
+                Decimal("0.15"),
+                _clamp01(ONE - (fee_ratio - Decimal("0.08")) * Decimal("2.2")),
+            )
+            return _clamp01(base * fee_mult)
+    return base
 
 
 def _score_iv_and_theta(
@@ -235,6 +247,12 @@ class OptionsContractSelector:
             else (underlying_scan.symbol if underlying_scan else "")
         )
 
+        round_trip_fees = (
+            limits.commission_per_contract_open
+            + limits.commission_per_contract_close
+            + (limits.fees_per_contract * Decimal(2))
+        )
+
         for leg in candidates:
             if desired_right is not None and leg.right is not desired_right:
                 rejection_counts["direction_mismatch"] = (
@@ -285,6 +303,7 @@ class OptionsContractSelector:
                     limits.preferred_premium_min,
                     limits.preferred_premium_max,
                     limits.max_premium_per_trade,
+                    round_trip_fees,
                 ),
                 "iv_suitability": _score_iv_and_theta(leg.implied_volatility, leg.theta, leg.ask),
             }

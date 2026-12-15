@@ -321,6 +321,29 @@ class OptionsMarketQuote(Base):
     source: Mapped[str] = mapped_column(String(16), nullable=False)
 
 
+class OptionsUnderlyingBar(Base):
+    """Time-series underlying OHLCV + VWAP bars (TimescaleDB hypertable when available)."""
+
+    __tablename__ = "options_underlying_bars"
+    __table_args__ = (
+        CheckConstraint(
+            "open > 0 AND high > 0 AND low > 0 AND close > 0 AND volume >= 0",
+            name="ohlcv_valid",
+        ),
+    )
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    timeframe: Mapped[str] = mapped_column(String(8), primary_key=True)
+    ts: Mapped[datetime] = mapped_column(primary_key=True)
+    open: Mapped[Decimal] = mapped_column(nullable=False)
+    high: Mapped[Decimal] = mapped_column(nullable=False)
+    low: Mapped[Decimal] = mapped_column(nullable=False)
+    close: Mapped[Decimal] = mapped_column(nullable=False)
+    volume: Mapped[Decimal] = mapped_column(nullable=False)
+    vwap: Mapped[Decimal | None]
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+
+
 # ------------------------------------------------------------- 0016: trading
 
 

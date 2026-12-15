@@ -39,6 +39,10 @@ from scalper.options.domain.enums import (
     OptionsPositionStatus,
     OptionsTradingMode,
 )
+from scalper.options.marketdata.bar_store import (
+    load_underlying_bars,
+    upsert_underlying_bars,
+)
 from scalper.options.marketdata.quotes import (
     OptionsQuoteCache,
     UnderlyingBar,
@@ -164,6 +168,10 @@ OPTIONS_POST_CLOSE_DIGESTS = Counter(
     "scalper_options_post_close_digests_total",
     "Automated 16:05 ET / 13:05 ET post-close RTH readiness & tournament digests",
     ["outcome"],
+)
+OPTIONS_UNDERLYING_BARS_ARCHIVED = Counter(
+    "scalper_options_underlying_bars_archived_total",
+    "Underlying 5m OHLCV+volume bars archived to options_underlying_bars",
 )
 
 
@@ -378,11 +386,30 @@ async def run_options_engine_cycle(
             server_live_enabled=settings.options_live_trading_enabled,
         )
         prof = await cfg.get_default_profile(user)
+        user_watchlist = await cfg.get_watchlist(user)
+        cold_syms = [s for s in user_watchlist if not cache.get_bars(s, "5m")]
+        if cold_syms:
+            persisted_bars = await load_underlying_bars(
+                db, cold_syms, timeframe="5m", start_dt=ts - timedelta(days=14)
+            )
+            for c_sym, c_list in persisted_bars.items():
+                if c_list:
+                    cache.put_bars(c_sym, "5m", c_list)
 
         # Refresh live DXLink scanner bars & archive ATM chain quotes during market open
         if session_state == "open" and refresh_live_quotes:
             if streamer is None or not streamer.is_streaming:
                 await mr.scan_watchlist(user, refresh_live=True, collect_timeout_s=1.8)
+            else:
+                live_bars_batch = [
+                    b for w_sym in user_watchlist for b in cache.get_bars(w_sym, "5m")[-24:]
+                ]
+                if live_bars_batch:
+                    archived_cnt = await upsert_underlying_bars(
+                        db, live_bars_batch, timeframe="5m", source="dxlink"
+                    )
+                    if archived_cnt > 0:
+                        OPTIONS_UNDERLYING_BARS_ARCHIVED.inc(archived_cnt)
             active_syms: list[str] = []
             for p_open in (
                 await db.execute(

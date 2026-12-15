@@ -33,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from scalper.core.db import dispose_engine, get_sessionmaker
 from scalper.core.errors import AppError
 from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
+from scalper.options.marketdata.bar_store import upsert_underlying_bars
 from scalper.options.marketdata.quotes import (
     OptionsQuoteCache,
     UnderlyingBar,
@@ -335,6 +336,16 @@ async def import_historical_option_quotes(
     if derive_underlying_bars and spot_points:
         cache = quote_cache or get_options_quote_cache()
         bars_derived = _derive_5m_bars_from_spot_points(spot_points, cache)
+        derived_rows = [b for root_sym in spot_points for b in cache.get_bars(root_sym, "5m")]
+        if derived_rows:
+            await upsert_underlying_bars(
+                db,
+                derived_rows,
+                timeframe="5m",
+                source=f"{clean_src[:11]}_spot",
+                overwrite_existing=False,
+            )
+            await db.commit()
 
     underlyings = sorted({c["underlying_symbol"] for c in contract_list})
     return HistoricalQuoteImportSummary(

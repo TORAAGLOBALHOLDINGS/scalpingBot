@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -89,6 +90,33 @@ def validate_profile_values(values: dict[str, Any]) -> None:
         raise AppError(422, "daily_loss_exceeds_capital", "max_daily_loss exceeds starting capital")
     if values["min_dte"] == 0 and not values["allow_0dte"]:
         raise AppError(422, "zero_dte_disabled", "min_dte = 0 requires allow_0dte = true")
+
+
+def build_risk_profile_debit_note(p: OptionsRiskProfile) -> str:
+    """Build operator-facing contract debit & proportional loss-cap coherence guidance."""
+    quoted = p.max_premium_per_trade / Decimal(100)
+    base_note = (
+        f"Premium limits are TOTAL debits per contract (quoted price x 100). "
+        f"${p.max_premium_per_trade:.2f} max debit = quoted premium <= ${quoted:.2f}."
+    )
+    rt_fees = (
+        Decimal(str(p.commission_per_contract_open))
+        + Decimal(str(p.commission_per_contract_close))
+        + (Decimal(str(p.fees_per_contract)) * Decimal(2))
+    )
+    eff_debit_at_30pct_stop = max(
+        Decimal(0), (Decimal(str(p.max_loss_per_trade)) - rt_fees) / Decimal("0.30")
+    )
+    if eff_debit_at_30pct_stop < Decimal(str(p.max_premium_per_trade)) * Decimal("0.50"):
+        eff_quoted = eff_debit_at_30pct_stop / Decimal(100)
+        return (
+            f"{base_note} Coherence Warning: max_loss_per_trade (${p.max_loss_per_trade:.2f}) "
+            f"with ${rt_fees:.2f} round-trip fees caps effective contract debit to "
+            f"~${eff_debit_at_30pct_stop:.2f} (quoted <= ${eff_quoted:.2f}) at a 30% stop — "
+            f"raise max_loss_per_trade proportionally if targeting ATM contracts up to "
+            f"${p.max_premium_per_trade:.2f}."
+        )
+    return base_note
 
 
 class OptionsConfigService:

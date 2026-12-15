@@ -162,7 +162,10 @@ from scalper.options.research.service import OptionsResearchService
 from scalper.options.risk.engine import OptionsRiskDecision
 from scalper.options.selection.selector import ContractScoringWeights
 from scalper.options.services.brokerage import OptionsBrokerageService
-from scalper.options.services.config import OptionsConfigService
+from scalper.options.services.config import (
+    OptionsConfigService,
+    build_risk_profile_debit_note,
+)
 from scalper.options.services.digest import (
     list_daily_digests,
     run_options_post_close_digest,
@@ -337,7 +340,6 @@ def _acct_out(acct: OptionsBrokerageAccount, key_hint: str | None) -> BrokerageA
 
 
 def _profile_out(p: OptionsRiskProfile) -> RiskProfileOut:
-    quoted = p.max_premium_per_trade / 100
     return RiskProfileOut(
         id=p.id,
         version=p.version,
@@ -371,10 +373,7 @@ def _profile_out(p: OptionsRiskProfile) -> RiskProfileOut:
         max_spread_pct=p.max_spread_pct,
         max_quote_age_seconds=p.max_quote_age_seconds,
         updated_at=p.updated_at,
-        max_debit_note=(
-            f"Premium limits are TOTAL debits per contract (quoted price x 100). "
-            f"${p.max_premium_per_trade:.2f} max debit = quoted premium <= ${quoted:.2f}."
-        ),
+        max_debit_note=build_risk_profile_debit_note(p),
     )
 
 

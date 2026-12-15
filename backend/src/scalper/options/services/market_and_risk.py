@@ -34,6 +34,10 @@ from scalper.options.domain.enums import (
     OptionsTradingMode,
 )
 from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
+from scalper.options.marketdata.bar_store import (
+    load_underlying_bars,
+    upsert_underlying_bars,
+)
 from scalper.options.marketdata.chains import (
     ChainFilterSpec,
     EnrichedOptionChain,
@@ -348,6 +352,18 @@ class OptionsMarketAndRiskService:
         )
 
         now_utc = datetime.now(UTC)
+        missing_bar_syms = [s for s in symbols if not self.cache.get_bars(s, "5m")]
+        if missing_bar_syms:
+            db_bars = await load_underlying_bars(
+                self.db,
+                missing_bar_syms,
+                timeframe="5m",
+                start_dt=now_utc - timedelta(days=14),
+            )
+            for s, s_bars in db_bars.items():
+                if s_bars:
+                    self.cache.put_bars(s, "5m", s_bars)
+
         bus_fresh = bool(
             bus_health
             and bus_health.get("streamer_up")
@@ -397,6 +413,17 @@ class OptionsMarketAndRiskService:
                 data_status = f"{acct.broker}_degraded_cached"
         elif acct is not None:
             data_status = "cached"
+
+        if acct is not None and refresh_live:
+            bars_to_archive = [b for sym in symbols for b in self.cache.get_bars(sym, "5m")[-96:]]
+            if bars_to_archive:
+                await upsert_underlying_bars(
+                    self.db,
+                    bars_to_archive,
+                    timeframe="5m",
+                    source=acct.broker,
+                )
+                await self.db.commit()
 
         rows = [
             compute_underlying_scan(
