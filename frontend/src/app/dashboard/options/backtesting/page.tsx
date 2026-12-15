@@ -1,13 +1,18 @@
 "use client";
 
-import { AlertTriangle, Download, Play } from "lucide-react";
+import { AlertTriangle, Database, Download, Play, Upload } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { ErrorBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiClientError, apiFetch } from "@/lib/api";
-import type { OptionsBacktestRun, OptionsStrategy } from "@/lib/options-types";
+import type {
+  OptionsBacktestRun,
+  OptionsHistoricalQuoteImportResult,
+  OptionsQuoteArchiveCoverage,
+  OptionsStrategy,
+} from "@/lib/options-types";
 
 function money(v: string | null | undefined): string {
   if (v === null || v === undefined) return "—";
@@ -28,18 +33,26 @@ export default function OptionsBacktestingPage() {
   const [capital, setCapital] = useState("1000");
   const [slippageBps, setSlippageBps] = useState("25");
   const [refreshBars, setRefreshBars] = useState(true);
+  const [coverage, setCoverage] = useState<OptionsQuoteArchiveCoverage[]>([]);
+  const [importFormat, setImportFormat] = useState<"csv" | "jsonl">("csv");
+  const [importPayload, setImportPayload] = useState("");
+  const [importResult, setImportResult] = useState<OptionsHistoricalQuoteImportResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [st, bt] = await Promise.all([
+      const [st, bt, cov] = await Promise.all([
         apiFetch<OptionsStrategy[]>("/api/options/strategies"),
         apiFetch<OptionsBacktestRun[]>("/api/options/backtests"),
+        apiFetch<OptionsQuoteArchiveCoverage[]>("/api/options/backtests/quote-coverage").catch(
+          () => []
+        ),
       ]);
       setStrategies(st);
       setRuns(bt);
+      setCoverage(cov);
       if (st.length > 0 && !strategyId) setStrategyId(st[0].id);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load options backtests.");
@@ -91,6 +104,49 @@ export default function OptionsBacktestingPage() {
     }
   };
 
+  const handleFilePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    setImportPayload(text);
+    if (file.name.toLowerCase().endsWith(".jsonl") || file.name.toLowerCase().endsWith(".ndjson")) {
+      setImportFormat("jsonl");
+    } else {
+      setImportFormat("csv");
+    }
+  };
+
+  const handleImportQuotes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importPayload.trim()) return;
+    setBusy(true);
+    setError(null);
+    setImportResult(null);
+    try {
+      const res = await apiFetch<OptionsHistoricalQuoteImportResult>(
+        "/api/options/backtests/import-quotes",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            format: importFormat,
+            payload: importPayload,
+            source: "ui_import",
+            derive_underlying_bars: true,
+          }),
+        }
+      );
+      setImportResult(res);
+      setImportPayload("");
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError ? err.message : "Historical option chain import failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div>
@@ -103,6 +159,90 @@ export default function OptionsBacktestingPage() {
       </div>
 
       <ErrorBanner message={error} />
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <Database className="h-4 w-4 text-emerald-400" />
+            Qualified Historical Option Chain Archive &amp; Importer
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs">
+          {coverage.length === 0 ? (
+            <p className="text-slate-400">
+              No archived option chain quotes in TimescaleDB yet. Import historical two-sided
+              bid/ask CSV or JSONL archives below (or let <code>options-engine</code> archive live
+              ATM quotes during regular trading hours) to unlock{" "}
+              <Badge variant="emerald">qualified_historical_chains</Badge> backtests.
+            </p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {coverage.map((c) => (
+                <div
+                  key={c.underlying_symbol}
+                  data-testid={`quote-coverage-${c.underlying_symbol}`}
+                  className="rounded border border-border bg-elevated/50 px-2.5 py-1.5 font-mono text-[11px]"
+                >
+                  <span className="font-semibold text-emerald-300">{c.underlying_symbol}</span>:{" "}
+                  {c.quote_rows} quotes · {c.distinct_contracts} contracts (
+                  {c.min_ts.slice(0, 10)} → {c.max_ts.slice(0, 10)})
+                </div>
+              ))}
+            </div>
+          )}
+
+          {importResult && (
+            <div
+              data-testid="options-quote-import-summary"
+              className="rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-emerald-100"
+            >
+              Imported <strong>{importResult.quotes_upserted}</strong> two-sided option quotes
+              across <strong>{importResult.contracts_upserted}</strong> contracts (
+              {importResult.underlyings.join(", ") || "—"}); derived{" "}
+              <strong>{importResult.bars_derived}</strong> 5m bars; skipped{" "}
+              <strong>{importResult.skipped_invalid_rows}</strong> invalid/crossed rows.
+            </div>
+          )}
+
+          <form onSubmit={handleImportQuotes} className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Import format"
+                value={importFormat}
+                onChange={(e) => setImportFormat(e.target.value as "csv" | "jsonl")}
+                className="rounded border border-border bg-elevated px-2 py-1"
+              >
+                <option value="csv">CSV (occ_symbol,ts,bid,ask,delta,iv,underlying_price)</option>
+                <option value="jsonl">JSONL (one quote JSON object per line)</option>
+              </select>
+              <input
+                type="file"
+                accept=".csv,.jsonl,.ndjson,.json"
+                onChange={(e) => void handleFilePick(e)}
+                className="text-[11px] text-slate-400"
+              />
+            </div>
+            <textarea
+              aria-label="Historical option quotes payload"
+              rows={3}
+              value={importPayload}
+              onChange={(e) => setImportPayload(e.target.value)}
+              placeholder="occ_symbol,ts,bid,ask,delta,implied_volatility,underlying_price&#10;F261231C00011000,2026-12-15T14:35:00Z,0.11,0.12,0.51,0.33,11.05"
+              className="w-full rounded border border-border bg-elevated p-2 font-mono text-[11px]"
+            />
+            <div className="flex justify-end">
+              <Button
+                type="submit"
+                size="sm"
+                variant="secondary"
+                disabled={busy || importPayload.trim().length < 10}
+              >
+                <Upload className="h-3.5 w-3.5" /> Import Historical Chain Quotes
+              </Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

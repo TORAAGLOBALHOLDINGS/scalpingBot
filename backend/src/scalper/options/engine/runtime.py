@@ -39,6 +39,7 @@ from scalper.options.persistence.models import (
     OptionsContract,
     OptionsMlModel,
     OptionsModelDeployment,
+    OptionsPerformanceSnapshot,
     OptionsPosition,
     OptionsSignal,
     OptionsStrategy,
@@ -48,6 +49,10 @@ from scalper.options.research.ml import predict_options_model_score
 from scalper.options.risk.exits import OpenOptionPositionView, evaluate_option_exit
 from scalper.options.services.brokerage import OptionsBrokerageService
 from scalper.options.services.config import OptionsConfigService
+from scalper.options.services.journal_and_analytics import (
+    OptionsJournalAndAnalyticsService,
+    should_run_post_market_rollup,
+)
 from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
 from scalper.options.services.overview import us_equity_options_session
 from scalper.options.strategies.implementations import evaluate_strategy_bars
@@ -326,6 +331,29 @@ async def run_options_engine_cycle(
                         reason=exit_sig.reason.value,
                         error=str(exc)[:160],
                     )
+
+        # 1b. Automated 16:05 ET (or 13:05 ET early-close) daily performance snapshot rollup
+        due_rollup, snap_date = should_run_post_market_rollup(ts)
+        if due_rollup:
+            already_rolled = (
+                await db.execute(
+                    select(OptionsPerformanceSnapshot.id).where(
+                        OptionsPerformanceSnapshot.user_id == user.id,
+                        OptionsPerformanceSnapshot.trading_mode == OptionsTradingMode.PAPER,
+                        OptionsPerformanceSnapshot.snapshot_date == snap_date,
+                    )
+                )
+            ).scalar_one_or_none()
+            if already_rolled is None:
+                analytics = OptionsJournalAndAnalyticsService(db)
+                await analytics.rollup_daily_performance_snapshot(
+                    user,
+                    prof,
+                    mode=OptionsTradingMode.PAPER,
+                    snapshot_date=snap_date,
+                    quote_cache=cache,
+                )
+                stats["snapshots_rolled_up"] = stats.get("snapshots_rolled_up", 0) + 1
 
         # 2. Automated PAPER strategy signal -> ML Scorer -> Selector -> 13-Check Risk -> Order
         if session_state != "open":

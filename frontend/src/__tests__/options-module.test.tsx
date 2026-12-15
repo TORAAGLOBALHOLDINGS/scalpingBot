@@ -4,11 +4,13 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import OptionsAccountConfigPage from "@/app/dashboard/options/account/page";
 import OptionsContractAnalysisPage from "@/app/dashboard/options/analysis/page";
+import OptionsBacktestingPage from "@/app/dashboard/options/backtesting/page";
 import OptionsBrokeragePage from "@/app/dashboard/options/brokerage/page";
 import OptionsChainExplorerPage from "@/app/dashboard/options/chain/page";
 import OptionsExecutionPage from "@/app/dashboard/options/execution/page";
 import OptionsOverviewPage from "@/app/dashboard/options/page";
 import OptionsPaperPage from "@/app/dashboard/options/paper/page";
+import OptionsPerformancePage from "@/app/dashboard/options/performance/page";
 import OptionsRiskManagementPage from "@/app/dashboard/options/risk/page";
 import OptionsScannerPage from "@/app/dashboard/options/scanner/page";
 import { DashboardShell } from "@/components/dashboard-shell";
@@ -939,5 +941,167 @@ describe("Options Trading Module UI & Strict Separation", () => {
     expect(tokenInput.value).toBe("");
     expect(capturedConnects[0]?.broker).toBe("tradier");
     expect(capturedConnects[0]?.refresh_token).toBe("");
+  });
+
+  it("imports historical option chain quotes in Backtesting UI and renders Fee-Drag & 16:05 ET snapshots in Performance UI", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/strategies")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "st-1",
+                name: "VWAP Breakout & Retest",
+                strategy_kind: "vwap_breakout_retest",
+                active_version: 1,
+                underlyings: ["F"],
+                enabled_paper: true,
+                enabled_live: false,
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/backtests")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/backtests/quote-coverage")) {
+          return new Response(
+            JSON.stringify([
+              {
+                underlying_symbol: "F",
+                distinct_contracts: 4,
+                quote_rows: 170,
+                min_ts: "2026-12-15T14:30:00Z",
+                max_ts: "2026-12-15T21:00:00Z",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/backtests/import-quotes") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              contracts_upserted: 2,
+              quotes_upserted: 48,
+              bars_derived: 12,
+              skipped_invalid_rows: 1,
+              underlyings: ["F"],
+              min_ts: "2026-12-15T14:30:00Z",
+              max_ts: "2026-12-15T15:30:00Z",
+              rejection_reasons: { crossed_bid_ask: 1 },
+            }),
+            { status: 201 }
+          );
+        }
+        if (url.includes("/api/options/performance/rollup") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              id: "snap-1",
+              trading_mode: "paper",
+              snapshot_date: "2026-12-15",
+              equity: "102.85",
+              cash_balance: "102.85",
+              realized_pnl_day: "2.85",
+              unrealized_pnl: "0",
+              fees_day: "1.15",
+              trades_count: 1,
+              win_rate: "100",
+              profit_factor: null,
+              max_drawdown_pct: "0",
+              created_at: "2026-12-15T21:05:00Z",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/options/performance")) {
+          return new Response(
+            JSON.stringify({
+              trading_mode: "paper",
+              starting_capital: "100",
+              current_equity: "102.85",
+              net_pnl: "2.85",
+              gross_pnl: "4.00",
+              total_fees: "1.15",
+              trades_count: 1,
+              win_rate: "100",
+              avg_return_pct: "25.56",
+              avg_win: "2.85",
+              avg_loss: null,
+              profit_factor: null,
+              expectancy: "2.85",
+              sharpe_ratio: null,
+              max_drawdown_pct: "0",
+              by_underlying: { F: { trades: 1, win_rate: "100.0", net_pnl: "2.85" } },
+              by_exit_reason: { profit_target: 1 },
+              equity_curve: [],
+              fee_drag: {
+                avg_fee_per_trade: "1.15",
+                fee_to_gross_win_pct: "28.75",
+                fee_pct_of_starting_capital: "1.15",
+                breakeven_win_rate_after_fees_pct: null,
+              },
+              by_strategy: [
+                {
+                  strategy_id: "st-1",
+                  strategy_name: "VWAP Breakout & Retest",
+                  trades: 1,
+                  win_rate: "100.0",
+                  gross_pnl: "4.00",
+                  total_fees: "1.15",
+                  net_pnl: "2.85",
+                  expectancy: "2.85",
+                  fee_drag_pct: "28.8",
+                },
+              ],
+              daily_snapshots: [
+                {
+                  id: "snap-1",
+                  trading_mode: "paper",
+                  snapshot_date: "2026-12-15",
+                  equity: "102.85",
+                  cash_balance: "102.85",
+                  realized_pnl_day: "2.85",
+                  unrealized_pnl: "0",
+                  fees_day: "1.15",
+                  trades_count: 1,
+                  win_rate: "100",
+                  profit_factor: null,
+                  max_drawdown_pct: "0",
+                  created_at: "2026-12-15T21:05:00Z",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const { unmount } = render(<OptionsBacktestingPage />);
+    await screen.findByTestId("quote-coverage-F");
+    const textarea = screen.getByLabelText("Historical option quotes payload");
+    await user.type(
+      textarea,
+      "occ_symbol,ts,bid,ask\nF261231C00011000,2026-12-15T14:35:00Z,0.11,0.12"
+    );
+    await user.click(screen.getByRole("button", { name: /Import Historical Chain Quotes/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-quote-import-summary")).toHaveTextContent("48");
+    });
+    unmount();
+
+    render(<OptionsPerformancePage />);
+    await screen.findByTestId("options-fee-drag-card");
+    expect(screen.getAllByText("28.8%").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("VWAP Breakout & Retest")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Snapshot Daily Rollup/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Rolled up PAPER performance snapshot/i)).toBeInTheDocument();
+    });
   });
 });

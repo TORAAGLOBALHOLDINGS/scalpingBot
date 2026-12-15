@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import uuid
+from collections import defaultdict
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -15,12 +16,20 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from scalper.core.audit import record_audit
 from scalper.core.errors import AppError
 from scalper.db.models.identity import User
 from scalper.options.backtest.engine import (
     BacktestConfigSpec,
     HistoricalOptionQuotePoint,
     run_options_backtest,
+)
+from scalper.options.backtest.importer import (
+    MAX_HTTP_IMPORT_BYTES,
+    HistoricalQuoteImportSummary,
+    QuoteArchiveCoverage,
+    import_historical_option_quotes,
+    list_quote_archive_coverage,
 )
 from scalper.options.domain.enums import OptionsStrategyKind
 from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
@@ -56,7 +65,10 @@ class OptionsBacktestService:
 
     async def _load_historical_quotes(
         self, symbols: list[str], start_date: date, end_date: date
-    ) -> dict[str, list[HistoricalOptionQuotePoint]]:
+    ) -> tuple[
+        dict[str, list[HistoricalOptionQuotePoint]],
+        dict[str, list[UnderlyingBar]],
+    ]:
         start_dt = datetime.combine(start_date, time.min, tzinfo=UTC)
         end_dt = datetime.combine(end_date, time.max, tzinfo=UTC)
         rows = list(
@@ -68,12 +80,15 @@ class OptionsBacktestService:
                         OptionsMarketQuote.ts <= end_dt,
                     )
                     .order_by(OptionsMarketQuote.ts.asc())
-                    .limit(20000)
+                    .limit(25000)
                 )
             ).scalars()
         )
         sym_set = {s.upper() for s in symbols}
         out: dict[str, list[HistoricalOptionQuotePoint]] = {s: [] for s in sym_set}
+        spot_buckets: dict[str, dict[datetime, list[Decimal]]] = {
+            s: defaultdict(list) for s in sym_set
+        }
         for r in rows:
             try:
                 occ = OccSymbol.parse(r.occ_symbol)
@@ -92,7 +107,70 @@ class OptionsBacktestService:
                         ask=r.ask,
                     )
                 )
-        return out
+                if r.underlying_price is not None and r.underlying_price > 0:
+                    b_ts = r.ts.replace(minute=(r.ts.minute // 5) * 5, second=0, microsecond=0)
+                    spot_buckets[occ.root][b_ts].append(r.underlying_price)
+
+        derived_bars: dict[str, list[UnderlyingBar]] = {}
+        for sym, bmap in spot_buckets.items():
+            if not bmap:
+                continue
+            derived_bars[sym] = [
+                UnderlyingBar(
+                    symbol=sym,
+                    ts=ts_k,
+                    open=pxs[0],
+                    high=max(pxs),
+                    low=min(pxs),
+                    close=pxs[-1],
+                    volume=Decimal("150000"),
+                    vwap=sum(pxs, Decimal(0)) / Decimal(len(pxs)),
+                )
+                for ts_k, pxs in sorted(bmap.items())
+            ]
+        return out, derived_bars
+
+    async def import_quotes(
+        self,
+        user: User,
+        *,
+        fmt: str,
+        payload: str,
+        source: str = "imported",
+        derive_underlying_bars: bool = True,
+    ) -> HistoricalQuoteImportSummary:
+        if len(payload.encode("utf-8")) > MAX_HTTP_IMPORT_BYTES:
+            raise AppError(
+                413,
+                "import_payload_too_large",
+                "Import payload exceeds 2 MB HTTP limit; use the CLI importer for larger files.",
+            )
+        summary = await import_historical_option_quotes(
+            self.db,
+            fmt=fmt,
+            payload=payload,
+            source=source,
+            derive_underlying_bars=derive_underlying_bars,
+            quote_cache=self.cache,
+        )
+        record_audit(
+            self.db,
+            action="options.backtest.import_quotes",
+            user_id=user.id,
+            entity_type="options_market_quotes",
+            details={
+                "format": fmt,
+                "contracts_upserted": summary.contracts_upserted,
+                "quotes_upserted": summary.quotes_upserted,
+                "skipped_invalid_rows": summary.skipped_invalid_rows,
+                "underlyings": summary.underlyings,
+            },
+        )
+        await self.db.commit()
+        return summary
+
+    async def list_quote_coverage(self) -> list[QuoteArchiveCoverage]:
+        return await list_quote_archive_coverage(self.db)
 
     async def create_and_run_backtest(
         self,
@@ -157,11 +235,17 @@ class OptionsBacktestService:
                 bars_map[s] = cached_bars
 
         quotes_map: dict[str, Sequence[HistoricalOptionQuotePoint]]
+        db_derived_bars: dict[str, list[UnderlyingBar]] = {}
         if override_quotes is not None:
             quotes_map = dict(override_quotes)
         else:
-            loaded = await self._load_historical_quotes(syms, start_date, end_date)
+            loaded, db_derived_bars = await self._load_historical_quotes(syms, start_date, end_date)
             quotes_map = {k: v for k, v in loaded.items() if v}
+
+        if override_bars is None:
+            for s in syms:
+                if not bars_map.get(s) and db_derived_bars.get(s):
+                    bars_map[s] = db_derived_bars[s]
 
         cap = starting_capital if starting_capital is not None else Decimal("1000")
         max_prem = (

@@ -56,8 +56,11 @@ from scalper.options.api.schemas import (
     EnrichedChainOut,
     EnrichedOptionLegOut,
     EnrichedStrikeRowOut,
+    FeeDragAttributionOut,
     GenAiQueryOut,
     GenAiQueryRequest,
+    HistoricalQuoteImportOut,
+    HistoricalQuoteImportRequest,
     JournalEntryCreateRequest,
     JournalEntryOut,
     KillSwitchOut,
@@ -86,8 +89,10 @@ from scalper.options.api.schemas import (
     OverviewOut,
     PaperAccountOut,
     PaperResetRequest,
+    PerformanceSnapshotOut,
     PositionCloseRequest,
     PositionDiscrepancyOut,
+    QuoteArchiveCoverageOut,
     RankedContractOut,
     ReconciliationReportOut,
     RiskCheckOut,
@@ -102,6 +107,7 @@ from scalper.options.api.schemas import (
     StrategyCloneRequest,
     StrategyCreateRequest,
     StrategyMetricsOut,
+    StrategyPerformanceAttributionOut,
     StrategyToggleRequest,
     StrategyUpdateRequest,
     SupportedBrokerOut,
@@ -130,6 +136,7 @@ from scalper.options.persistence.models import (
     OptionsMlExperiment,
     OptionsMlModel,
     OptionsOrder,
+    OptionsPerformanceSnapshot,
     OptionsPosition,
     OptionsRiskProfile,
 )
@@ -1667,6 +1674,55 @@ async def list_options_backtests(
     return [_backtest_out(run, res, include_ledger=False) for run, res in rows]
 
 
+@router.get("/backtests/quote-coverage", response_model=list[QuoteArchiveCoverageOut])
+async def get_options_backtest_quote_coverage(
+    _user: VerifiedUser,
+    svc: BacktestSvc,
+) -> list[QuoteArchiveCoverageOut]:
+    rows = await svc.list_quote_coverage()
+    return [
+        QuoteArchiveCoverageOut(
+            underlying_symbol=r.underlying_symbol,
+            distinct_contracts=r.distinct_contracts,
+            quote_rows=r.quote_rows,
+            min_ts=r.min_ts,
+            max_ts=r.max_ts,
+        )
+        for r in rows
+    ]
+
+
+@router.post(
+    "/backtests/import-quotes",
+    response_model=HistoricalQuoteImportOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_options_backtest_quotes(
+    body: HistoricalQuoteImportRequest,
+    user: VerifiedUser,
+    svc: BacktestSvc,
+    limiter: Limiter,
+) -> HistoricalQuoteImportOut:
+    await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
+    summary = await svc.import_quotes(
+        user,
+        fmt=body.format,
+        payload=body.payload,
+        source=body.source,
+        derive_underlying_bars=body.derive_underlying_bars,
+    )
+    return HistoricalQuoteImportOut(
+        contracts_upserted=summary.contracts_upserted,
+        quotes_upserted=summary.quotes_upserted,
+        bars_derived=summary.bars_derived,
+        skipped_invalid_rows=summary.skipped_invalid_rows,
+        underlyings=summary.underlyings,
+        min_ts=summary.min_ts,
+        max_ts=summary.max_ts,
+        rejection_reasons=summary.rejection_reasons,
+    )
+
+
 @router.get("/backtests/{run_id}", response_model=BacktestRunOut)
 async def get_options_backtest(
     run_id: uuid.UUID, user: VerifiedUser, svc: BacktestSvc
@@ -1761,6 +1817,24 @@ async def delete_options_journal_entry(
     await svc.delete_journal_entry(user, entry_id)
 
 
+def _perf_snapshot_out(s: OptionsPerformanceSnapshot) -> PerformanceSnapshotOut:
+    return PerformanceSnapshotOut(
+        id=s.id,
+        trading_mode=s.trading_mode,
+        snapshot_date=s.snapshot_date,
+        equity=s.equity,
+        cash_balance=s.cash_balance,
+        realized_pnl_day=s.realized_pnl_day,
+        unrealized_pnl=s.unrealized_pnl,
+        fees_day=s.fees_day,
+        trades_count=s.trades_count,
+        win_rate=s.win_rate,
+        profit_factor=s.profit_factor,
+        max_drawdown_pct=s.max_drawdown_pct,
+        created_at=s.created_at,
+    )
+
+
 @router.get("/performance", response_model=OptionsPerformanceOut)
 async def get_options_performance(
     user: VerifiedUser,
@@ -1789,7 +1863,32 @@ async def get_options_performance(
         by_underlying=rep.by_underlying,
         by_exit_reason=rep.by_exit_reason,
         equity_curve=rep.equity_curve,
+        fee_drag=FeeDragAttributionOut(
+            avg_fee_per_trade=rep.fee_drag.avg_fee_per_trade,
+            fee_to_gross_win_pct=rep.fee_drag.fee_to_gross_win_pct,
+            fee_pct_of_starting_capital=rep.fee_drag.fee_pct_of_starting_capital,
+            breakeven_win_rate_after_fees_pct=rep.fee_drag.breakeven_win_rate_after_fees_pct,
+        ),
+        by_strategy=[StrategyPerformanceAttributionOut(**row) for row in rep.by_strategy],
+        daily_snapshots=[_perf_snapshot_out(s) for s in rep.daily_snapshots],
     )
+
+
+@router.post("/performance/rollup", response_model=PerformanceSnapshotOut)
+async def rollup_options_performance_snapshot(
+    user: VerifiedUser,
+    cfg: Config,
+    svc: JournalSvc,
+    limiter: Limiter,
+    mode: Annotated[OptionsTradingMode, Query()] = OptionsTradingMode.PAPER,
+    snapshot_date: Annotated[date | None, Query()] = None,
+) -> PerformanceSnapshotOut:
+    await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
+    prof = await cfg.get_default_profile(user)
+    snap = await svc.rollup_daily_performance_snapshot(
+        user, prof, mode=mode, snapshot_date=snapshot_date
+    )
+    return _perf_snapshot_out(snap)
 
 
 # --------------------------------------------------- M8 AI/ML Research & Grounded GenAI

@@ -80,3 +80,20 @@ docker compose stop options-engine
 # 2. Downgrade Options migrations back to 0013 (pre-Options head)
 docker compose run --rm migrate alembic downgrade 0013
 ```
+
+---
+
+## 6. Historical Options Chain Backfills & Daily 16:05 ET Performance Rollup
+
+### A. Bulk Historical Chain Importer (`qualified_historical_chains` Backtests)
+To import multi-day historical two-sided option quote/Greek archives (CSV, JSONL, or JSON) larger than the 2 MB UI limit:
+
+```bash
+podman exec -i scalper-api-1 /app/.venv/bin/python -m scalper.options.backtest.importer \
+  --file /tmp/opra_quotes.csv --format csv --source opra_csv
+```
+
+Required columns: `occ_symbol`, `ts`, `bid`, `ask` (optional: `delta`, `gamma`, `theta`, `vega`, `implied_volatility`, `volume`, `open_interest`, `underlying_price`). Crossed (`ask < bid`) or `last`-only rows are automatically rejected.
+
+### B. Automated Post-Market Performance Rollup
+`options-engine` automatically persists an idempotent daily `options_performance_snapshots` record 5 minutes after market close (`16:05 ET` regular session, or `13:05 ET` on NYSE/OPRA early-close sessions). Snapshots can also be triggered on demand from **Options Trading → Performance Analytics** (`POST /api/options/performance/rollup`).

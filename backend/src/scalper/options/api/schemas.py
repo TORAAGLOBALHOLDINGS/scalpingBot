@@ -965,6 +965,71 @@ class JournalEntryOut(BaseModel):
     updated_at: datetime
 
 
+class HistoricalQuoteImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["csv", "jsonl", "json"] = "csv"
+    payload: Annotated[str, StringConstraints(min_length=10, max_length=2_100_000)]
+    source: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=16)
+    ] = "imported"
+    derive_underlying_bars: bool = True
+
+
+class HistoricalQuoteImportOut(BaseModel):
+    contracts_upserted: int
+    quotes_upserted: int
+    bars_derived: int
+    skipped_invalid_rows: int
+    underlyings: list[str]
+    min_ts: datetime | None
+    max_ts: datetime | None
+    rejection_reasons: dict[str, int]
+
+
+class QuoteArchiveCoverageOut(BaseModel):
+    underlying_symbol: str
+    distinct_contracts: int
+    quote_rows: int
+    min_ts: datetime
+    max_ts: datetime
+
+
+class FeeDragAttributionOut(BaseModel):
+    avg_fee_per_trade: DecimalStr
+    fee_to_gross_win_pct: DecimalStr | None
+    fee_pct_of_starting_capital: DecimalStr
+    breakeven_win_rate_after_fees_pct: DecimalStr | None
+
+
+class StrategyPerformanceAttributionOut(BaseModel):
+    strategy_id: str | None
+    strategy_name: str
+    trades: int
+    win_rate: str
+    gross_pnl: str
+    total_fees: str
+    net_pnl: str
+    expectancy: str
+    fee_drag_pct: str | None
+
+
+class PerformanceSnapshotOut(BaseModel):
+    id: uuid.UUID
+    trading_mode: OptionsTradingMode
+    snapshot_date: date
+    equity: DecimalStr
+    cash_balance: DecimalStr
+    realized_pnl_day: DecimalStr
+    unrealized_pnl: DecimalStr
+    fees_day: DecimalStr
+    trades_count: int
+    win_rate: DecimalStr | None
+    profit_factor: DecimalStr | None
+    max_drawdown_pct: DecimalStr
+    created_at: datetime
+
+
 class OptionsPerformanceOut(BaseModel):
     trading_mode: OptionsTradingMode
     starting_capital: DecimalStr
@@ -984,6 +1049,9 @@ class OptionsPerformanceOut(BaseModel):
     by_underlying: dict[str, dict[str, Any]]
     by_exit_reason: dict[str, int]
     equity_curve: list[dict[str, str]]
+    fee_drag: FeeDragAttributionOut
+    by_strategy: list[StrategyPerformanceAttributionOut] = Field(default_factory=list)
+    daily_snapshots: list[PerformanceSnapshotOut] = Field(default_factory=list)
 
 
 # --------------------------------------------------- M8 AI/ML Research & Grounded GenAI

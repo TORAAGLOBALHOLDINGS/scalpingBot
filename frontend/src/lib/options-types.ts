@@ -594,6 +594,60 @@ export interface OptionsJournalEntry {
   updated_at: string;
 }
 
+export interface OptionsHistoricalQuoteImportResult {
+  contracts_upserted: number;
+  quotes_upserted: number;
+  bars_derived: number;
+  skipped_invalid_rows: number;
+  underlyings: string[];
+  min_ts: string | null;
+  max_ts: string | null;
+  rejection_reasons: Record<string, number>;
+}
+
+export interface OptionsQuoteArchiveCoverage {
+  underlying_symbol: string;
+  distinct_contracts: number;
+  quote_rows: number;
+  min_ts: string;
+  max_ts: string;
+}
+
+export interface OptionsFeeDragAttribution {
+  avg_fee_per_trade: string;
+  fee_to_gross_win_pct: string | null;
+  fee_pct_of_starting_capital: string;
+  breakeven_win_rate_after_fees_pct: string | null;
+}
+
+export interface OptionsStrategyPerformanceAttribution {
+  strategy_id: string | null;
+  strategy_name: string;
+  trades: number;
+  win_rate: string;
+  gross_pnl: string;
+  total_fees: string;
+  net_pnl: string;
+  expectancy: string;
+  fee_drag_pct: string | null;
+}
+
+export interface OptionsPerformanceSnapshot {
+  id: string;
+  trading_mode: OptionsTradingMode;
+  snapshot_date: string;
+  equity: string;
+  cash_balance: string;
+  realized_pnl_day: string;
+  unrealized_pnl: string;
+  fees_day: string;
+  trades_count: number;
+  win_rate: string | null;
+  profit_factor: string | null;
+  max_drawdown_pct: string;
+  created_at: string;
+}
+
 export interface OptionsPerformanceReport {
   trading_mode: OptionsTradingMode;
   starting_capital: string;
@@ -610,9 +664,15 @@ export interface OptionsPerformanceReport {
   expectancy: string | null;
   sharpe_ratio: string | null;
   max_drawdown_pct: string;
-  by_underlying: Record<string, { trades: number; win_rate: string; net_pnl: string }>;
+  by_underlying: Record<
+    string,
+    { trades: number; win_rate: string; gross_pnl?: string; fees?: string; net_pnl: string }
+  >;
   by_exit_reason: Record<string, number>;
   equity_curve: Array<{ ts: string; equity: string }>;
+  fee_drag?: OptionsFeeDragAttribution;
+  by_strategy?: OptionsStrategyPerformanceAttribution[];
+  daily_snapshots?: OptionsPerformanceSnapshot[];
 }
 
 export interface OptionsMlExperiment {

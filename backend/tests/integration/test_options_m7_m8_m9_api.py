@@ -84,7 +84,60 @@ async def test_m7_m8_m9_backtest_journal_performance_ml_genai_and_live_gate(
         assert csv_exp.status_code == 200
         assert "IS_APPROXIMATION=True" in csv_exp.text
 
-        # --- M7: Trade Journal & Performance Analytics
+        # --- M7b: Import historical two-sided option chain quotes -> QUALIFIED backtest!
+        start_5m = datetime(2026, 12, 15, 9, 30, tzinfo=NY).astimezone(UTC)
+        csv_lines = ["occ_symbol,ts,bid,ask,delta,implied_volatility,underlying_price"]
+        for i in range(85):
+            bar_ts = (start_5m + timedelta(minutes=5 * i)).isoformat()
+            bid_px = Decimal("0.10") + Decimal(i % 8) * Decimal("0.01")
+            ask_px = bid_px + Decimal("0.01")
+            spot_px = Decimal("11.20") + Decimal(i) * Decimal("0.015")
+            csv_lines.append(f"F261231C00011000,{bar_ts},{bid_px},{ask_px},0.52,0.34,{spot_px}")
+            csv_lines.append(f"F261231P00011000,{bar_ts},{bid_px},{ask_px},-0.48,0.34,{spot_px}")
+        # Also include 1 crossed row and 1 zero-bid row to verify strict rejection
+        csv_lines.append("F261231C00011000,2026-12-15T18:00:00Z,0.16,0.12,0.50,0.34,11.50")
+        csv_lines.append("F261231C00011000,2026-12-15T18:05:00Z,0.00,0.12,0.50,0.34,11.50")
+
+        imp_r = await api.client.post(
+            "/api/options/backtests/import-quotes",
+            json={
+                "format": "csv",
+                "payload": "\n".join(csv_lines),
+                "source": "opra_csv",
+                "derive_underlying_bars": True,
+            },
+        )
+        assert imp_r.status_code == 201, imp_r.text
+        imp = imp_r.json()
+        assert imp["contracts_upserted"] == 2
+        assert imp["quotes_upserted"] == 170
+        assert imp["skipped_invalid_rows"] == 2
+        assert imp["rejection_reasons"]["crossed_bid_ask"] == 1
+        assert imp["rejection_reasons"]["missing_or_nonpositive_bid_ask"] == 1
+
+        cov_r = await api.client.get("/api/options/backtests/quote-coverage")
+        assert cov_r.status_code == 200
+        assert any(c["underlying_symbol"] == "F" and c["quote_rows"] >= 170 for c in cov_r.json())
+
+        # Run backtest over the qualified chain archive -> is_approximation MUST be False!
+        bt_qual_r = await api.client.post(
+            "/api/options/backtests",
+            json={
+                "strategy_id": strats[0]["id"],
+                "underlyings": ["F"],
+                "start_date": "2026-12-15",
+                "end_date": "2026-12-15",
+                "starting_capital": "1000",
+                "slippage_bps": "25",
+                "refresh_live_bars": False,
+            },
+        )
+        assert bt_qual_r.status_code == 201, bt_qual_r.text
+        bt_qual = bt_qual_r.json()
+        assert bt_qual["is_approximation"] is False
+        assert bt_qual["data_quality"] == "qualified_historical_chains"
+
+        # --- M7: Trade Journal, Fee-Drag Attribution & 16:05 ET Post-Market Performance Rollup
         j_create = await api.client.post(
             "/api/options/journal",
             json={
@@ -102,9 +155,59 @@ async def test_m7_m8_m9_backtest_journal_performance_ml_genai_and_live_gate(
         assert len(j_list) == 1
         assert j_list[0]["rating"] == 5
 
+        import uuid as _uuid
+        from datetime import date as _date
+
+        from sqlalchemy import select as _select
+
+        from scalper.db.models.identity import User
+        from scalper.options.domain.enums import OptionRight, OptionsTradingMode
+        from scalper.options.persistence.models import OptionsTrade
+
+        me_id = _uuid.UUID((await api.client.get("/api/users/me")).json()["id"])
+        user_obj = (await api.session.execute(_select(User).where(User.id == me_id))).scalar_one()
+        api.session.add(
+            OptionsTrade(
+                user_id=user_obj.id,
+                trading_mode=OptionsTradingMode.PAPER,
+                strategy_id=_uuid.UUID(strats[0]["id"]),
+                occ_symbol="F     261231C00011000",
+                underlying_symbol="F",
+                option_right=OptionRight.CALL,
+                strike=Decimal("11"),
+                expiration_date=_date(2026, 12, 31),
+                multiplier=100,
+                quantity=1,
+                entry_price=Decimal("0.10"),
+                exit_price=Decimal("0.14"),
+                gross_pnl=Decimal("4.00"),
+                total_fees=Decimal("1.15"),
+                net_pnl=Decimal("2.85"),
+                return_pct=Decimal("25.56"),
+                opened_at=datetime(2026, 12, 15, 15, 0, tzinfo=UTC),
+                closed_at=datetime(2026, 12, 15, 16, 0, tzinfo=UTC),
+                exit_reason="profit_target",
+            )
+        )
+        await api.session.flush()
+
+        rollup_r = await api.client.post(
+            "/api/options/performance/rollup?mode=paper&snapshot_date=2026-12-15"
+        )
+        assert rollup_r.status_code == 200, rollup_r.text
+        assert rollup_r.json()["snapshot_date"] == "2026-12-15"
+        assert Decimal(rollup_r.json()["realized_pnl_day"]) == Decimal("2.85")
+        assert Decimal(rollup_r.json()["fees_day"]) == Decimal("1.15")
+
         perf = await api.client.get("/api/options/performance?mode=paper")
         assert perf.status_code == 200
-        assert perf.json()["trading_mode"] == "paper"
+        pjson = perf.json()
+        assert pjson["trading_mode"] == "paper"
+        assert Decimal(pjson["fee_drag"]["avg_fee_per_trade"]) == Decimal("1.15")
+        assert Decimal(pjson["fee_drag"]["fee_to_gross_win_pct"]) == Decimal("28.75")
+        assert len(pjson["by_strategy"]) == 1
+        assert pjson["by_strategy"][0]["expectancy"] == "2.85"
+        assert len(pjson["daily_snapshots"]) == 1
 
         # --- M8: Purged Walk-Forward ML Experiment, Model Registry, Paper Deploy, Live Gate & GenAI
         exp_r = await api.client.post(
