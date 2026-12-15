@@ -199,7 +199,7 @@ async def _sync_streamer_subscriptions_for_user(
             if ct.underlying_symbol.upper() not in underlyings:
                 underlyings.append(ct.underlying_symbol.upper())
 
-    from_ms = int((now - timedelta(hours=36)).timestamp() * 1000)
+    from_ms = int((now - timedelta(days=5)).timestamp() * 1000)
     candles = [(sym, "5m", from_ms) for sym in underlyings]
     streamer.set_subscriptions(
         underlying_symbols=underlyings,
@@ -377,7 +377,15 @@ async def run_options_engine_cycle(
                     s = str(raw_s).upper()
                     if s not in active_syms:
                         active_syms.append(s)
-            for sym in active_syms[:3]:
+            if active_syms:
+                batch_sz = min(4, len(active_syms))
+                offset = (int(ts.timestamp()) // 15) % len(active_syms)
+                rotated_syms = [
+                    active_syms[(offset + idx) % len(active_syms)] for idx in range(batch_sz)
+                ]
+            else:
+                rotated_syms = []
+            for sym in rotated_syms:
                 try:
                     await mr.explore_chain(user, sym, refresh_live=True, collect_timeout_s=1.4)
                 except Exception as exc:
@@ -628,15 +636,15 @@ async def run_options_engine_cycle(
                             stats["ml_vetoed"] += 1
                             continue
                         if ml_score is not None:
-                            ml_q = Decimal(str(round(ml_score * 100.0, 2)))
+                            ml_q = Decimal(str(round(ml_score, 4)))
                             effective_quality = min(
-                                Decimal("100"),
+                                Decimal("1"),
                                 max(
                                     Decimal("0"),
                                     (
                                         Decimal("0.65") * cand.signal_quality
                                         + Decimal("0.35") * ml_q
-                                    ).quantize(Decimal("0.01")),
+                                    ).quantize(Decimal("0.0001")),
                                 ),
                             )
 
@@ -648,10 +656,9 @@ async def run_options_engine_cycle(
                         desired_right=cand.direction,
                         signal_quality=effective_quality,
                         planned_stop_loss_pct=sl_pct,
-                        refresh_live=(
-                            refresh_live_quotes and (streamer is None or not streamer.is_streaming)
-                        ),
+                        refresh_live=refresh_live_quotes,
                         top_n=3,
+                        now=ts,
                     )
                 except AppError as exc:
                     db.add(
@@ -684,6 +691,13 @@ async def run_options_engine_cycle(
                     ).inc()
                     continue
                 if not rank_rep.ranked:
+                    top_rejections = dict(
+                        sorted(
+                            rank_rep.rejection_counts.items(),
+                            key=lambda kv: kv[1],
+                            reverse=True,
+                        )[:6]
+                    )
                     db.add(
                         OptionsSignal(
                             user_id=user.id,
@@ -696,6 +710,8 @@ async def run_options_engine_cycle(
                             rationale={
                                 **cand.rationale,
                                 "outcome": "no_eligible_contract",
+                                "contracts_evaluated": rank_rep.evaluated_count,
+                                "rejection_counts": top_rejections,
                                 "ml_status": ml_status,
                                 "ml_fallback_reasons": ml_fallback_reasons,
                                 "raw_signal_quality": str(cand.signal_quality),

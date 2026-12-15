@@ -23,6 +23,7 @@ import numpy as np
 from scalper.options.marketdata.quotes import UnderlyingBar
 from scalper.options.research.ml import (
     AVAILABLE_OPTIONS_FEATURES,
+    _filter_rth_bars_if_sufficient,
     build_options_feature_dataset,
     predict_options_model_score,
 )
@@ -38,6 +39,10 @@ DEFAULT_MAX_BRIER_SCORE = 0.28
 DEFAULT_MAX_BRIER_DEGRADATION = 0.06
 MIN_DRIFT_SAMPLES = 15
 MIN_BRIER_SAMPLES = 8
+# Deterministic wall-clock time-of-day covariate: reported in `feature_psi` for observability
+# but excluded from `max_feature_psi` breach triggers because a rolling intraday window
+# naturally covers only the current session slice (e.g. morning vs afternoon).
+DIURNAL_CLOCK_FEATURES: frozenset[str] = frozenset({"intraday_minute_norm"})
 
 MlHealthStatus = Literal["healthy", "warning", "fallback_rules_only", "insufficient_data"]
 
@@ -296,18 +301,34 @@ def evaluate_options_model_health(
                     reasons=(f"inference_probe_failed:{sym}",),
                 )
 
-    x_all, y_all, used_feats = build_options_feature_dataset(
-        dict(bars_by_symbol),
+    # Slice each symbol proportionally before building `x_eval` so multi-symbol models compare
+    # a balanced cross-symbol recent window rather than only the last alphabetical symbol's tail.
+    # Evaluate a full RTH session (~78 5m bars) per symbol by default so intraday U-shaped
+    # volatility (high 09:30-10:30 ET open vs quiet 12:00-13:30 ET midday) does not trigger
+    # false lunch-hour `atr_pct` drift halts, while still detecting genuine regime shifts.
+    rth_by_sym: dict[str, list[UnderlyingBar]] = {
+        s: _filter_rth_bars_if_sufficient(
+            sorted(b, key=lambda bar: bar.ts),
+            min_required=25 + horizon_bars,
+        )
+        for s, b in sorted(bars_by_symbol.items())
+    }
+    non_empty_syms = [s for s, b in rth_by_sym.items() if len(b) >= 25 + horizon_bars]
+    if non_empty_syms and max_window_samples > 0:
+        per_sym_samples = max(78, math.ceil(max_window_samples / len(non_empty_syms)))
+        per_sym_bar_cap = per_sym_samples + 21 + horizon_bars
+        sliced_bars: dict[str, Sequence[UnderlyingBar]] = {
+            s: b[-per_sym_bar_cap:] for s, b in rth_by_sym.items()
+        }
+    else:
+        sliced_bars = dict(rth_by_sym)
+
+    x_eval, y_eval, used_feats = build_options_feature_dataset(
+        sliced_bars,
         feats,
         task_type=task_type,
         horizon_bars=horizon_bars,
     )
-    if len(x_all) > max_window_samples:
-        x_eval = x_all[-max_window_samples:]
-        y_eval = y_all[-max_window_samples:]
-    else:
-        x_eval = x_all
-        y_eval = y_all
 
     n_eval = len(x_eval)
     valid_outcomes = [
@@ -355,7 +376,7 @@ def evaluate_options_model_health(
             f_cuts, f_probs = f_spec
             psi_v = compute_psi_from_quantiles(x_eval[:, col_idx], f_cuts, f_probs)
             feature_psi[fname] = round(psi_v, 4)
-            if psi_v > max_feature_psi_threshold:
+            if fname not in DIURNAL_CLOCK_FEATURES and psi_v > max_feature_psi_threshold:
                 drifted.append(fname)
         probs = _predict_matrix_probabilities(artifact_json, x_eval, used_feats)
         p_cuts, p_probs = ref_p_quants
@@ -364,7 +385,8 @@ def evaluate_options_model_health(
         probs = np.empty((0,), dtype=np.float64)
         pred_psi = 0.0
 
-    max_f_psi = max(feature_psi.values(), default=0.0)
+    stationary_psis = [v for k, v in feature_psi.items() if k not in DIURNAL_CLOCK_FEATURES]
+    max_f_psi = max(stationary_psis, default=0.0)
 
     # Realized Brier: prefer actual resolved signal/trade outcomes when >= MIN_BRIER_SAMPLES exist;
     # otherwise evaluate causal forward bar labels from the live intraday window.

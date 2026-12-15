@@ -15,6 +15,7 @@ import OptionsPerformancePage from "@/app/dashboard/options/performance/page";
 import OptionsResearchPage from "@/app/dashboard/options/research/page";
 import OptionsRiskManagementPage from "@/app/dashboard/options/risk/page";
 import OptionsScannerPage from "@/app/dashboard/options/scanner/page";
+import OptionsStrategiesPage from "@/app/dashboard/options/strategies/page";
 import { DashboardShell } from "@/components/dashboard-shell";
 
 vi.mock("next/navigation", () => ({
@@ -1574,5 +1575,65 @@ describe("Options Trading Module UI & Strict Separation", () => {
     await waitFor(() => {
       expect(refreshCalled).toBe(true);
     });
+  });
+
+  it("renders Signal-to-Order Execution Funnel & Rejection Attribution on Options Strategies UI", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/strategies")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.includes("/api/options/signals/diagnostics")) {
+          return new Response(
+            JSON.stringify({
+              evaluated_signals: 42,
+              outcomes: {
+                no_eligible_contract: 38,
+                paper_order_submitted: 2,
+                ml_vetoed: 1,
+                risk_rejected: 1,
+              },
+              ml_statuses: { fallback_rules_only: 14, active: 28 },
+              top_rejection_reasons: { max_loss_per_trade: 24, quote_freshness: 9 },
+              by_underlying: { SLV: { paper_order_submitted: 2 } },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/options/signals")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "sig-opt-1",
+                strategy_id: "st-1",
+                strategy_version: 1,
+                underlying_symbol: "SLV",
+                direction: "call",
+                occ_symbol: null,
+                signal_quality: "0.82",
+                underlying_price: "45.90",
+                rationale: {
+                  outcome: "no_eligible_contract",
+                  ml_status: "fallback_rules_only",
+                  rejection_counts: { max_loss_per_trade: 8 },
+                },
+                created_at: "2026-12-15T16:30:00Z",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsStrategiesPage />);
+    const funnel = await screen.findByTestId("options-signal-funnel-card");
+    expect(funnel).toHaveTextContent("Last 42 Signals");
+    expect(funnel).toHaveTextContent("max_loss_per_trade: 24");
+    expect(screen.getByText(/Quality: 82%/i)).toBeInTheDocument();
+    expect(screen.getByText(/\[max_loss_per_trade\(8\)\]/i)).toBeInTheDocument();
   });
 });

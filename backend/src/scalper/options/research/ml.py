@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
@@ -167,9 +168,31 @@ def _feature_map_at_index(
     }
 
 
+_NY_TZ = ZoneInfo("America/New_York")
+
+
+def _filter_rth_bars_if_sufficient(
+    ordered: list[UnderlyingBar], *, min_required: int
+) -> list[UnderlyingBar]:
+    """Restrict underlying bars to U.S. Regular Trading Hours (09:30-16:00 ET, Mon-Fri)
+    whenever extended-hours bars make up >=25% of the feed and enough RTH bars exist."""
+    if not ordered:
+        return ordered
+    rth = [
+        b
+        for b in ordered
+        if (et := b.ts.astimezone(_NY_TZ)).weekday() < 5
+        and (9 * 60 + 30) <= (et.hour * 60 + et.minute) < (16 * 60)
+    ]
+    non_rth_ratio = (len(ordered) - len(rth)) / len(ordered)
+    if len(rth) >= min_required and non_rth_ratio >= 0.25:
+        return rth
+    return ordered
+
+
 def extract_latest_options_features(bars: Sequence[UnderlyingBar]) -> dict[str, float] | None:
     """Compute causal options ML feature map at the latest finalized bar (zero lookahead)."""
-    ordered = sorted(bars, key=lambda b: b.ts)
+    ordered = _filter_rth_bars_if_sufficient(sorted(bars, key=lambda b: b.ts), min_required=21)
     if len(ordered) < 21:
         return None
     closes, opens, highs, lows, vols, ema9, ema20 = _compute_causal_feature_series(ordered)
@@ -194,7 +217,10 @@ def build_options_feature_dataset(
     rows_y: list[int] = []
 
     for _sym, raw_bars in sorted(bars_by_symbol.items()):
-        ordered = sorted(raw_bars, key=lambda b: b.ts)
+        ordered = _filter_rth_bars_if_sufficient(
+            sorted(raw_bars, key=lambda b: b.ts),
+            min_required=25 + horizon_bars,
+        )
         if len(ordered) < 25 + horizon_bars:
             continue
 

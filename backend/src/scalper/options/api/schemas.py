@@ -914,6 +914,14 @@ class OptionsSignalOut(BaseModel):
     created_at: datetime
 
 
+class OptionsSignalDiagnosticsOut(BaseModel):
+    evaluated_signals: int
+    outcomes: dict[str, int]
+    ml_statuses: dict[str, int]
+    top_rejection_reasons: dict[str, int]
+    by_underlying: dict[str, dict[str, int]]
+
+
 # --------------------------------------------------- M7 Backtesting, Journal & Performance
 
 

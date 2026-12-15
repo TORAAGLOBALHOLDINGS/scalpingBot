@@ -553,9 +553,17 @@ class PersistentDxlinkStreamer:
                     changed = True
             else:
                 for st_sym, occ in option_streamer_to_occ.items():
-                    if st_sym and occ and self._desired_options.get(st_sym) != occ:
-                        self._desired_options[st_sym] = occ
+                    if not (st_sym and occ):
+                        continue
+                    prev = self._desired_options.pop(st_sym, None)
+                    self._desired_options[st_sym] = occ
+                    if prev != occ:
                         changed = True
+                # Bound total tracked option streamer contracts (FIFO eviction above 640 legs)
+                while len(self._desired_options) > 640:
+                    oldest_key = next(iter(self._desired_options))
+                    self._desired_options.pop(oldest_key, None)
+                    changed = True
             for st_sym, occ in self._desired_options.items():
                 self._cache.bind_streamer_symbol(occ, st_sym)
 

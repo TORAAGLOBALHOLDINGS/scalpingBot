@@ -81,6 +81,7 @@ from scalper.options.api.schemas import (
     OptionsPerformanceOut,
     OptionsPositionOut,
     OptionsRiskEventOut,
+    OptionsSignalDiagnosticsOut,
     OptionsSignalOut,
     OptionsStrategyOut,
     OptionsStrategyVersionOut,
@@ -1681,6 +1682,16 @@ async def list_options_signals(
         )
         for s in sigs
     ]
+
+
+@router.get("/signals/diagnostics", response_model=OptionsSignalDiagnosticsOut)
+async def get_options_signal_diagnostics(
+    user: VerifiedUser,
+    svc: StrategySvc,
+    limit: int = Query(default=200, ge=1, le=500),
+) -> OptionsSignalDiagnosticsOut:
+    summary = await svc.summarize_signal_diagnostics(user, limit=limit)
+    return OptionsSignalDiagnosticsOut(**summary)
 
 
 # --------------------------------------------------- M7 Backtesting, Journal & Performance

@@ -596,3 +596,60 @@ class OptionsStrategyService:
                 )
             ).scalars()
         )
+
+    async def summarize_signal_diagnostics(self, user: User, *, limit: int = 200) -> dict[str, Any]:
+        sigs = list(
+            (
+                await self.db.execute(
+                    select(OptionsSignal)
+                    .where(OptionsSignal.user_id == user.id)
+                    .order_by(OptionsSignal.created_at.desc())
+                    .limit(min(500, max(1, limit)))
+                )
+            ).scalars()
+        )
+        outcomes: dict[str, int] = {}
+        ml_statuses: dict[str, int] = {}
+        rejection_reasons: dict[str, int] = {}
+        by_underlying: dict[str, dict[str, int]] = {}
+
+        for s in sigs:
+            rat = s.rationale if isinstance(s.rationale, dict) else {}
+            outcome = str(rat.get("outcome") or "manual_scan")
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+
+            ml_st = str(rat.get("ml_status") or "not_deployed")
+            ml_statuses[ml_st] = ml_statuses.get(ml_st, 0) + 1
+
+            u_bucket = by_underlying.setdefault(s.underlying_symbol, {})
+            u_bucket[outcome] = u_bucket.get(outcome, 0) + 1
+
+            rej_map = rat.get("rejection_counts")
+            if isinstance(rej_map, dict):
+                for r_key, r_cnt in rej_map.items():
+                    try:
+                        cnt_i = int(r_cnt)
+                    except (TypeError, ValueError):
+                        cnt_i = 1
+                    if cnt_i > 0:
+                        k = str(r_key)
+                        rejection_reasons[k] = rejection_reasons.get(k, 0) + cnt_i
+
+            raw_reasons = rat.get("reasons")
+            if isinstance(raw_reasons, list):
+                for r_txt in raw_reasons:
+                    k = str(r_txt).split(":")[0].strip()[:64]
+                    if k:
+                        rejection_reasons[k] = rejection_reasons.get(k, 0) + 1
+
+        sorted_rejections = dict(
+            sorted(rejection_reasons.items(), key=lambda kv: kv[1], reverse=True)[:12]
+        )
+        sorted_outcomes = dict(sorted(outcomes.items(), key=lambda kv: kv[1], reverse=True))
+        return {
+            "evaluated_signals": len(sigs),
+            "outcomes": sorted_outcomes,
+            "ml_statuses": ml_statuses,
+            "top_rejection_reasons": sorted_rejections,
+            "by_underlying": by_underlying,
+        }

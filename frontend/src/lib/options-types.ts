@@ -558,6 +558,14 @@ export interface OptionsSignal {
   created_at: string;
 }
 
+export interface OptionsSignalDiagnostics {
+  evaluated_signals: number;
+  outcomes: Record<string, number>;
+  ml_statuses: Record<string, number>;
+  top_rejection_reasons: Record<string, number>;
+  by_underlying: Record<string, Record<string, number>>;
+}
+
 export interface OptionsBacktestRun {
   id: string;
   strategy_id: string | null;

@@ -39,7 +39,7 @@ HEALTH_TTL_S = 45
 RECONCILE_TTL_S = 180
 QUOTE_TTL_S = 300
 BARS_TTL_S = 1800
-MAX_PUBLISHED_BARS = 160
+MAX_PUBLISHED_BARS = 360
 
 
 def _dec_str(v: Decimal | None) -> str | None:

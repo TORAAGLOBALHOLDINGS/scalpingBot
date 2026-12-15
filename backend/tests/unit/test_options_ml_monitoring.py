@@ -3,6 +3,7 @@ Fallback Monitor (`scalper.options.research.monitoring`)."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -142,3 +143,54 @@ def test_healthy_vs_drifted_and_brier_degraded_triggers_rule_only_fallback() -> 
     )
     assert rep_legacy.status == "insufficient_data"
     assert rep_legacy.fallback_to_rules_only is False
+
+
+def test_persistent_dxlink_streamer_bounds_merged_option_subscriptions() -> None:
+    from scalper.options.brokers.tastytrade.dxlink import PersistentDxlinkStreamer
+    from scalper.options.marketdata.quotes import OptionsQuoteCache
+
+    async def _noop_tok() -> None:
+        return None
+
+    streamer = PersistentDxlinkStreamer(_noop_tok, OptionsQuoteCache())
+    big_map = {f".SPY261231C{500 + i}": f"SPY   261231C{500 + i:05d}000" for i in range(720)}
+    streamer.set_subscriptions(option_streamer_to_occ=big_map, merge_options=True)
+    assert streamer.subscribed_options_count == 640
+
+
+def test_multi_symbol_balanced_window_prevents_alphabetical_tail_psi_spike() -> None:
+    # SOFI (~$14, higher % ATR) + XLF (~$50, lower % ATR), >180 combined samples
+    bars_map: dict[str, Sequence[UnderlyingBar]] = {
+        "F": _make_bars("F", count=130, base_px=Decimal("11.00")),
+        "SOFI": _make_bars("SOFI", count=130, base_px=Decimal("15.00"), range_mult=Decimal("1.8")),
+        "SPY": _make_bars("SPY", count=130, base_px=Decimal("590.00")),
+        "XLF": _make_bars("XLF", count=130, base_px=Decimal("50.00"), range_mult=Decimal("0.5")),
+    }
+    x, y, feats = build_options_feature_dataset(
+        bars_map,
+        AVAILABLE_OPTIONS_FEATURES,
+        task_type="breakout_probability",
+        horizon_bars=3,
+    )
+    trained = train_and_evaluate_options_experiment(
+        x,
+        y,
+        feats,
+        algorithm="xgboost",
+        hyperparameters={"n_estimators": 25},
+        cv_splits=3,
+        purge_bars=3,
+    )
+    rep = evaluate_options_model_health(
+        model_id="00000000-0000-0000-0000-000000000099",
+        model_name="Multi-Symbol Scorer",
+        model_version=1,
+        task_type="breakout_probability",
+        oos_brier_baseline=float(trained.oos_brier),
+        artifact_json=trained.artifact_json,
+        bars_by_symbol=bars_map,
+        max_window_samples=180,
+    )
+    assert rep.fallback_to_rules_only is False
+    assert rep.status in {"healthy", "warning"}
+    assert "intraday_minute_norm" not in rep.drifted_features

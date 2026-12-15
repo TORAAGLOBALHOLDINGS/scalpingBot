@@ -191,5 +191,13 @@ async def test_ml_drift_monitoring_api_and_options_engine_rule_only_fallback(
         .first()
     )
     assert sig is not None
+    assert Decimal("0") <= sig.signal_quality <= Decimal("1")
     assert sig.rationale["ml_status"] == "fallback_rules_only"
     assert len(sig.rationale["ml_fallback_reasons"]) >= 1
+
+    diag_r = await api.client.get("/api/options/signals/diagnostics")
+    assert diag_r.status_code == 200, diag_r.text
+    diag = diag_r.json()
+    assert diag["evaluated_signals"] >= 1
+    assert diag["ml_statuses"]["fallback_rules_only"] >= 1
+    assert diag["by_underlying"]["F"]["chain_unavailable"] >= 1

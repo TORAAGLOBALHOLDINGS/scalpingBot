@@ -7,6 +7,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from redis.asyncio import Redis
 from sqlalchemy import select
@@ -27,6 +28,9 @@ from scalper.options.brokers.tastytrade.dxlink import (
 from scalper.options.domain.enums import (
     OptionRight,
     OptionsAccountStatus,
+    OptionsOrderAction,
+    OptionsOrderStatus,
+    OptionsPositionStatus,
     OptionsTradingMode,
 )
 from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
@@ -49,7 +53,11 @@ from scalper.options.persistence.models import (
     OptionsBrokerageAccount,
     OptionsContract,
     OptionsMarketQuote,
+    OptionsOrder,
+    OptionsPaperAccount,
+    OptionsPosition,
     OptionsRiskProfile,
+    OptionsTrade,
 )
 from scalper.options.risk.engine import (
     OptionsOrderProposal,
@@ -162,8 +170,14 @@ class OptionsMarketAndRiskService:
         ).scalar_one_or_none()
 
     async def build_portfolio_state(
-        self, user: User, profile: OptionsRiskProfile
+        self,
+        user: User,
+        profile: OptionsRiskProfile,
+        *,
+        for_occ_symbol: str | None = None,
+        now: datetime | None = None,
     ) -> tuple[OptionsPortfolioState, Decimal]:
+        ts = now or datetime.now(UTC)
         acct = await self._primary_account(user)
         snap = await self._latest_snapshot(acct)
         ks = await active_kill_switches(self.db, user.id)
@@ -179,8 +193,25 @@ class OptionsMarketAndRiskService:
             else OptionsTradingMode.PAPER
         )
 
-        # In PAPER mode, size/affordability respects the user's configured starting_capital unless
-        # live mode is active (where real broker balances govern).
+        working_statuses = (
+            OptionsOrderStatus.PENDING_SUBMIT,
+            OptionsOrderStatus.SUBMITTED,
+            OptionsOrderStatus.ACCEPTED,
+            OptionsOrderStatus.PARTIALLY_FILLED,
+            OptionsOrderStatus.UNKNOWN,
+        )
+        working_all = list(
+            (
+                await self.db.execute(
+                    select(OptionsOrder).where(
+                        OptionsOrder.user_id == user.id,
+                        OptionsOrder.trading_mode == mode,
+                        OptionsOrder.status.in_(working_statuses),
+                    )
+                )
+            ).scalars()
+        )
+
         if mode is OptionsTradingMode.LIVE and snap is not None:
             cash = snap.cash_balance
             settled = snap.settled_cash_estimate
@@ -190,9 +221,94 @@ class OptionsMarketAndRiskService:
                 else snap.settled_cash_estimate
             )
         else:
-            cash = profile.starting_capital
-            settled = profile.starting_capital
-            bp = profile.starting_capital
+            paper_acct = (
+                await self.db.execute(
+                    select(OptionsPaperAccount).where(OptionsPaperAccount.user_id == user.id)
+                )
+            ).scalar_one_or_none()
+            if paper_acct is not None:
+                fee_per = profile.commission_per_contract_open + profile.fees_per_contract
+                reserved = Decimal(0)
+                for wo in working_all:
+                    if wo.action is not OptionsOrderAction.BUY_TO_OPEN:
+                        continue
+                    rem = max(0, wo.quantity - wo.filled_quantity)
+                    if rem > 0:
+                        reserved += wo.limit_price * Decimal(wo.multiplier) * Decimal(
+                            rem
+                        ) + fee_per * Decimal(rem)
+                cash = max(Decimal(0), paper_acct.cash_balance - reserved)
+                settled = max(Decimal(0), paper_acct.settled_cash - reserved)
+                bp = settled if profile.settled_cash_only else cash
+            else:
+                cash = profile.starting_capital
+                settled = profile.starting_capital
+                bp = profile.starting_capital
+
+        open_positions = list(
+            (
+                await self.db.execute(
+                    select(OptionsPosition).where(
+                        OptionsPosition.user_id == user.id,
+                        OptionsPosition.trading_mode == mode,
+                        OptionsPosition.status == OptionsPositionStatus.OPEN,
+                    )
+                )
+            ).scalars()
+        )
+        held_for_sym = 0
+        if for_occ_symbol:
+            for p in open_positions:
+                if p.occ_symbol == for_occ_symbol:
+                    held_for_sym += p.quantity
+
+        open_pairs = frozenset((o.occ_symbol, o.action.value) for o in working_all)
+
+        tz = ZoneInfo(profile.timezone)
+        today_local = ts.astimezone(tz).date()
+        recent_trades = list(
+            (
+                await self.db.execute(
+                    select(OptionsTrade)
+                    .where(
+                        OptionsTrade.user_id == user.id,
+                        OptionsTrade.trading_mode == mode,
+                    )
+                    .order_by(OptionsTrade.closed_at.desc())
+                    .limit(100)
+                )
+            ).scalars()
+        )
+        daily_realized = Decimal(0)
+        for tr in recent_trades:
+            if tr.closed_at.astimezone(tz).date() == today_local:
+                daily_realized += tr.net_pnl
+
+        consec_losses = 0
+        for tr in recent_trades:
+            if tr.net_pnl < 0:
+                consec_losses += 1
+            else:
+                break
+
+        bto_orders = list(
+            (
+                await self.db.execute(
+                    select(OptionsOrder)
+                    .where(
+                        OptionsOrder.user_id == user.id,
+                        OptionsOrder.trading_mode == mode,
+                        OptionsOrder.action == OptionsOrderAction.BUY_TO_OPEN,
+                        OptionsOrder.filled_quantity > 0,
+                    )
+                    .order_by(OptionsOrder.created_at.desc())
+                    .limit(100)
+                )
+            ).scalars()
+        )
+        trades_today = sum(
+            1 for o in bto_orders if o.created_at.astimezone(tz).date() == today_local
+        )
 
         usable_cap = settled if profile.settled_cash_only else cash
         pf = OptionsPortfolioState(
@@ -205,6 +321,12 @@ class OptionsMarketAndRiskService:
             cash_balance=cash,
             settled_cash=settled,
             derivative_buying_power=bp,
+            daily_realized_pnl=daily_realized,
+            trades_today=trades_today,
+            open_positions_count=len(open_positions),
+            consecutive_losses=consec_losses,
+            open_order_symbols_and_actions=open_pairs,
+            held_contracts_for_symbol=held_for_sym,
             kill_switch_active=bool(ks),
             kill_switch_reason=ks[0].reason if ks else None,
         )
@@ -242,7 +364,7 @@ class OptionsMarketAndRiskService:
         if acct is not None and refresh_live and bus_fresh:
             data_status = "dxlink_persistent_redis"
         elif acct is not None and refresh_live:
-            from_ms = int((now_utc - timedelta(hours=36)).timestamp() * 1000)
+            from_ms = int((now_utc - timedelta(days=5)).timestamp() * 1000)
             candle_reqs = [(s, "5m", from_ms) for s in symbols]
             try:
                 async with self.brokerage._adapter(acct) as adapter:
@@ -594,7 +716,9 @@ class OptionsMarketAndRiskService:
         planned_stop_loss_pct: Decimal | None = Decimal("30"),
         refresh_live: bool = True,
         top_n: int = 10,
+        now: datetime | None = None,
     ) -> ContractSelectionReport:
+        eval_now = now or datetime.now(UTC)
         sym = underlying.strip().upper()
         enriched, _ = await self.explore_chain(
             user,
@@ -604,7 +728,7 @@ class OptionsMarketAndRiskService:
         )
         profile = await self.config.get_default_profile(user)
         limits = OptionsRiskLimits.from_profile_model(profile)
-        portfolio, _ = await self.build_portfolio_state(user, profile)
+        portfolio, _ = await self.build_portfolio_state(user, profile, now=eval_now)
         weights = weights_override or self.get_scoring_weights(user)
         try:
             weights.validate()
@@ -636,7 +760,7 @@ class OptionsMarketAndRiskService:
             desired_right=desired_right,
             signal_quality=signal_quality,
             planned_stop_loss_pct=planned_stop_loss_pct,
-            now=datetime.now(UTC),
+            now=eval_now,
             top_n=top_n,
         )
 
@@ -664,9 +788,10 @@ class OptionsMarketAndRiskService:
         now = now_override or datetime.now(UTC)
         profile = await self.config.get_default_profile(user)
         limits = OptionsRiskLimits.from_profile_model(profile)
-        portfolio, _ = await self.build_portfolio_state(user, profile)
-
         padded = occ.padded()
+        portfolio, _ = await self.build_portfolio_state(
+            user, profile, for_occ_symbol=padded, now=now
+        )
         quote = (
             quote_override
             or self.cache.get_option_quote(padded)

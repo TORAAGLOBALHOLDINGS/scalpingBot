@@ -9,6 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiClientError, apiFetch } from "@/lib/api";
 import type {
   OptionsSignal,
+  OptionsSignalDiagnostics,
   OptionsStrategy,
   OptionsStrategyKind,
   OptionsStrategyVersion,
@@ -17,6 +18,7 @@ import type {
 export default function OptionsStrategiesPage() {
   const [strategies, setStrategies] = useState<OptionsStrategy[]>([]);
   const [signals, setSignals] = useState<OptionsSignal[]>([]);
+  const [diagnostics, setDiagnostics] = useState<OptionsSignalDiagnostics | null>(null);
   const [selected, setSelected] = useState<OptionsStrategy | null>(null);
   const [versions, setVersions] = useState<OptionsStrategyVersion[]>([]);
   const [paramsJson, setParamsJson] = useState("{}");
@@ -33,12 +35,16 @@ export default function OptionsStrategiesPage() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [strats, sigs] = await Promise.all([
+      const [strats, sigs, diag] = await Promise.all([
         apiFetch<OptionsStrategy[]>("/api/options/strategies"),
         apiFetch<OptionsSignal[]>("/api/options/signals?limit=30"),
+        apiFetch<OptionsSignalDiagnostics>("/api/options/signals/diagnostics?limit=200").catch(
+          () => null
+        ),
       ]);
       setStrategies(strats);
       setSignals(sigs);
+      if (diag && typeof diag.evaluated_signals === "number") setDiagnostics(diag);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load options strategies.");
     }
@@ -408,32 +414,119 @@ export default function OptionsStrategiesPage() {
         </CardContent>
       </Card>
 
+      {diagnostics && diagnostics.evaluated_signals > 0 && (
+        <Card data-testid="options-signal-funnel-card">
+          <CardHeader className="pb-2">
+            <CardTitle className="text-sm">
+              Signal-to-Order Execution Funnel &amp; Rejection Attribution (Last{" "}
+              {diagnostics.evaluated_signals} Signals)
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-2 font-mono sm:grid-cols-5">
+              <div className="rounded border border-border bg-elevated/40 p-2">
+                <div className="text-[10px] text-slate-500">Orders Submitted</div>
+                <div className="text-emerald-300 font-semibold">
+                  {diagnostics.outcomes.paper_order_submitted ?? 0}
+                </div>
+              </div>
+              <div className="rounded border border-border bg-elevated/40 p-2">
+                <div className="text-[10px] text-slate-500">No Eligible Contract</div>
+                <div className="text-amber-200">
+                  {diagnostics.outcomes.no_eligible_contract ?? 0}
+                </div>
+              </div>
+              <div className="rounded border border-border bg-elevated/40 p-2">
+                <div className="text-[10px] text-slate-500">ML Vetoed</div>
+                <div>{diagnostics.outcomes.ml_vetoed ?? 0}</div>
+              </div>
+              <div className="rounded border border-border bg-elevated/40 p-2">
+                <div className="text-[10px] text-slate-500">Risk Rejected</div>
+                <div className="text-rose-300">{diagnostics.outcomes.risk_rejected ?? 0}</div>
+              </div>
+              <div className="rounded border border-border bg-elevated/40 p-2">
+                <div className="text-[10px] text-slate-500">ML Rule-Only Fallbacks</div>
+                <div className="text-sky-300">
+                  {diagnostics.ml_statuses.fallback_rules_only ?? 0}
+                </div>
+              </div>
+            </div>
+            {Object.keys(diagnostics.top_rejection_reasons).length > 0 && (
+              <div>
+                <div className="mb-1 text-[11px] text-slate-400">
+                  Top Contract &amp; Pre-Trade Risk Rejection Filters:
+                </div>
+                <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                  {Object.entries(diagnostics.top_rejection_reasons).map(([reason, count]) => (
+                    <Badge key={reason} variant="neutral">
+                      {reason}: {count}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       {signals.length > 0 && (
         <Card>
           <CardHeader>
             <CardTitle className="text-sm">Recent Options Strategy Signals ({signals.length})</CardTitle>
           </CardHeader>
           <CardContent className="space-y-1.5 text-xs font-mono">
-            {signals.slice(0, 10).map((sg) => (
-              <div
-                key={sg.id}
-                className="flex flex-wrap items-center justify-between rounded border border-border bg-elevated/40 px-3 py-1.5"
-              >
-                <span>
-                  {sg.underlying_symbol} →{" "}
-                  <strong
-                    className={sg.direction === "call" ? "text-emerald-300" : "text-rose-300"}
-                  >
-                    {sg.direction.toUpperCase()}
-                  </strong>{" "}
-                  @ ${Number(sg.underlying_price).toFixed(2)} (Quality:{" "}
-                  {(Number(sg.signal_quality) * 100).toFixed(0)}%)
-                </span>
-                <span className="text-[11px] text-slate-500">
-                  {new Date(sg.created_at).toLocaleString()}
-                </span>
-              </div>
-            ))}
+            {signals.slice(0, 12).map((sg) => {
+              const rawQ = Number(sg.signal_quality);
+              const qPct = rawQ > 1.0 ? rawQ : rawQ * 100;
+              const outcome = String(sg.rationale?.outcome ?? "manual_scan");
+              const mlStatus = String(sg.rationale?.ml_status ?? "");
+              const rejCounts = sg.rationale?.rejection_counts as
+                | Record<string, number>
+                | undefined;
+              const topRej =
+                rejCounts && Object.keys(rejCounts).length > 0
+                  ? Object.entries(rejCounts)
+                      .slice(0, 2)
+                      .map(([k, v]) => `${k}(${v})`)
+                      .join(", ")
+                  : null;
+              return (
+                <div
+                  key={sg.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-border bg-elevated/40 px-3 py-1.5"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>
+                      {sg.underlying_symbol} →{" "}
+                      <strong
+                        className={sg.direction === "call" ? "text-emerald-300" : "text-rose-300"}
+                      >
+                        {sg.direction.toUpperCase()}
+                      </strong>{" "}
+                      @ ${Number(sg.underlying_price).toFixed(2)} (Quality: {qPct.toFixed(0)}%)
+                    </span>
+                    <Badge
+                      variant={
+                        outcome === "paper_order_submitted"
+                          ? "emerald"
+                          : outcome === "risk_rejected"
+                            ? "rose"
+                            : "neutral"
+                      }
+                    >
+                      {outcome}
+                    </Badge>
+                    {mlStatus === "fallback_rules_only" && (
+                      <Badge variant="amber">rule-only fallback</Badge>
+                    )}
+                    {topRej && <span className="text-[11px] text-amber-200/90">[{topRej}]</span>}
+                  </div>
+                  <span className="text-[11px] text-slate-500">
+                    {new Date(sg.created_at).toLocaleString()}
+                  </span>
+                </div>
+              );
+            })}
           </CardContent>
         </Card>
       )}
