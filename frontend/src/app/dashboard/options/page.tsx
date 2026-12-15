@@ -26,10 +26,13 @@ function Stat({ label, value, hint }: { label: string; value: React.ReactNode; h
   );
 }
 
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "";
+
 const MARKET_LABEL: Record<string, string> = {
   open: "Regular session open",
   pre_market: "Pre-market (closed)",
   after_hours: "After hours (closed)",
+  closed_holiday: "Closed (exchange holiday)",
   closed_weekend: "Closed (weekend)",
 };
 
@@ -37,6 +40,7 @@ export default function OptionsOverviewPage() {
   const [ov, setOv] = useState<OptionsOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [streamConnected, setStreamConnected] = useState(false);
 
   const load = useCallback(async () => {
     setError(null);
@@ -50,6 +54,38 @@ export default function OptionsOverviewPage() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (typeof EventSource === "undefined") return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(`${API_BASE}/api/options/stream`, { withCredentials: true });
+      es.onopen = () => setStreamConnected(true);
+      es.addEventListener("options_snapshot", (ev: MessageEvent) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as { overview?: OptionsOverview };
+          if (parsed?.overview) {
+            setOv(parsed.overview);
+            setStreamConnected(true);
+          }
+        } catch {
+          // Ignore malformed SSE payload frames.
+        }
+      });
+      es.addEventListener("auth_expired", () => {
+        setStreamConnected(false);
+        es?.close();
+      });
+      es.onerror = () => {
+        setStreamConnected(false);
+      };
+    } catch {
+      setStreamConnected(false);
+    }
+    return () => {
+      es?.close();
+    };
+  }, []);
 
   const toggleKill = async () => {
     if (!ov) return;
@@ -97,7 +133,12 @@ export default function OptionsOverviewPage() {
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-lg font-bold tracking-tight">Options Overview</h1>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-lg font-bold tracking-tight">Options Overview</h1>
+          <Badge variant={streamConnected ? "emerald" : "neutral"}>
+            {streamConnected ? "LIVE SSE" : "REST"}
+          </Badge>
+        </div>
         <div className="flex gap-2">
           <Button size="sm" variant="secondary" onClick={() => void load()} disabled={busy}>
             <RefreshCw className="h-3.5 w-3.5" /> Refresh

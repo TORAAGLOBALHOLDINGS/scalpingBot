@@ -148,10 +148,25 @@ async def test_m7_m8_m9_backtest_journal_performance_ml_genai_and_live_gate(
         assert genai_r.status_code == 200
         assert genai_r.json()["order_authority"].startswith("NONE")
 
-        # --- M9: Health check & Triple-Gated Live Execution Authorization blocked by server flag
+        # --- M9: Health check, SSE live stream, & Triple-Gated Live Execution Authorization
         hlth = await api.client.get("/api/options/health")
         assert hlth.status_code == 200
         assert hlth.json()["options_live_trading_enabled"] is False
+
+        import json as _json
+
+        from scalper.options.api.router import reset_local_options_sse_leases
+
+        reset_local_options_sse_leases()
+        sse_res = await api.client.get("/api/options/stream?max_events=2&interval_ms=250")
+        assert sse_res.status_code == 200, sse_res.text
+        assert sse_res.headers["content-type"].startswith("text/event-stream")
+        data_lines = [ln for ln in sse_res.text.splitlines() if ln.startswith("data: ")]
+        assert len(data_lines) == 2
+        first_frame = _json.loads(data_lines[0][len("data: ") :])
+        assert first_frame["overview"]["trading_mode"] == "paper"
+        assert "working_orders_count" in first_frame
+        assert "quote_cache" in first_frame
 
         conn = await api.client.post(
             "/api/options/brokers/connect",

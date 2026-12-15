@@ -124,9 +124,42 @@ async def run_options_engine_cycle(
         )
         prof = await cfg.get_default_profile(user)
 
-        # Refresh live DXLink scanner bars & quotes during market open when broker connected
+        # Refresh live DXLink scanner bars & archive ATM chain quotes during market open
         if session_state == "open" and refresh_live_quotes:
             await mr.scan_watchlist(user, refresh_live=True, collect_timeout_s=1.8)
+            active_syms: list[str] = []
+            for p_open in (
+                await db.execute(
+                    select(OptionsPosition.underlying_symbol).where(
+                        OptionsPosition.user_id == user.id,
+                        OptionsPosition.status == OptionsPositionStatus.OPEN,
+                    )
+                )
+            ).scalars():
+                s = str(p_open).upper()
+                if s not in active_syms:
+                    active_syms.append(s)
+            for st_syms in (
+                await db.execute(
+                    select(OptionsStrategy.underlyings).where(
+                        OptionsStrategy.user_id == user.id,
+                        OptionsStrategy.enabled_paper.is_(True),
+                    )
+                )
+            ).scalars():
+                for raw_s in st_syms or []:
+                    s = str(raw_s).upper()
+                    if s not in active_syms:
+                        active_syms.append(s)
+            for sym in active_syms[:3]:
+                try:
+                    await mr.explore_chain(user, sym, refresh_live=True, collect_timeout_s=1.4)
+                except Exception as exc:
+                    log.warning(
+                        "options_engine_chain_archive_degraded",
+                        symbol=sym,
+                        error=str(exc)[:160],
+                    )
 
         # Progress working paper orders & contract expirations
         await oms.paper_broker.evaluate_working_orders(db, user.id, prof, cache, now=ts)

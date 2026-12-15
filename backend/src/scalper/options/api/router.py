@@ -4,14 +4,25 @@ are CSRF-protected by the shared middleware and rate limited."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import json
+import time
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from scalper.api.deps import (
+    Auth,
     DbSession,
     Keys,
     Limiter,
@@ -20,7 +31,12 @@ from scalper.api.deps import (
     VerifiedUser,
     enforce_limit,
 )
+from scalper.api.errors import ApiError
+from scalper.core.config import Settings
+from scalper.core.db import get_sessionmaker, session_scope
 from scalper.core.ratelimit import Limit
+from scalper.core.redis import get_redis
+from scalper.db.models.identity import User, UserSession
 from scalper.options.api.schemas import (
     AvailableAccountOut,
     BacktestCreateRequest,
@@ -105,6 +121,7 @@ from scalper.options.oms.order_manager import (
     PaperAccountSummary,
     derive_preview_secret,
 )
+from scalper.options.oms.state_machine import WORKING_ORDER_STATUSES
 from scalper.options.persistence.models import (
     OptionsBacktestResult,
     OptionsBacktestRun,
@@ -584,10 +601,12 @@ async def delete_kill_switch(user: VerifiedUser, db: DbSession, ctx: ReqCtx) -> 
 # ------------------------------------------------------------- overview
 
 
-@router.get("/overview", response_model=OverviewOut)
-async def overview(
-    user: VerifiedUser, db: DbSession, cfg: Config, settings: SettingsDep
+async def _compose_overview_out(
+    db: AsyncSession,
+    user: User,
+    settings: Settings,
 ) -> OverviewOut:
+    cfg = OptionsConfigService(db)
     profile = await cfg.get_default_profile(user)
     data = await build_overview(
         db, user, profile, server_live_enabled=settings.options_live_trading_enabled
@@ -667,6 +686,11 @@ async def overview(
         starting_capital=profile.starting_capital,
         notes=notes,
     )
+
+
+@router.get("/overview", response_model=OverviewOut)
+async def overview(user: VerifiedUser, db: DbSession, settings: SettingsDep) -> OverviewOut:
+    return await _compose_overview_out(db, user, settings)
 
 
 # --------------------------------------------------- M3 Scanner & Chain Explorer
@@ -1952,4 +1976,187 @@ async def options_subsystem_health(settings: SettingsDep) -> OptionsHealthOut:
         cached_option_quotes=qcache.option_quotes_count,
         last_dxlink_event_at=qcache.last_stream_event_at,
         required_confirmation_phrase=OptionsBrokerageService.LIVE_CONFIRMATION_PHRASE,
+    )
+
+
+# --------------------------------------------------- Live SSE Push Stream (/api/options/stream)
+
+_OPTIONS_SSE_LEASE_TTL_S = 45.0
+_LOCAL_OPTIONS_SSE_CONNS: dict[uuid.UUID, dict[str, float]] = {}
+OptionsRedisDep = Annotated[Redis, Depends(get_redis)]
+
+
+def reset_local_options_sse_leases() -> None:
+    _LOCAL_OPTIONS_SSE_CONNS.clear()
+
+
+async def _acquire_options_sse_lease(
+    redis: Redis,
+    *,
+    user_id: uuid.UUID,
+    conn_id: str,
+    max_streams: int,
+) -> bool:
+    now = time.time()
+    key = f"options:sse:conns:{user_id}"
+    try:
+        await redis.zremrangebyscore(key, "-inf", now - _OPTIONS_SSE_LEASE_TTL_S)
+        current = int(await redis.zcard(key))
+        if current >= max_streams:
+            return False
+        await redis.zadd(key, {conn_id: now})
+        await redis.expire(key, int(_OPTIONS_SSE_LEASE_TTL_S) + 15)
+        return True
+    except (RedisError, OSError):
+        bucket = _LOCAL_OPTIONS_SSE_CONNS.setdefault(user_id, {})
+        expired = [cid for cid, ts in bucket.items() if now - ts > _OPTIONS_SSE_LEASE_TTL_S]
+        for cid in expired:
+            bucket.pop(cid, None)
+        if len(bucket) >= max_streams:
+            return False
+        bucket[conn_id] = now
+        return True
+
+
+async def _heartbeat_options_sse_lease(redis: Redis, *, user_id: uuid.UUID, conn_id: str) -> None:
+    now = time.time()
+    key = f"options:sse:conns:{user_id}"
+    try:
+        await redis.zadd(key, {conn_id: now})
+        await redis.expire(key, int(_OPTIONS_SSE_LEASE_TTL_S) + 15)
+    except (RedisError, OSError):
+        _LOCAL_OPTIONS_SSE_CONNS.setdefault(user_id, {})[conn_id] = now
+
+
+async def _release_options_sse_lease(redis: Redis, *, user_id: uuid.UUID, conn_id: str) -> None:
+    key = f"options:sse:conns:{user_id}"
+    try:
+        await redis.zrem(key, conn_id)
+    except (RedisError, OSError):
+        pass
+    bucket = _LOCAL_OPTIONS_SSE_CONNS.get(user_id)
+    if bucket is not None:
+        bucket.pop(conn_id, None)
+
+
+@contextlib.asynccontextmanager
+async def _open_options_stream_db(request: Request) -> AsyncIterator[AsyncSession]:
+    override = request.app.dependency_overrides.get(session_scope)
+    if override is not None:
+        gen = override()
+        s = await anext(gen)
+        try:
+            yield s
+        finally:
+            await gen.aclose()
+    else:
+        sm = get_sessionmaker()
+        async with sm() as s:
+            yield s
+
+
+@router.get("/stream")
+async def stream_options_live(
+    request: Request,
+    auth: Auth,
+    settings: SettingsDep,
+    redis: OptionsRedisDep,
+    interval_ms: Annotated[int, Query(ge=250, le=15_000)] = 2000,
+    max_events: Annotated[int | None, Query(ge=1, le=500)] = None,
+) -> StreamingResponse:
+    """Cookie-authenticated SSE stream pushing live Options Overview, working order count,
+    and DXLink quote-cache telemetry without holding DB connections across sleep intervals."""
+    if auth.user.email_verified_at is None:
+        raise ApiError(403, "email_not_verified", "Verify your email address first")
+
+    max_streams = max(1, int(getattr(settings, "sse_max_streams_per_user", 3)))
+    conn_id = uuid.uuid4().hex
+    user_id = auth.user.id
+    session_id = auth.session.id
+    if not await _acquire_options_sse_lease(
+        redis, user_id=user_id, conn_id=conn_id, max_streams=max_streams
+    ):
+        raise ApiError(
+            429,
+            "too_many_options_streams",
+            f"Maximum {max_streams} concurrent Options SSE streams reached.",
+        )
+
+    floor_ms = max(250, int(getattr(settings, "sse_min_interval_ms", 1000)))
+    cadence_s = max(interval_ms, floor_ms) / 1000.0
+    if max_events is not None:
+        cadence_s = max(interval_ms, 250) / 1000.0
+
+    async def _event_gen() -> AsyncIterator[str]:
+        emitted = 0
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                now_utc = datetime.now(UTC)
+                async with _open_options_stream_db(request) as s:
+                    row = (
+                        await s.execute(
+                            select(UserSession, User)
+                            .join(User, User.id == UserSession.user_id)
+                            .where(UserSession.id == session_id, User.id == user_id)
+                        )
+                    ).one_or_none()
+                    if row is None:
+                        yield 'event: auth_expired\ndata: {"reason":"session_missing"}\n\n'
+                        break
+                    sess_row, user_row = row
+                    if (
+                        sess_row.revoked_at is not None
+                        or sess_row.expires_at <= now_utc
+                        or not user_row.is_active
+                    ):
+                        yield 'event: auth_expired\ndata: {"reason":"session_revoked"}\n\n'
+                        break
+
+                    ov = await _compose_overview_out(s, user_row, settings)
+                    working_orders = int(
+                        (
+                            await s.execute(
+                                select(func.count())
+                                .select_from(OptionsOrder)
+                                .where(
+                                    OptionsOrder.user_id == user_id,
+                                    OptionsOrder.status.in_(WORKING_ORDER_STATUSES),
+                                )
+                            )
+                        ).scalar_one()
+                    )
+
+                qcache = get_options_quote_cache()
+                frame = {
+                    "ts": now_utc.isoformat(),
+                    "overview": ov.model_dump(mode="json"),
+                    "working_orders_count": working_orders,
+                    "quote_cache": {
+                        "cached_option_quotes": qcache.option_quotes_count,
+                        "last_dxlink_event_at": (
+                            qcache.last_stream_event_at.isoformat()
+                            if qcache.last_stream_event_at is not None
+                            else None
+                        ),
+                    },
+                }
+                yield f"event: options_snapshot\ndata: {json.dumps(frame)}\n\n"
+                emitted += 1
+                if max_events is not None and emitted >= max_events:
+                    break
+                await _heartbeat_options_sse_lease(redis, user_id=user_id, conn_id=conn_id)
+                await asyncio.sleep(cadence_s)
+        finally:
+            await _release_options_sse_lease(redis, user_id=user_id, conn_id=conn_id)
+
+    return StreamingResponse(
+        _event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )

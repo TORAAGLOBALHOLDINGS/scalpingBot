@@ -28,6 +28,14 @@ from scalper.options.domain.enums import (
     OptionsOrderAction,
     OptionsTradingMode,
 )
+from scalper.options.marketdata.calendar import (
+    EARLY_CLOSE_FORCE_EXIT_MINUTES,
+    is_us_options_early_close,
+    is_us_options_holiday,
+)
+from scalper.options.marketdata.calendar import (
+    NY as NY_TZ,
+)
 from scalper.options.marketdata.quotes import OptionQuote, evaluate_quote_freshness
 
 HUNDRED = Decimal(100)
@@ -210,6 +218,18 @@ def _hhmm_minutes(hhmm: str) -> int:
 
 
 def _in_entry_window(now: datetime, limits: OptionsRiskLimits) -> tuple[bool, str]:
+    ny_loc = now.astimezone(NY_TZ)
+    if ny_loc.weekday() >= 5:
+        return False, "weekend_market_closed"
+    is_hol, hol_name = is_us_options_holiday(ny_loc.date())
+    if is_hol:
+        return False, f"exchange_holiday_closed_{hol_name}"
+
+    early, early_reason = is_us_options_early_close(ny_loc.date())
+    ny_mins = ny_loc.hour * 60 + ny_loc.minute
+    if early and ny_mins >= EARLY_CLOSE_FORCE_EXIT_MINUTES:
+        return False, f"past_early_close_cutoff_12:45_{early_reason}"
+
     tz = ZoneInfo(limits.timezone)
     loc = now.astimezone(tz)
     if loc.weekday() >= 5:

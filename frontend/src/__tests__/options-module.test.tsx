@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -736,5 +736,91 @@ describe("Options Trading Module UI & Strict Separation", () => {
     render(<OptionsPaperPage />);
     await screen.findByText(/completely isolated from scalping paper bots/i);
     expect(screen.getByText("$98.85")).toBeInTheDocument();
+  });
+
+  it("subscribes to /api/options/stream SSE and applies live options_snapshot frames", async () => {
+    const listeners: Record<string, ((ev: MessageEvent) => void)[]> = {};
+    let openedUrl = "";
+    class FakeEventSource {
+      onopen: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      closed = false;
+      constructor(url: string, _opts?: EventSourceInit) {
+        openedUrl = url;
+      }
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+        listeners[type] = listeners[type] ?? [];
+        listeners[type].push(cb);
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+
+    const baseOverview = {
+      trading_mode: "paper",
+      server_live_trading_enabled: false,
+      connected: true,
+      broker: "tastytrade",
+      environment: "sandbox",
+      broker_account_number: "5WP82027",
+      account_type: "cash",
+      brokerage_status: "active",
+      last_validated_at: "2026-12-14T15:00:00Z",
+      balances_as_of: "2026-12-14T15:01:00Z",
+      account_equity: "100.00",
+      cash_balance: "100.00",
+      settled_cash_estimate: "100.00",
+      derivative_buying_power: "100.00",
+      open_positions: 0,
+      realized_pnl_today: "0",
+      unrealized_pnl: "0",
+      fees_today: "0",
+      trades_today: 0,
+      win_rate: null,
+      profit_factor: null,
+      max_drawdown_pct: null,
+      daily_loss_limit: "7",
+      daily_risk_used: "0",
+      max_trades_per_day: 1,
+      market_status: "closed_holiday",
+      data_connection_status: "dxlink_ready",
+      kill_switch_active: false,
+      kill_switch_reason: null,
+      starting_capital: "100",
+      notes: [],
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(baseOverview), { status: 200 }))
+    );
+
+    render(<OptionsOverviewPage />);
+    await screen.findByText(/Closed \(exchange holiday\)/i);
+    expect(openedUrl).toContain("/api/options/stream");
+
+    // Emit live SSE frame updating equity and stream badge
+    const cbs = listeners.options_snapshot ?? [];
+    expect(cbs.length).toBeGreaterThan(0);
+    act(() => {
+      for (const cb of cbs) {
+        cb(
+          new MessageEvent("options_snapshot", {
+            data: JSON.stringify({
+              ts: "2026-12-15T15:00:00Z",
+              overview: { ...baseOverview, account_equity: "104.75", market_status: "open" },
+            }),
+          })
+        );
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("$104.75")).toBeInTheDocument();
+      expect(screen.getByText("LIVE SSE")).toBeInTheDocument();
+      expect(screen.getByText("Regular session open")).toBeInTheDocument();
+    });
   });
 });

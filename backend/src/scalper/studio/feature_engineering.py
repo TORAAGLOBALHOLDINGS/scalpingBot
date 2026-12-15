@@ -201,6 +201,10 @@ class OnlineStudioFeatureExtractor:
         self.last_feature_map: dict[str, float] | None = None
 
     @property
+    def cfg(self) -> FeatureConfig:
+        return self._base.cfg
+
+    @property
     def engine(self) -> FeatureEngine:
         return self._base.engine
 

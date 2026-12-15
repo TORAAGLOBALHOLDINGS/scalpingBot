@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from prometheus_client import start_http_server
-from sqlalchemy import delete, or_, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from scalper.backtest.service import WORKER_JOB_QUEUE_KEY
@@ -113,6 +113,22 @@ async def run_retention_cleanup(
             )
         )
     )
+    aged_trades = int(
+        (
+            await db.execute(
+                select(func.count()).select_from(MarketTrade).where(MarketTrade.ts < trade_cutoff)
+            )
+        ).scalar_one()
+    )
+    aged_books = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(OrderbookSnapshot)
+                .where(OrderbookSnapshot.ts < book_cutoff)
+            )
+        ).scalar_one()
+    )
     await _drop_timescale_chunks_if_hypertable(db, table_name="market_trades", cutoff=trade_cutoff)
     await _drop_timescale_chunks_if_hypertable(
         db, table_name="orderbook_snapshots", cutoff=book_cutoff
@@ -123,8 +139,8 @@ async def run_retention_cleanup(
 
     return RetentionSummary(
         pruned_sessions=int(sess_res.rowcount or 0),  # type: ignore[attr-defined]
-        pruned_trades=int(trade_res.rowcount or 0),  # type: ignore[attr-defined]
-        pruned_orderbooks=int(book_res.rowcount or 0),  # type: ignore[attr-defined]
+        pruned_trades=max(aged_trades, int(trade_res.rowcount or 0)),  # type: ignore[attr-defined]
+        pruned_orderbooks=max(aged_books, int(book_res.rowcount or 0)),  # type: ignore[attr-defined]
     )
 
 

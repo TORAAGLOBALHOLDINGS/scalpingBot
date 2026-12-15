@@ -19,6 +19,13 @@ from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from scalper.options.domain.enums import OptionRight
+from scalper.options.marketdata.calendar import (
+    EARLY_CLOSE_FORCE_EXIT_MINUTES,
+    is_us_options_early_close,
+)
+from scalper.options.marketdata.calendar import (
+    NY as NY_TZ,
+)
 
 HUNDRED = Decimal(100)
 
@@ -87,6 +94,17 @@ def evaluate_option_exit(
         )
 
     if not allow_overnight:
+        ny_loc = now.astimezone(NY_TZ)
+        early, early_reason = is_us_options_early_close(ny_loc.date())
+        if early and (ny_loc.hour * 60 + ny_loc.minute) >= EARLY_CLOSE_FORCE_EXIT_MINUTES:
+            return OptionsExitSignal(
+                pos.occ_symbol,
+                OptionsExitReason.EOD_LIQUIDATION,
+                pos.quantity,
+                current_bid,
+                ret_pct,
+                f"early-close EOD liquidation cutoff (12:45 ET, {early_reason})",
+            )
         loc = now.astimezone(ZoneInfo(timezone))
         eh, em = (int(x) for x in force_exit_time.split(":", 1))
         if loc.weekday() < 5 and (loc.hour * 60 + loc.minute) >= (eh * 60 + em):

@@ -20,6 +20,7 @@ from scalper.options.domain.enums import (
     OptionsPositionStatus,
     OptionsTradingMode,
 )
+from scalper.options.marketdata.calendar import describe_us_options_session
 from scalper.options.oms.state_machine import WORKING_ORDER_STATUSES
 from scalper.options.persistence.models import (
     OptionsAccountSnapshot,
@@ -37,20 +38,9 @@ NY = ZoneInfo("America/New_York")
 
 
 def us_equity_options_session(now: datetime) -> str:
-    """Regular-session status for U.S. equity/ETF options (09:30-16:00 ET, Mon-Fri).
-
-    Exchange holidays and early closes are NOT modelled yet; the broker remains the
-    authority and orders are additionally validated by broker dry-run before submission.
-    """
-    local = now.astimezone(NY)
-    if local.weekday() >= 5:
-        return "closed_weekend"
-    minutes = local.hour * 60 + local.minute
-    if minutes < 9 * 60 + 30:
-        return "pre_market"
-    if minutes >= 16 * 60:
-        return "after_hours"
-    return "open"
+    """Regular-session status for U.S. equity/ETF options (09:30-16:00 ET Mon-Fri, plus
+    NYSE/OPRA holidays and 13:00 ET early-close sessions)."""
+    return describe_us_options_session(now).status
 
 
 async def active_kill_switches(db: AsyncSession, user_id: uuid.UUID) -> list[OptionsKillSwitch]:
