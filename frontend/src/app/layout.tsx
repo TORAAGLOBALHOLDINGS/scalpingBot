@@ -4,9 +4,9 @@ import { AuthProvider } from "@/components/auth-provider";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Scalper — Non-Custodial BTC/USD Trading Platform",
+  title: "Scalper — Non-Custodial Multi-Asset Quant & Options Trading Suite",
   description:
-    "Non-custodial BTC/USD spot scalping research and execution platform on Coinbase Advanced Trade. Paper, sandbox, and backtest performance are hypothetical; no profits are promised or guaranteed.",
+    "Non-custodial quantitative research, paper simulation, and automated execution suite across Crypto Spot (Coinbase), U.S. Equities (Alpaca), and U.S. Options (tastytrade, Tradier, Interactive Brokers). Paper, sandbox, and backtest performance are hypothetical; no profits are promised or guaranteed.",
 };
 
 export default function RootLayout({
