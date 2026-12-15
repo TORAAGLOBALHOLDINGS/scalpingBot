@@ -262,6 +262,19 @@ export interface OptionsScoringWeights {
   validation_note: string;
 }
 
+export interface OptionsCalibrateWeightsResponse {
+  weights: OptionsScoringWeights;
+  empirically_validated: boolean;
+  snapshots_evaluated: number;
+  contracts_evaluated: number;
+  train_snapshots: number;
+  oos_snapshots: number;
+  baseline_oos_edge_pct: string;
+  calibrated_oos_edge_pct: string;
+  applied: boolean;
+  validation_note: string;
+}
+
 export interface OptionsRiskCheckItem {
   name: string;
   verdict: string;

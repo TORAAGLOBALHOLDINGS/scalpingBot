@@ -46,6 +46,8 @@ from scalper.options.api.schemas import (
     BrokerCredentialFieldOut,
     BrokerPositionOut,
     BrokerTransactionOut,
+    CalibrateWeightsOut,
+    CalibrateWeightsRequest,
     ChainExpirationSummaryOut,
     ChainSummaryOut,
     ConnectBrokerRequest,
@@ -785,8 +787,8 @@ def _risk_out(dec: OptionsRiskDecision) -> RiskValidationOut:
     )
 
 
-def _weights_out(w: ContractScoringWeights) -> ScoringWeightsOut:
-    return ScoringWeightsOut(
+def _weights_out(w: ContractScoringWeights, note: str | None = None) -> ScoringWeightsOut:
+    out = ScoringWeightsOut(
         liquidity=w.liquidity,
         spread=w.spread,
         strategy_alignment=w.strategy_alignment,
@@ -795,6 +797,9 @@ def _weights_out(w: ContractScoringWeights) -> ScoringWeightsOut:
         iv_suitability=w.iv_suitability,
         empirically_validated=w.empirically_validated,
     )
+    if note:
+        out.validation_note = note
+    return out
 
 
 @router.get("/scanner", response_model=ScannerResponseOut)
@@ -920,7 +925,8 @@ async def explore_chain(
 
 @router.get("/selection/weights", response_model=ScoringWeightsOut)
 async def get_selection_weights(user: VerifiedUser, svc: MarketRisk) -> ScoringWeightsOut:
-    return _weights_out(svc.get_scoring_weights(user))
+    w, note = svc.get_scoring_weights_with_note(user)
+    return _weights_out(w, note)
 
 
 @router.put("/selection/weights", response_model=ScoringWeightsOut)
@@ -935,8 +941,37 @@ async def put_selection_weights(
         delta_suitability=body.delta_suitability,
         affordability=body.affordability,
         iv_suitability=body.iv_suitability,
+        empirically_validated=False,
     )
     return _weights_out(await svc.update_scoring_weights(user, w))
+
+
+@router.post("/selection/weights/calibrate", response_model=CalibrateWeightsOut)
+async def calibrate_selection_weights(
+    body: CalibrateWeightsRequest,
+    user: VerifiedUser,
+    svc: MarketRisk,
+    limiter: Limiter,
+) -> CalibrateWeightsOut:
+    await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
+    res, applied = await svc.calibrate_scoring_weights(
+        user,
+        underlyings=body.underlyings,
+        lookback_days=body.lookback_days,
+        apply_if_validated=body.apply_if_validated,
+    )
+    return CalibrateWeightsOut(
+        weights=_weights_out(res.weights, res.validation_note),
+        empirically_validated=res.empirically_validated,
+        snapshots_evaluated=res.snapshots_evaluated,
+        contracts_evaluated=res.contracts_evaluated,
+        train_snapshots=res.train_snapshots,
+        oos_snapshots=res.oos_snapshots,
+        baseline_oos_edge_pct=res.baseline_oos_edge_pct,
+        calibrated_oos_edge_pct=res.calibrated_oos_edge_pct,
+        applied=applied,
+        validation_note=res.validation_note,
+    )
 
 
 @router.post("/contracts/rank", response_model=ContractRankResponseOut)

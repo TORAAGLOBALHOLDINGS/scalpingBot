@@ -23,7 +23,7 @@ flowchart TB
   subgraph OPT_DOMAIN["scalper.options (AST-Enforced Boundary)"]
     BRK["brokers/ BrokerAdapter + tastytrade REST + DXLink WS"]
     MD["marketdata/ QuoteCache, Freshness, Scanner, Enriched Chains"]
-    SEL["selection/ Configurable 6-Factor Contract Selector"]
+    SEL["selection/ 6-Factor Contract Selector + Empirical Weight Calibrator"]
     RISK["risk/ 13-Check OptionsRiskEngine + Exit Evaluator + Kill Switch"]
     OMS["oms/ State Machine, Preview HMAC, Idempotency, Reconciler"]
     PAPER["paper/ Isolated Paper Account, Bid/Ask Fills, T+1 Settlement"]

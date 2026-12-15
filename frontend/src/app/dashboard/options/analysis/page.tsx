@@ -1,6 +1,6 @@
 "use client";
 
-import { Award, Save, Search } from "lucide-react";
+import { Award, FlaskConical, Save, Search } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { ErrorBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -8,7 +8,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Select } from "@/components/ui/input";
 import { ApiClientError, apiFetch } from "@/lib/api";
-import type { OptionsContractRankResponse, OptionsScoringWeights } from "@/lib/options-types";
+import type {
+  OptionsCalibrateWeightsResponse,
+  OptionsContractRankResponse,
+  OptionsScoringWeights,
+} from "@/lib/options-types";
 
 export default function OptionsContractAnalysisPage() {
   const [symbol, setSymbol] = useState("F");
@@ -21,6 +25,7 @@ export default function OptionsContractAnalysisPage() {
   const [wDelta, setWDelta] = useState("15");
   const [wAff, setWAff] = useState("15");
   const [wIv, setWIv] = useState("10");
+  const [empiricallyValidated, setEmpiricallyValidated] = useState(false);
   const [weightsNote, setWeightsNote] = useState("");
 
   const [report, setReport] = useState<OptionsContractRankResponse | null>(null);
@@ -44,6 +49,7 @@ export default function OptionsContractAnalysisPage() {
       setWDelta(w.delta_suitability);
       setWAff(w.affordability);
       setWIv(w.iv_suitability);
+      setEmpiricallyValidated(Boolean(w.empirically_validated));
       setWeightsNote(w.validation_note);
     } catch {
       // keep defaults on initial mount
@@ -72,10 +78,41 @@ export default function OptionsContractAnalysisPage() {
         method: "PUT",
         body: JSON.stringify(currentWeightsPayload()),
       });
+      setEmpiricallyValidated(Boolean(saved.empirically_validated));
       setWeightsNote(saved.validation_note);
       setStatus("Saved contract selection scoring weights (sum = 100%).");
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to save scoring weights.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCalibrateWeights = async () => {
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const cal = await apiFetch<OptionsCalibrateWeightsResponse>(
+        "/api/options/selection/weights/calibrate",
+        {
+          method: "POST",
+          body: JSON.stringify({ lookback_days: 30, apply_if_validated: true }),
+        }
+      );
+      setWLiq(cal.weights.liquidity);
+      setWSpr(cal.weights.spread);
+      setWAlign(cal.weights.strategy_alignment);
+      setWDelta(cal.weights.delta_suitability);
+      setWAff(cal.weights.affordability);
+      setWIv(cal.weights.iv_suitability);
+      setEmpiricallyValidated(cal.empirically_validated);
+      setWeightsNote(cal.validation_note);
+      setStatus(cal.validation_note);
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError ? err.message : "Empirical weight calibration failed."
+      );
     } finally {
       setBusy(false);
     }
@@ -125,7 +162,15 @@ export default function OptionsContractAnalysisPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Scoring Model Weights (Must Sum to 100%)</CardTitle>
+          <CardTitle className="flex flex-wrap items-center justify-between gap-2">
+            <span>Scoring Model Weights (Must Sum to 100%)</span>
+            <Badge
+              variant={empiricallyValidated ? "emerald" : "amber"}
+              data-testid="options-weights-validation-badge"
+            >
+              {empiricallyValidated ? "EMPIRICALLY VALIDATED" : "HEURISTIC DEFAULTS"}
+            </Badge>
+          </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -158,9 +203,19 @@ export default function OptionsContractAnalysisPage() {
             <span className="text-[11px] text-amber-200/90">
               {weightsNote || "Unvalidated heuristic defaults until calibrated on historical options data."}
             </span>
-            <Button size="sm" variant="secondary" onClick={() => void handleSaveWeights()} disabled={busy}>
-              <Save className="h-3.5 w-3.5" /> Save Weights
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void handleCalibrateWeights()}
+                disabled={busy}
+              >
+                <FlaskConical className="h-3.5 w-3.5" /> Calibrate on Historical Chains
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => void handleSaveWeights()} disabled={busy}>
+                <Save className="h-3.5 w-3.5" /> Save Weights
+              </Button>
+            </div>
           </div>
         </CardContent>
       </Card>

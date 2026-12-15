@@ -12,6 +12,7 @@ from redis.asyncio import Redis
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from scalper.core.audit import record_audit
 from scalper.core.errors import AppError
@@ -56,6 +57,10 @@ from scalper.options.risk.engine import (
     OptionsRiskDecision,
     OptionsRiskEngine,
     OptionsRiskLimits,
+)
+from scalper.options.selection.calibrator import (
+    WeightCalibrationResult,
+    calibrate_contract_scoring_weights,
 )
 from scalper.options.selection.selector import (
     ContractScoringWeights,
@@ -472,11 +477,16 @@ class OptionsMarketAndRiskService:
         return enriched, data_status
 
     # ------------------------------------------------ M4 Weights & Contract Selector
-    def get_scoring_weights(self, user: User) -> ContractScoringWeights:
+    def get_scoring_weights_with_note(self, user: User) -> tuple[ContractScoringWeights, str]:
+        default_note = (
+            "Default heuristic weights — not yet empirically calibrated against qualified "
+            "historical options chain backtests."
+        )
         raw = (user.preferences or {}).get(WEIGHTS_PREF_KEY)
         if not isinstance(raw, dict):
-            return ContractScoringWeights()
+            return ContractScoringWeights(), default_note
         try:
+            emp = bool(raw.get("empirically_validated", False))
             w = ContractScoringWeights(
                 liquidity=Decimal(str(raw.get("liquidity", "20"))),
                 spread=Decimal(str(raw.get("spread", "20"))),
@@ -484,23 +494,36 @@ class OptionsMarketAndRiskService:
                 delta_suitability=Decimal(str(raw.get("delta_suitability", "15"))),
                 affordability=Decimal(str(raw.get("affordability", "15"))),
                 iv_suitability=Decimal(str(raw.get("iv_suitability", "10"))),
-                empirically_validated=False,
+                empirically_validated=emp,
             )
             w.validate()
-            return w
+            note = str(raw.get("validation_note") or default_note) if emp else default_note
+            return w, note
         except (ValueError, ArithmeticError):
-            return ContractScoringWeights()
+            return ContractScoringWeights(), default_note
+
+    def get_scoring_weights(self, user: User) -> ContractScoringWeights:
+        w, _ = self.get_scoring_weights_with_note(user)
+        return w
 
     async def update_scoring_weights(
-        self, user: User, weights: ContractScoringWeights
+        self,
+        user: User,
+        weights: ContractScoringWeights,
+        *,
+        validation_note: str | None = None,
     ) -> ContractScoringWeights:
         try:
             weights.validate()
         except ValueError as exc:
             raise AppError(422, "invalid_scoring_weights", str(exc)) from None
         prefs = dict(user.preferences or {})
-        prefs[WEIGHTS_PREF_KEY] = weights.to_json()
+        payload = weights.to_json()
+        if validation_note:
+            payload["validation_note"] = validation_note
+        prefs[WEIGHTS_PREF_KEY] = payload
         user.preferences = prefs
+        flag_modified(user, "preferences")
         record_audit(
             self.db,
             action="options.selection_weights.update",
@@ -508,10 +531,50 @@ class OptionsMarketAndRiskService:
             entity_type="options_selection_weights",
             ip_address=self.ip,
             request_id=self.request_id,
-            details=weights.to_json(),
+            details=payload,
         )
         await self.db.commit()
         return weights
+
+    async def calibrate_scoring_weights(
+        self,
+        user: User,
+        *,
+        underlyings: list[str] | None = None,
+        lookback_days: int = 30,
+        apply_if_validated: bool = True,
+    ) -> tuple[WeightCalibrationResult, bool]:
+        profile = await self.config.get_default_profile(user)
+        res = await calibrate_contract_scoring_weights(
+            self.db,
+            profile,
+            underlyings=underlyings,
+            lookback_days=lookback_days,
+        )
+        applied = False
+        if apply_if_validated and res.empirically_validated:
+            await self.update_scoring_weights(
+                user,
+                res.weights,
+                validation_note=res.validation_note,
+            )
+            applied = True
+        else:
+            record_audit(
+                self.db,
+                action="options.selection_weights.calibrate",
+                user_id=user.id,
+                entity_type="options_selection_weights",
+                ip_address=self.ip,
+                request_id=self.request_id,
+                details={
+                    "empirically_validated": res.empirically_validated,
+                    "snapshots_evaluated": res.snapshots_evaluated,
+                    "applied": False,
+                },
+            )
+            await self.db.commit()
+        return res, applied
 
     async def rank_contracts_for_underlying(
         self,

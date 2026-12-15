@@ -97,3 +97,8 @@ Required columns: `occ_symbol`, `ts`, `bid`, `ask` (optional: `delta`, `gamma`, 
 
 ### B. Automated Post-Market Performance Rollup
 `options-engine` automatically persists an idempotent daily `options_performance_snapshots` record 5 minutes after market close (`16:05 ET` regular session, or `13:05 ET` on NYSE/OPRA early-close sessions). Snapshots can also be triggered on demand from **Options Trading → Performance Analytics** (`POST /api/options/performance/rollup`).
+
+### C. Empirical Contract-Scoring Weight Calibration (§6)
+To calibrate the 6-factor `ContractScoringWeights` against archived multi-strike chain snapshots in `options_market_quotes` using a chronological 70% Train / 30% Out-of-Sample split (with anti-lottery bounds `delta_suitability >= 10%` and `affordability <= 25%`):
+- Click **Calibrate on Historical Chains** on **Options Trading → Contract Analysis** (`POST /api/options/selection/weights/calibrate`).
+- Manual weight edits (`PUT /api/options/selection/weights`) automatically reset `empirically_validated` back to `false` to preserve provenance honesty.

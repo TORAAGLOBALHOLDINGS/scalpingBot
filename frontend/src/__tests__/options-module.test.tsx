@@ -484,6 +484,34 @@ describe("Options Trading Module UI & Strict Separation", () => {
             { status: 200 }
           );
         }
+        if (url.endsWith("/api/options/selection/weights/calibrate")) {
+          return new Response(
+            JSON.stringify({
+              weights: {
+                liquidity: "25",
+                spread: "25",
+                strategy_alignment: "15",
+                delta_suitability: "15",
+                affordability: "10",
+                iv_suitability: "10",
+                empirically_validated: true,
+                validation_note:
+                  "Empirically calibrated on 12 historical multi-strike chain snapshots.",
+              },
+              empirically_validated: true,
+              applied: true,
+              snapshots_evaluated: 12,
+              contracts_evaluated: 8,
+              train_snapshots: 8,
+              oos_snapshots: 4,
+              baseline_oos_edge_pct: "-3.10",
+              calibrated_oos_edge_pct: "2.45",
+              validation_note:
+                "Empirically calibrated on 12 historical multi-strike chain snapshots.",
+            }),
+            { status: 200 }
+          );
+        }
         if (url.endsWith("/api/options/contracts/rank")) {
           return new Response(
             JSON.stringify({
@@ -588,6 +616,17 @@ describe("Options Trading Module UI & Strict Separation", () => {
     u2();
 
     const { unmount: u3 } = render(<OptionsContractAnalysisPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("options-weights-validation-badge")).toHaveTextContent(
+        "HEURISTIC DEFAULTS"
+      );
+    });
+    await user.click(screen.getByRole("button", { name: /calibrate on historical chains/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-weights-validation-badge")).toHaveTextContent(
+        "EMPIRICALLY VALIDATED"
+      );
+    });
     await user.click(await screen.findByRole("button", { name: /run contract selector/i }));
     await waitFor(() => {
       expect(screen.getByTestId("options-rank-report")).toHaveTextContent("premium_ceiling: 10");

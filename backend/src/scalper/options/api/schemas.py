@@ -430,6 +430,27 @@ class ScoringWeightsOut(BaseModel):
     )
 
 
+class CalibrateWeightsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    underlyings: list[str] | None = None
+    lookback_days: int = Field(default=30, ge=1, le=365)
+    apply_if_validated: bool = True
+
+
+class CalibrateWeightsOut(BaseModel):
+    weights: ScoringWeightsOut
+    empirically_validated: bool
+    snapshots_evaluated: int
+    contracts_evaluated: int
+    train_snapshots: int
+    oos_snapshots: int
+    baseline_oos_edge_pct: DecimalStr
+    calibrated_oos_edge_pct: DecimalStr
+    applied: bool
+    validation_note: str
+
+
 class RiskCheckOut(BaseModel):
     name: str
     verdict: str

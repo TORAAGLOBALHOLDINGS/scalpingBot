@@ -8,6 +8,7 @@ Response shapes follow the tastytrade Open API: dasherized keys, single objects 
 
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -23,6 +24,7 @@ from scalper.options.brokers.base import (
     BrokerError,
     BrokerPosition,
     BrokerTransaction,
+    BrokerUnavailable,
     ChainExpiration,
     ChainStrike,
     OptionChain,
@@ -406,12 +408,23 @@ class TastytradeAdapter:
             limit_price=limit_price,
             time_in_force=time_in_force,
         )
-        payload = await self._client.post(
-            f"/accounts/{acct}/orders/dry-run",
-            body,
-            log_path="/accounts/{acct}/orders/dry-run",
-        )
-        return parse_dry_run_response(_data(payload))
+        # /orders/dry-run is a pure read-only preflight simulation (never creates an order),
+        # so transient 5xx responses from tastytrade sandbox/prod can be safely retried.
+        last_exc: BrokerUnavailable | None = None
+        for attempt in range(3):
+            try:
+                payload = await self._client.post(
+                    f"/accounts/{acct}/orders/dry-run",
+                    body,
+                    log_path="/accounts/{acct}/orders/dry-run",
+                )
+                return parse_dry_run_response(_data(payload))
+            except BrokerUnavailable as exc:
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(self._client._backoff * (2**attempt))
+        assert last_exc is not None
+        raise last_exc
 
     async def submit_order(
         self,
@@ -453,39 +466,83 @@ class TastytradeAdapter:
         oid = broker_order_id.strip()
         if not oid:
             raise BrokerError("missing broker_order_id")
-        tif_map = {
-            OptionsTimeInForce.DAY: "Day",
-            OptionsTimeInForce.IOC: "IOC",
-            OptionsTimeInForce.GTC: "GTC",
-        }
-        # Fetch current order to preserve leg action & effect cleanly on PUT replace
+        # Fetch current order to preserve OCC leg, action, & price-effect cleanly on PUT replace
         existing = await self.get_order(acct, oid)
-        effect = "Debit" if existing.action is OptionsOrderAction.BUY_TO_OPEN else "Credit"
-        body = {
-            "time-in-force": tif_map[time_in_force],
-            "order-type": "Limit",
-            "price": str(limit_price),
-            "price-effect": effect,
-        }
-        payload = await self._client.put(
-            f"/accounts/{acct}/orders/{quote(oid, safe='')}",
-            body,
-            log_path="/accounts/{acct}/orders/{id}",
+        body = build_tastytrade_option_order_payload(
+            occ_symbol=existing.occ_symbol,
+            action=existing.action,
+            quantity=quantity,
+            limit_price=limit_price,
+            time_in_force=time_in_force,
+            client_order_id=existing.client_order_id,
         )
-        return parse_tastytrade_order(_data(payload))
+        # PUT /orders/{id} targets a specific existing broker_order_id; on transient 5xx,
+        # verify via get_order whether `oid` is still unreplaced before retrying PUT.
+        last_exc: BrokerUnavailable | None = None
+        for attempt in range(4):
+            try:
+                payload = await self._client.put(
+                    f"/accounts/{acct}/orders/{quote(oid, safe='')}",
+                    body,
+                    log_path="/accounts/{acct}/orders/{id}",
+                )
+                return parse_tastytrade_order(_data(payload))
+            except BrokerUnavailable as exc:
+                last_exc = exc
+                try:
+                    cur = await self.get_order(acct, oid)
+                    if cur.status.is_terminal:
+                        recent = await self.list_orders(acct, limit=15)
+                        replaced = next(
+                            (
+                                o
+                                for o in recent
+                                if o.broker_order_id != oid
+                                and o.occ_symbol == existing.occ_symbol
+                                and o.action is existing.action
+                                and o.limit_price == limit_price
+                            ),
+                            None,
+                        )
+                        if replaced is not None:
+                            return replaced
+                        return cur
+                except BrokerUnavailable:
+                    pass
+                if attempt < 3:
+                    await asyncio.sleep(self._client._backoff * (2**attempt))
+        assert last_exc is not None
+        raise last_exc
 
     async def cancel_order(self, account_number: str, broker_order_id: str) -> BrokerOrderSnapshot:
         acct = validate_account_number(account_number)
         oid = broker_order_id.strip()
         if not oid:
             raise BrokerError("missing broker_order_id")
-        payload = await self._client.delete(
-            f"/accounts/{acct}/orders/{quote(oid, safe='')}",
-            log_path="/accounts/{acct}/orders/{id}",
-        )
-        if not payload:
-            return await self.get_order(acct, oid)
-        return parse_tastytrade_order(_data(payload))
+        # Canceling a specific broker_order_id is idempotent and can never create an order;
+        # on transient 5xx/timeout, inspect authoritative order state before retrying DELETE.
+        last_exc: BrokerUnavailable | None = None
+        for attempt in range(3):
+            try:
+                payload = await self._client.delete(
+                    f"/accounts/{acct}/orders/{quote(oid, safe='')}",
+                    log_path="/accounts/{acct}/orders/{id}",
+                )
+                if not payload:
+                    return await self.get_order(acct, oid)
+                return parse_tastytrade_order(_data(payload))
+            except BrokerUnavailable as exc:
+                last_exc = exc
+                try:
+                    cur = await self.get_order(acct, oid)
+                    if cur.status.is_terminal:
+                        return cur
+                except BrokerUnavailable:
+                    pass
+                if attempt < 2:
+                    await asyncio.sleep(self._client._backoff * (2**attempt))
+        assert last_exc is not None
+        raise last_exc
 
     async def get_order(self, account_number: str, broker_order_id: str) -> BrokerOrderSnapshot:
         acct = validate_account_number(account_number)

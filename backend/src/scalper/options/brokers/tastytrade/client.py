@@ -46,7 +46,7 @@ BASE_URLS: dict[OptionsEnvironment, str] = {
 }
 USER_AGENT = "scalper/0.5"
 DEFAULT_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
-MAX_GET_ATTEMPTS = 3
+MAX_GET_ATTEMPTS = 4
 
 BROKER_REQUESTS = Counter(
     "scalper_options_broker_requests_total",

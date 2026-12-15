@@ -251,3 +251,140 @@ async def test_tastytrade_dry_run_submit_replace_cancel_list_and_no_post_retry_o
         assert post_orders_attempts == 1
     finally:
         await adapter.close()
+
+
+async def test_tastytrade_dry_run_and_cancel_recover_from_transient_5xx() -> None:
+    dry_hits = 0
+    put_hits = 0
+    del_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal dry_hits, put_hits, del_hits
+        path = request.url.path
+        if path == "/oauth/token":
+            return httpx.Response(200, json={"access_token": "tok-5xx-test", "expires_in": 900})
+        if path == "/accounts/5WP82027/orders/dry-run" and request.method == "POST":
+            dry_hits += 1
+            if dry_hits == 1:
+                return httpx.Response(500, json={"error": {"code": "server_error"}})
+            return httpx.Response(
+                201,
+                json={
+                    "data": {
+                        "order": {"status": "Received"},
+                        "fee-calculation": {"total-fees": "1.14"},
+                    }
+                },
+            )
+        if path == "/accounts/5WP82027/orders/9901" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "9901",
+                        "status": "Live",
+                        "price": "0.01",
+                        "source": "opt-r1",
+                        "legs": [
+                            {
+                                "instrument-type": "Equity Option",
+                                "symbol": "F     261231C00011000",
+                                "quantity": 1,
+                                "action": "Buy to Open",
+                                "fills": [],
+                            }
+                        ],
+                    }
+                },
+            )
+        if path == "/accounts/5WP82027/orders/9901" and request.method == "PUT":
+            put_hits += 1
+            if put_hits == 1:
+                return httpx.Response(500, json={"error": {"code": "server_error"}})
+            body = json.loads(request.content.decode())
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "9902",
+                        "status": "Live",
+                        "price": body["price"],
+                        "source": "opt-r1",
+                        "legs": body["legs"],
+                    }
+                },
+            )
+        if path == "/accounts/5WP82027/orders/9902" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "9902",
+                        "status": "Live" if del_hits < 2 else "Cancelled",
+                        "price": "0.02",
+                        "legs": [
+                            {
+                                "instrument-type": "Equity Option",
+                                "symbol": "F     261231C00011000",
+                                "quantity": 1,
+                                "action": "Buy to Open",
+                                "fills": [],
+                            }
+                        ],
+                    }
+                },
+            )
+        if path == "/accounts/5WP82027/orders/9902" and request.method == "DELETE":
+            del_hits += 1
+            if del_hits == 1:
+                return httpx.Response(500, json={"error": {"code": "server_error"}})
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "id": "9902",
+                        "status": "Cancelled",
+                        "price": "0.02",
+                        "legs": [
+                            {
+                                "instrument-type": "Equity Option",
+                                "symbol": "F     261231C00011000",
+                                "quantity": 1,
+                                "action": "Buy to Open",
+                                "fills": [],
+                            }
+                        ],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    adapter = TastytradeAdapter(
+        OptionsEnvironment.SANDBOX,
+        BrokerCredentials("cid", "csec", "rtok"),
+        transport=httpx.MockTransport(handler),
+        backoff_base=0.001,
+    )
+    try:
+        dry = await adapter.dry_run_order(
+            "5WP82027",
+            occ_symbol="F     261231C00011000",
+            action=OptionsOrderAction.BUY_TO_OPEN,
+            quantity=1,
+            limit_price=Decimal("0.01"),
+        )
+        assert dry.approved is True
+        assert dry_hits == 2
+
+        rep = await adapter.replace_order(
+            "5WP82027", "9901", quantity=1, limit_price=Decimal("0.02")
+        )
+        assert rep.broker_order_id == "9902"
+        assert rep.limit_price == Decimal("0.02")
+        assert put_hits == 2
+
+        canc = await adapter.cancel_order("5WP82027", "9902")
+        assert canc.status is OptionsOrderStatus.CANCELED
+        assert del_hits == 2
+    finally:
+        await adapter.close()

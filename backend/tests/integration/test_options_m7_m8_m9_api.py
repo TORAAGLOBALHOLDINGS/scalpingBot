@@ -137,6 +137,60 @@ async def test_m7_m8_m9_backtest_journal_performance_ml_genai_and_live_gate(
         assert bt_qual["is_approximation"] is False
         assert bt_qual["data_quality"] == "qualified_historical_chains"
 
+        # --- M7c: Empirical 6-factor contract-scoring weight calibration (§6)
+        recent_base = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(
+            hours=3
+        )
+        cal_csv = ["occ_symbol,ts,bid,ask,delta,implied_volatility,underlying_price"]
+        for i in range(8):
+            q_ts = (recent_base + timedelta(minutes=5 * i)).isoformat()
+            atm_bid = Decimal("0.11") + Decimal(i) * Decimal("0.02")
+            atm_ask = atm_bid + Decimal("0.01")
+            spot_now = Decimal("11.10") + Decimal(i) * Decimal("0.04")
+            cal_csv.append(f"F261231C00011000,{q_ts},{atm_bid},{atm_ask},0.52,0.30,{spot_now}")
+            cal_csv.append(f"F261231C00014000,{q_ts},0.03,0.05,0.11,0.52,{spot_now}")
+        cal_imp = await api.client.post(
+            "/api/options/backtests/import-quotes",
+            json={
+                "format": "csv",
+                "payload": "\n".join(cal_csv),
+                "source": "opra_csv",
+                "derive_underlying_bars": False,
+            },
+        )
+        assert cal_imp.status_code == 201, cal_imp.text
+
+        cal_res = await api.client.post(
+            "/api/options/selection/weights/calibrate",
+            json={"underlyings": ["F"], "lookback_days": 30, "apply_if_validated": True},
+        )
+        assert cal_res.status_code == 200, cal_res.text
+        cal_json = cal_res.json()
+        assert cal_json["empirically_validated"] is True
+        assert cal_json["applied"] is True
+        assert cal_json["snapshots_evaluated"] >= 8
+        assert cal_json["oos_snapshots"] >= 2
+        assert cal_json["weights"]["empirically_validated"] is True
+
+        w_after_cal = (await api.client.get("/api/options/selection/weights")).json()
+        assert w_after_cal["empirically_validated"] is True
+        assert "Empirically calibrated" in w_after_cal["validation_note"]
+
+        # Manual PUT override resets empirically_validated back to False (honest provenance)
+        w_manual = await api.client.put(
+            "/api/options/selection/weights",
+            json={
+                "liquidity": "20",
+                "spread": "20",
+                "strategy_alignment": "20",
+                "delta_suitability": "15",
+                "affordability": "15",
+                "iv_suitability": "10",
+            },
+        )
+        assert w_manual.status_code == 200, w_manual.text
+        assert w_manual.json()["empirically_validated"] is False
+
         # --- M7: Trade Journal, Fee-Drag Attribution & 16:05 ET Post-Market Performance Rollup
         j_create = await api.client.post(
             "/api/options/journal",
