@@ -163,3 +163,21 @@ groups:
         annotations:
           summary: "Options brokerage API error or timeout spike"
           description: "tastytrade REST integration reported >3 timeouts or 5xx responses in 5m. Inspect UNKNOWN orders via Options Reconciler."
+
+      - alert: OptionsPositionDiscrepancyDetected
+        expr: scalper_options_position_discrepancies > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Options position discrepancy detected between local ledger and brokerage"
+          description: "Automated OptionsReconciler detected >=1 contract mismatch between options_positions and broker holdings. Inspect Options Trading -> Order Management -> Reconcile Broker immediately."
+
+      - alert: OptionsUnresolvedUnknownOrder
+        expr: scalper_options_unresolved_unknown_orders > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Unresolved UNKNOWN live options order requires operator review"
+          description: "A timed-out live options order remains in UNKNOWN status after automated broker reconciliation."

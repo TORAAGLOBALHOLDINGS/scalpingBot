@@ -11,6 +11,7 @@ import type {
   OptionsOrder,
   OptionsOrderDetail,
   OptionsReconciliationReport,
+  OptionsSubsystemHealth,
 } from "@/lib/options-types";
 
 function money(v: string | null | undefined): string {
@@ -25,6 +26,7 @@ export default function OptionsOrdersPage() {
   const [selected, setSelected] = useState<OptionsOrderDetail | null>(null);
   const [editPrice, setEditPrice] = useState<Record<string, string>>({});
   const [recon, setRecon] = useState<OptionsReconciliationReport | null>(null);
+  const [health, setHealth] = useState<OptionsSubsystemHealth | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,7 +34,12 @@ export default function OptionsOrdersPage() {
     setError(null);
     try {
       const qs = statusFilter ? `?status_filter=${encodeURIComponent(statusFilter)}` : "";
-      setOrders(await apiFetch<OptionsOrder[]>(`/api/options/orders${qs}`));
+      const [ordRes, hlthRes] = await Promise.all([
+        apiFetch<OptionsOrder[]>(`/api/options/orders${qs}`),
+        apiFetch<OptionsSubsystemHealth>("/api/options/health").catch(() => null),
+      ]);
+      setOrders(ordRes);
+      if (hlthRes) setHealth(hlthRes);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load options orders.");
     }
@@ -142,6 +149,41 @@ export default function OptionsOrdersPage() {
       </div>
 
       <ErrorBanner message={error} />
+
+      {health && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-elevated/50 px-4 py-2 text-xs text-slate-300"
+          data-testid="options-account-streamer-bar"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={health.account_streamer_up ? "emerald" : "amber"}>
+              {health.account_streamer_up
+                ? "ACCOUNT STREAMER LIVE"
+                : "REST RECONCILER STANDBY"}
+            </Badge>
+            {health.subscribed_accounts.length > 0 && (
+              <span className="font-mono text-[11px] text-slate-400">
+                Accounts: {health.subscribed_accounts.join(", ")}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
+            <span>
+              Last auto-reconcile:{" "}
+              <strong className="text-slate-200">
+                {health.last_reconciled_at
+                  ? new Date(health.last_reconciled_at).toLocaleTimeString()
+                  : "pending"}
+              </strong>
+            </span>
+            <Badge
+              variant={health.position_discrepancies_count > 0 ? "rose" : "emerald"}
+            >
+              Discrepancies: {health.position_discrepancies_count}
+            </Badge>
+          </div>
+        </div>
+      )}
 
       {recon && (
         <div className="rounded-lg border border-violet-500/40 bg-violet-500/10 px-4 py-2.5 text-xs text-violet-100">

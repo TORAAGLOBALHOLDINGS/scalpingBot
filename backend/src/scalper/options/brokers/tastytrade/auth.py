@@ -59,6 +59,10 @@ class TastytradeTokenManager:
     def rotated_refresh_token(self) -> str | None:
         return self._rotated_refresh
 
+    @property
+    def remaining_ttl_seconds(self) -> float:
+        return max(0.0, float(self._expires_at - self._clock()))
+
     def invalidate(self) -> None:
         self._token = None
         self._expires_at = 0.0

@@ -124,7 +124,11 @@ from scalper.options.brokers.tastytrade.dxlink import WsConnectFn, default_dxlin
 from scalper.options.domain.enums import OptionsTradingMode
 from scalper.options.marketdata.chains import ChainFilterSpec, EnrichedOptionLeg
 from scalper.options.marketdata.quotes import OptionQuote, get_options_quote_cache
-from scalper.options.marketdata.redis_bus import hydrate_options_cache_from_redis
+from scalper.options.marketdata.redis_bus import (
+    hydrate_options_cache_from_redis,
+    publish_options_reconcile_status_to_redis,
+    read_options_reconcile_status_from_redis,
+)
 from scalper.options.oms.order_manager import (
     OptionsOrderManager,
     PaperAccountSummary,
@@ -1281,10 +1285,29 @@ async def cancel_options_order(
 
 @router.post("/orders/reconcile", response_model=ReconciliationReportOut)
 async def reconcile_options_orders_and_positions(
-    user: VerifiedUser, oms: OrderMgr, limiter: Limiter
+    user: VerifiedUser, oms: OrderMgr, limiter: Limiter, redis: OptionsRedisDep
 ) -> ReconciliationReportOut:
     await enforce_limit(limiter, OPTIONS_BROKER_READ_USER, str(user.id))
     rep = await oms.reconcile_with_broker(user)
+    prev = await read_options_reconcile_status_from_redis(redis)
+    last_ev = (
+        datetime.fromisoformat(str(prev["last_account_event_at"]))
+        if prev and prev.get("last_account_event_at")
+        else None
+    )
+    await publish_options_reconcile_status_to_redis(
+        redis,
+        account_streamer_up=bool(prev.get("account_streamer_up")) if prev else False,
+        subscribed_accounts=list(prev.get("subscribed_accounts") or []) if prev else [],
+        last_account_event_at=last_ev,
+        last_reconciled_at=rep.checked_at,
+        orders_checked=rep.orders_checked,
+        unknown_orders_resolved=rep.unknown_orders_resolved,
+        orders_updated=rep.orders_updated,
+        unresolved_unknown_count=len(rep.unresolved_unknown_order_ids),
+        positions_matched=rep.positions_matched,
+        position_discrepancies_count=len(rep.position_discrepancies),
+    )
     return ReconciliationReportOut(
         checked_at=rep.checked_at,
         orders_checked=rep.orders_checked,
@@ -2125,6 +2148,17 @@ async def options_subsystem_health(
 ) -> OptionsHealthOut:
     qcache = get_options_quote_cache()
     await hydrate_options_cache_from_redis(redis, qcache, include_bars=False)
+    rec = await read_options_reconcile_status_from_redis(redis) or {}
+    last_ev = (
+        datetime.fromisoformat(str(rec["last_account_event_at"]))
+        if rec.get("last_account_event_at")
+        else None
+    )
+    last_rec = (
+        datetime.fromisoformat(str(rec["last_reconciled_at"]))
+        if rec.get("last_reconciled_at")
+        else None
+    )
     return OptionsHealthOut(
         status="ok",
         options_live_trading_enabled=settings.options_live_trading_enabled,
@@ -2132,6 +2166,12 @@ async def options_subsystem_health(
         market_status=us_equity_options_session(datetime.now(UTC)),
         cached_option_quotes=qcache.option_quotes_count,
         last_dxlink_event_at=qcache.last_stream_event_at,
+        account_streamer_up=bool(rec.get("account_streamer_up")),
+        subscribed_accounts=[str(s) for s in (rec.get("subscribed_accounts") or [])],
+        last_account_event_at=last_ev,
+        last_reconciled_at=last_rec,
+        position_discrepancies_count=int(rec.get("position_discrepancies_count") or 0),
+        unresolved_unknown_orders_count=int(rec.get("unresolved_unknown_count") or 0),
         required_confirmation_phrase=OptionsBrokerageService.LIVE_CONFIRMATION_PHRASE,
     )
 

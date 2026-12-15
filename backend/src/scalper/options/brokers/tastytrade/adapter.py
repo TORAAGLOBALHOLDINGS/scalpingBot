@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import UTC, date, datetime
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import quote
@@ -388,6 +389,22 @@ class TastytradeAdapter:
         if not isinstance(token, str) or not isinstance(url, str) or not url.startswith("wss://"):
             raise BrokerError("tastytrade quote token response missing token or dxlink-url")
         return QuoteStreamToken(token=token, websocket_url=url, level=data.get("level"))
+
+    async def get_account_stream_token_and_expiry(
+        self, account_numbers: Sequence[str]
+    ) -> tuple[str, str, tuple[str, ...], datetime]:
+        """Mint/fetch an OAuth2 access token and environment streamer URL for Account Streamer."""
+        accts = tuple(validate_account_number(a) for a in account_numbers if a.strip())
+        if not accts:
+            raise BrokerError("at least one tastytrade account number is required")
+        token = await self._client.tokens.access_token()
+        ttl_s = max(60.0, self._client.tokens.remaining_ttl_seconds)
+        ws_url = (
+            "wss://streamer.cert.tastyworks.com"
+            if self.environment is OptionsEnvironment.SANDBOX
+            else "wss://streamer.tastyworks.com"
+        )
+        return ws_url, token, accts, datetime.now(UTC) + timedelta(seconds=ttl_s)
 
     # ------------------------------------------------- M9 Live Order Execution
     async def dry_run_order(

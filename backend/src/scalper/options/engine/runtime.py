@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -24,6 +25,12 @@ from scalper.core.redis import close_redis, get_redis
 from scalper.db.models.identity import User
 from scalper.options.brokers.base import QuoteStreamToken
 from scalper.options.brokers.registry import build_broker_adapter
+from scalper.options.brokers.tastytrade.account_streamer import (
+    AccountStreamerEvent,
+    AccountStreamSession,
+    PersistentAccountStreamer,
+)
+from scalper.options.brokers.tastytrade.adapter import TastytradeAdapter
 from scalper.options.brokers.tastytrade.dxlink import PersistentDxlinkStreamer
 from scalper.options.domain.enums import (
     OptionsAccountStatus,
@@ -32,7 +39,11 @@ from scalper.options.domain.enums import (
     OptionsTradingMode,
 )
 from scalper.options.marketdata.quotes import OptionsQuoteCache, get_options_quote_cache
-from scalper.options.marketdata.redis_bus import publish_options_quotes_to_redis
+from scalper.options.marketdata.redis_bus import (
+    publish_options_quotes_to_redis,
+    publish_options_reconcile_status_to_redis,
+    read_options_reconcile_status_from_redis,
+)
 from scalper.options.oms.order_manager import OptionsOrderManager, derive_preview_secret
 from scalper.options.persistence.models import (
     OptionsBrokerageAccount,
@@ -82,6 +93,28 @@ OPTIONS_ENGINE_UP = Gauge(
 OPTIONS_DXLINK_STREAMER_UP = Gauge(
     "scalper_options_dxlink_streamer_up",
     "1 when the persistent DXLink WebSocket feed in options-engine is actively streaming",
+)
+OPTIONS_ACCOUNT_STREAMER_UP = Gauge(
+    "scalper_options_account_streamer_up",
+    "1 when the tastytrade Account Streamer WebSocket in options-engine is connected",
+)
+OPTIONS_ACCOUNT_STREAMER_EVENTS = Counter(
+    "scalper_options_account_streamer_events_total",
+    "tastytrade Account Streamer push notifications received",
+    ["event_type"],
+)
+OPTIONS_RECONCILE_RUNS = Counter(
+    "scalper_options_reconcile_runs_total",
+    "Automated Options broker reconciliation sweeps",
+    ["outcome"],
+)
+OPTIONS_POSITION_DISCREPANCIES = Gauge(
+    "scalper_options_position_discrepancies",
+    "Current count of live options position discrepancies between local ledger and broker",
+)
+OPTIONS_UNRESOLVED_UNKNOWN_ORDERS = Gauge(
+    "scalper_options_unresolved_unknown_orders",
+    "Current count of unresolved UNKNOWN live options orders",
 )
 
 
@@ -145,8 +178,10 @@ async def run_options_engine_cycle(
     cache: OptionsQuoteCache,
     *,
     streamer: PersistentDxlinkStreamer | None = None,
+    account_streamer: PersistentAccountStreamer | None = None,
     redis: Redis | None = None,
     refresh_live_quotes: bool = True,
+    reconcile_brokers: bool = False,
     now: datetime | None = None,
 ) -> dict[str, int]:
     """Single deterministic cycle of the Options Engine across users with active options state."""
@@ -184,7 +219,7 @@ async def run_options_engine_cycle(
                 )
             ).scalars()
         )
-        if streamer is not None
+        if (streamer is not None or reconcile_brokers)
         else set()
     )
     trading_user_ids = strat_users | pos_users
@@ -196,6 +231,14 @@ async def run_options_engine_cycle(
         "ml_vetoed": 0,
         "entries_submitted": 0,
     }
+    recon_orders_checked = 0
+    recon_unknown_resolved = 0
+    recon_orders_updated = 0
+    recon_unresolved_unknown = 0
+    recon_positions_matched = 0
+    recon_position_discrepancies = 0
+    recon_executed = False
+
     if not all_user_ids:
         return stats
 
@@ -208,6 +251,41 @@ async def run_options_engine_cycle(
 
         if streamer is not None:
             await _sync_streamer_subscriptions_for_user(db, user, cfg, streamer, now=ts)
+
+        if reconcile_brokers and uid in broker_users:
+            try:
+                oms_recon = OptionsOrderManager(
+                    db,
+                    brok,
+                    cfg,
+                    preview_secret=preview_secret,
+                    quote_cache=cache,
+                    live_executor=brok.build_live_executor(user),
+                    server_live_enabled=settings.options_live_trading_enabled,
+                )
+                rep = await oms_recon.reconcile_with_broker(user, now=ts)
+                recon_executed = True
+                recon_orders_checked += rep.orders_checked
+                recon_unknown_resolved += rep.unknown_orders_resolved
+                recon_orders_updated += rep.orders_updated
+                recon_unresolved_unknown += len(rep.unresolved_unknown_order_ids)
+                recon_positions_matched += rep.positions_matched
+                recon_position_discrepancies += len(rep.position_discrepancies)
+                stats["reconciled_users"] = stats.get("reconciled_users", 0) + 1
+                stats["orders_reconciled"] = stats.get("orders_reconciled", 0) + rep.orders_updated
+                stats["position_discrepancies"] = stats.get("position_discrepancies", 0) + len(
+                    rep.position_discrepancies
+                )
+                OPTIONS_RECONCILE_RUNS.labels(
+                    outcome="discrepancy" if rep.position_discrepancies else "ok"
+                ).inc()
+            except Exception as exc:
+                OPTIONS_RECONCILE_RUNS.labels(outcome="error").inc()
+                log.warning(
+                    "options_engine_reconcile_failed",
+                    user_id=str(uid),
+                    error=str(exc)[:180],
+                )
 
         if uid not in trading_user_ids:
             continue
@@ -594,6 +672,10 @@ async def run_options_engine_cycle(
 
         await db.commit()
 
+    if recon_executed:
+        OPTIONS_POSITION_DISCREPANCIES.set(recon_position_discrepancies)
+        OPTIONS_UNRESOLVED_UNKNOWN_ORDERS.set(recon_unresolved_unknown)
+
     if redis is not None:
         await publish_options_quotes_to_redis(
             redis,
@@ -602,6 +684,24 @@ async def run_options_engine_cycle(
             subscribed_underlyings=streamer.subscribed_underlyings_count if streamer else 0,
             subscribed_options=streamer.subscribed_options_count if streamer else 0,
         )
+        if recon_executed:
+            await publish_options_reconcile_status_to_redis(
+                redis,
+                account_streamer_up=bool(account_streamer and account_streamer.is_connected),
+                subscribed_accounts=(
+                    account_streamer.subscribed_accounts if account_streamer else ()
+                ),
+                last_account_event_at=(
+                    account_streamer.last_event_at if account_streamer else None
+                ),
+                last_reconciled_at=ts,
+                orders_checked=recon_orders_checked,
+                unknown_orders_resolved=recon_unknown_resolved,
+                orders_updated=recon_orders_updated,
+                unresolved_unknown_count=recon_unresolved_unknown,
+                positions_matched=recon_positions_matched,
+                position_discrepancies_count=recon_position_discrepancies,
+            )
 
     return stats
 
@@ -630,6 +730,71 @@ async def _fetch_primary_quote_token(
             tok = await adapter.get_quote_stream_token()
         await db.commit()
         return tok
+
+
+async def _fetch_primary_account_stream_session(
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> AccountStreamSession | None:
+    keyring = KeyRing.from_settings(settings)
+    async with sm() as db:
+        accts = list(
+            (
+                await db.execute(
+                    select(OptionsBrokerageAccount)
+                    .where(
+                        OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE,
+                        OptionsBrokerageAccount.broker == "tastytrade",
+                    )
+                    .order_by(OptionsBrokerageAccount.created_at.asc())
+                )
+            ).scalars()
+        )
+        if not accts:
+            return None
+        primary = accts[0]
+        acct_nums = [
+            a.broker_account_number
+            for a in accts
+            if a.user_id == primary.user_id and a.broker_account_number
+        ]
+        if not acct_nums:
+            return None
+        brok = OptionsBrokerageService(db, keyring, build_broker_adapter)
+        async with brok._adapter(primary) as adapter:
+            if not isinstance(adapter, TastytradeAdapter):
+                return None
+            ws_url, tok, validated_nums, exp_at = await adapter.get_account_stream_token_and_expiry(
+                acct_nums
+            )
+        await db.commit()
+        return AccountStreamSession(
+            websocket_url=ws_url,
+            access_token=tok,
+            account_numbers=validated_nums,
+            expires_at=exp_at,
+        )
+
+
+async def _wait_for_stop_or_wakeup(
+    stop_event: asyncio.Event,
+    wakeup_event: asyncio.Event,
+    *,
+    timeout_s: float,
+) -> None:
+    stop_task = asyncio.create_task(stop_event.wait())
+    wake_task = asyncio.create_task(wakeup_event.wait())
+    try:
+        await asyncio.wait(
+            {stop_task, wake_task},
+            timeout=timeout_s,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        for t in (stop_task, wake_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(stop_task, wake_task, return_exceptions=True)
 
 
 async def main() -> int:
@@ -665,16 +830,58 @@ async def main() -> int:
             subscribed_options=sub_o,
         )
 
+    async def _on_account_event(ev: AccountStreamerEvent) -> None:
+        OPTIONS_ACCOUNT_STREAMER_EVENTS.labels(event_type=ev.event_type).inc()
+
+    async def _on_account_status(up: bool, accounts: tuple[str, ...]) -> None:
+        OPTIONS_ACCOUNT_STREAMER_UP.set(1 if up else 0)
+        prev = await read_options_reconcile_status_from_redis(redis)
+        last_rec = (
+            datetime.fromisoformat(str(prev["last_reconciled_at"]))
+            if prev and prev.get("last_reconciled_at")
+            else None
+        )
+        await publish_options_reconcile_status_to_redis(
+            redis,
+            account_streamer_up=up,
+            subscribed_accounts=accounts,
+            last_account_event_at=account_streamer.last_event_at,
+            last_reconciled_at=last_rec,
+            orders_checked=int(prev.get("orders_checked") or 0) if prev else 0,
+            unknown_orders_resolved=int(prev.get("unknown_orders_resolved") or 0) if prev else 0,
+            orders_updated=int(prev.get("orders_updated") or 0) if prev else 0,
+            unresolved_unknown_count=int(prev.get("unresolved_unknown_count") or 0) if prev else 0,
+            positions_matched=int(prev.get("positions_matched") or 0) if prev else 0,
+            position_discrepancies_count=(
+                int(prev.get("position_discrepancies_count") or 0) if prev else 0
+            ),
+        )
+
     streamer = PersistentDxlinkStreamer(
         lambda: _fetch_primary_quote_token(sm, settings),
         cache,
         on_flush=_on_streamer_flush,
         flush_interval_s=1.0,
     )
+    account_streamer = PersistentAccountStreamer(
+        lambda: _fetch_primary_account_stream_session(sm, settings),
+        on_event=_on_account_event,
+        on_status=_on_account_status,
+    )
     streamer_task = asyncio.create_task(streamer.run(stop_event), name="options-dxlink-streamer")
+    acct_streamer_task = asyncio.create_task(
+        account_streamer.run(stop_event), name="options-account-streamer"
+    )
+    last_reconcile_mono = 0.0
+    reconcile_interval_s = 60.0
 
     try:
         while not stop_event.is_set():
+            now_m = time.monotonic()
+            woke_by_stream = account_streamer.reconcile_wakeup.is_set()
+            if woke_by_stream:
+                account_streamer.reconcile_wakeup.clear()
+            due_reconcile = woke_by_stream or (now_m - last_reconcile_mono >= reconcile_interval_s)
             try:
                 async with sm() as db:
                     await run_options_engine_cycle(
@@ -682,22 +889,30 @@ async def main() -> int:
                         settings,
                         cache,
                         streamer=streamer,
+                        account_streamer=account_streamer,
                         redis=redis,
                         refresh_live_quotes=True,
+                        reconcile_brokers=due_reconcile,
                     )
+                if due_reconcile:
+                    last_reconcile_mono = time.monotonic()
             except Exception as exc:
                 log.exception("options_engine_cycle_error", error=str(exc)[:200])
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=15.0)
-            except TimeoutError:
-                continue
+            await _wait_for_stop_or_wakeup(
+                stop_event,
+                account_streamer.reconcile_wakeup,
+                timeout_s=15.0,
+            )
     finally:
         stop_event.set()
         streamer_task.cancel()
-        try:
-            await streamer_task
-        except (asyncio.CancelledError, Exception):  # noqa: S110
-            pass
+        acct_streamer_task.cancel()
+        for task in (streamer_task, acct_streamer_task):
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: S110
+                pass
+        OPTIONS_ACCOUNT_STREAMER_UP.set(0)
         OPTIONS_DXLINK_STREAMER_UP.set(0)
         OPTIONS_ENGINE_UP.set(0)
         await close_redis()

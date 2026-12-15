@@ -1188,4 +1188,10 @@ class OptionsHealthOut(BaseModel):
     market_status: str
     cached_option_quotes: int
     last_dxlink_event_at: datetime | None
+    account_streamer_up: bool = False
+    subscribed_accounts: list[str] = Field(default_factory=list)
+    last_account_event_at: datetime | None = None
+    last_reconciled_at: datetime | None = None
+    position_discrepancies_count: int = 0
+    unresolved_unknown_orders_count: int = 0
     required_confirmation_phrase: str

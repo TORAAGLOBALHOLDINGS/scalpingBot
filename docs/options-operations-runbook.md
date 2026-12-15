@@ -40,12 +40,14 @@ Services relating to Options Trading:
 ## 3. Health Checks & Monitoring
 
 - **Options API Health**: `GET /api/options/health`
-  - Reports `status`, `options_live_trading_enabled`, `scalping_live_trading_enabled`, `market_status`, `cached_option_quotes`, and `last_dxlink_event_at`.
-- **Options Engine Health**: `http://127.0.0.1:9103/metrics` (`scalper_options_engine_up == 1`).
+  - Reports `status`, `options_live_trading_enabled`, `scalping_live_trading_enabled`, `market_status`, `cached_option_quotes`, `last_dxlink_event_at`, `account_streamer_up`, `subscribed_accounts`, `last_reconciled_at`, `position_discrepancies_count`, and `unresolved_unknown_orders_count`.
+- **Options Engine Health**: `http://127.0.0.1:9103/metrics` (`scalper_options_engine_up == 1`, `scalper_options_dxlink_streamer_up`, `scalper_options_account_streamer_up`).
 - **Prometheus Alerts (`infra/prometheus/alerts.yml` → `scalper_options_trading`)**:
   - `OptionsEngineDown`: Fires if `options-engine:9103` is unreachable for >1 minute.
   - `OptionsRiskHaltTriggered`: Fires whenever `OptionsRiskEngine` emits a `HALT` decision.
   - `OptionsBrokerErrorSpike`: Fires if tastytrade REST timeouts or 5xx responses exceed 3 in 5 minutes.
+  - `OptionsPositionDiscrepancyDetected`: Fires (`critical`) if `scalper_options_position_discrepancies > 0` for >1 minute.
+  - `OptionsUnresolvedUnknownOrder`: Fires (`warning`) if `scalper_options_unresolved_unknown_orders > 0` for >2 minutes.
 
 ---
 

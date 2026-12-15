@@ -27,6 +27,7 @@ from scalper.options.marketdata.quotes import (
 )
 
 OPTIONS_MD_HEALTH_KEY = "options:md:health"
+OPTIONS_RECONCILE_STATUS_KEY = "options:md:reconcile"
 OPTIONS_MD_UNDERLYING_PREFIX = "options:md:underlying:"
 OPTIONS_MD_OPTION_PREFIX = "options:md:option:"
 OPTIONS_MD_BARS_PREFIX = "options:md:bars:"
@@ -34,6 +35,7 @@ OPTIONS_MD_ALL_UNDERLYINGS_KEY = "options:md:index:underlyings"
 OPTIONS_MD_ALL_OPTIONS_KEY = "options:md:index:options"
 
 HEALTH_TTL_S = 45
+RECONCILE_TTL_S = 180
 QUOTE_TTL_S = 300
 BARS_TTL_S = 1800
 MAX_PUBLISHED_BARS = 160
@@ -354,5 +356,60 @@ async def hydrate_options_cache_from_redis(
                 cache.last_stream_event_at = ev_dt
 
         return health
+    except (RedisError, OSError, ValueError):
+        return None
+
+
+async def publish_options_reconcile_status_to_redis(
+    redis: Redis | None,
+    *,
+    account_streamer_up: bool,
+    subscribed_accounts: Sequence[str] = (),
+    last_account_event_at: datetime | None = None,
+    last_reconciled_at: datetime | None = None,
+    orders_checked: int = 0,
+    unknown_orders_resolved: int = 0,
+    orders_updated: int = 0,
+    unresolved_unknown_count: int = 0,
+    positions_matched: int = 0,
+    position_discrepancies_count: int = 0,
+) -> bool:
+    """Publish live Account Streamer + automated broker reconciliation telemetry to Redis."""
+    if redis is None:
+        return False
+    payload = json.dumps(
+        {
+            "account_streamer_up": account_streamer_up,
+            "subscribed_accounts": list(subscribed_accounts),
+            "last_account_event_at": _dt_str(last_account_event_at),
+            "last_reconciled_at": _dt_str(last_reconciled_at),
+            "orders_checked": orders_checked,
+            "unknown_orders_resolved": unknown_orders_resolved,
+            "orders_updated": orders_updated,
+            "unresolved_unknown_count": unresolved_unknown_count,
+            "positions_matched": positions_matched,
+            "position_discrepancies_count": position_discrepancies_count,
+            "published_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    try:
+        await redis.set(OPTIONS_RECONCILE_STATUS_KEY, payload, ex=RECONCILE_TTL_S)
+        return True
+    except (RedisError, OSError):
+        return False
+
+
+async def read_options_reconcile_status_from_redis(
+    redis: Redis | None,
+) -> dict[str, Any] | None:
+    """Read the latest Account Streamer & broker reconciliation status from Redis."""
+    if redis is None:
+        return None
+    try:
+        raw = await redis.get(OPTIONS_RECONCILE_STATUS_KEY)
+        if not raw:
+            return None
+        parsed = json.loads(_as_str(raw))
+        return parsed if isinstance(parsed, dict) else None
     except (RedisError, OSError, ValueError):
         return None

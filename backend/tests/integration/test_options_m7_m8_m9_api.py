@@ -308,7 +308,131 @@ async def test_m7_m8_m9_backtest_journal_performance_ml_genai_and_live_gate(
         # --- M9: Health check, SSE live stream, & Triple-Gated Live Execution Authorization
         hlth = await api.client.get("/api/options/health")
         assert hlth.status_code == 200
-        assert hlth.json()["options_live_trading_enabled"] is False
+        hlth_json = hlth.json()
+        assert hlth_json["options_live_trading_enabled"] is False
+        assert "account_streamer_up" in hlth_json
+        assert hlth_json["position_discrepancies_count"] == 0
+
+        # Verify OptionsReconciler materializes live fills, positions, and closed trades
+        from scalper.options.domain.enums import (
+            OptionsOrderAction,
+            OptionsOrderStatus,
+            OptionsOrderType,
+            OptionsPositionStatus,
+            OptionsTimeInForce,
+        )
+        from scalper.options.oms.reconciler import BrokerOrderSnapshot, OptionsReconciler
+        from scalper.options.persistence.models import OptionsFill, OptionsOrder, OptionsPosition
+
+        reconciler = OptionsReconciler()
+        live_bto = OptionsOrder(
+            user_id=user_obj.id,
+            trading_mode=OptionsTradingMode.LIVE,
+            client_order_id="opt-live-bto-001",
+            occ_symbol="F     261231C00011000",
+            underlying_symbol="F",
+            option_right=OptionRight.CALL,
+            strike=Decimal("11"),
+            expiration_date=_date(2026, 12, 31),
+            multiplier=100,
+            action=OptionsOrderAction.BUY_TO_OPEN,
+            order_type=OptionsOrderType.LIMIT,
+            time_in_force=OptionsTimeInForce.DAY,
+            quantity=1,
+            filled_quantity=0,
+            limit_price=Decimal("0.10"),
+            estimated_fees=Decimal("1.12"),
+            realized_fees=Decimal(0),
+            status=OptionsOrderStatus.UNKNOWN,
+        )
+        api.session.add(live_bto)
+        await api.session.flush()
+
+        checked, resolved_u, updated, unres = await reconciler.reconcile_live_orders(
+            api.session,
+            user_obj.id,
+            [
+                BrokerOrderSnapshot(
+                    broker_order_id="brk-9001",
+                    client_order_id="opt-live-bto-001",
+                    occ_symbol="F     261231C00011000",
+                    action=OptionsOrderAction.BUY_TO_OPEN,
+                    status=OptionsOrderStatus.FILLED,
+                    quantity=1,
+                    filled_quantity=1,
+                    limit_price=Decimal("0.10"),
+                    avg_fill_price=Decimal("0.10"),
+                    fees=Decimal("1.12"),
+                )
+            ],
+        )
+        assert (checked, resolved_u, updated, unres) == (1, 1, 1, ())
+        live_pos = (
+            await api.session.execute(
+                _select(OptionsPosition).where(
+                    OptionsPosition.user_id == user_obj.id,
+                    OptionsPosition.trading_mode == OptionsTradingMode.LIVE,
+                    OptionsPosition.status == OptionsPositionStatus.OPEN,
+                )
+            )
+        ).scalar_one()
+        assert live_pos.quantity == 1
+        assert live_pos.avg_entry_price == Decimal("0.10")
+
+        # Reconcile SELL_TO_CLOSE fill -> closes live position and records live OptionsTrade
+        live_stc = OptionsOrder(
+            user_id=user_obj.id,
+            trading_mode=OptionsTradingMode.LIVE,
+            client_order_id="opt-live-stc-001",
+            occ_symbol="F     261231C00011000",
+            underlying_symbol="F",
+            option_right=OptionRight.CALL,
+            strike=Decimal("11"),
+            expiration_date=_date(2026, 12, 31),
+            multiplier=100,
+            action=OptionsOrderAction.SELL_TO_CLOSE,
+            order_type=OptionsOrderType.LIMIT,
+            time_in_force=OptionsTimeInForce.DAY,
+            quantity=1,
+            filled_quantity=0,
+            limit_price=Decimal("0.15"),
+            estimated_fees=Decimal("0.15"),
+            realized_fees=Decimal(0),
+            status=OptionsOrderStatus.ACCEPTED,
+        )
+        api.session.add(live_stc)
+        await api.session.flush()
+
+        await reconciler.reconcile_live_orders(
+            api.session,
+            user_obj.id,
+            [
+                BrokerOrderSnapshot(
+                    broker_order_id="brk-9002",
+                    client_order_id="opt-live-stc-001",
+                    occ_symbol="F     261231C00011000",
+                    action=OptionsOrderAction.SELL_TO_CLOSE,
+                    status=OptionsOrderStatus.FILLED,
+                    quantity=1,
+                    filled_quantity=1,
+                    limit_price=Decimal("0.15"),
+                    avg_fill_price=Decimal("0.15"),
+                    fees=Decimal("0.15"),
+                )
+            ],
+        )
+        assert live_pos.status is OptionsPositionStatus.CLOSED
+        live_fills = list(
+            (
+                await api.session.execute(
+                    _select(OptionsFill).where(
+                        OptionsFill.user_id == user_obj.id,
+                        OptionsFill.trading_mode == OptionsTradingMode.LIVE,
+                    )
+                )
+            ).scalars()
+        )
+        assert len(live_fills) == 2
 
         import json as _json
 

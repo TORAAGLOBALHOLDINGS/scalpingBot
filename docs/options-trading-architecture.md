@@ -71,7 +71,7 @@ flowchart TB
   - `GET /option-chains/{symbol}/nested`, `GET /instruments/equity-options/{symbol}`, `GET /api-quote-tokens`
   - `POST /accounts/{acct}/orders/dry-run` (pre-submission fee & buying-power check)
   - `POST /accounts/{acct}/orders` (single attempt — never retried on timeout), `PUT /accounts/{acct}/orders/{id}`, `DELETE /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders`
-- **Persistent DXLink WebSocket Streamer & Redis Quote Bus**: `PersistentDxlinkStreamer` in `options-engine` subscribes to `Quote`, `Trade`, `Summary`, `Greeks`, and `Candle` (`5m`) feeds and publishes sub-second snapshots into Redis (`options:md:*`). **Last-traded option prices are never treated as executable.**
+- **Persistent DXLink & Account Streamer WebSockets + Redis Quote Bus**: `PersistentDxlinkStreamer` in `options-engine` subscribes to `Quote`, `Trade`, `Summary`, `Greeks`, and `Candle` (`5m`) feeds and publishes sub-second snapshots into Redis (`options:md:*`), while `PersistentAccountStreamer` (`wss://streamer.cert.tastyworks.com` / `wss://streamer.tastyworks.com`) pushes real-time `Order`, `CurrentPosition`, and `AccountBalance` notifications to wake `OptionsReconciler` immediately. **Last-traded option prices are never treated as executable.**
 
 ### 3.2 Tradier (`scalper.options.brokers.tradier`)
 - **Environments**: Sandbox (`https://api.sandbox.tradier.com/v1`) and Production (`https://api.tradier.com/v1`).

@@ -851,6 +851,16 @@ class OptionsOrderManager:
         order.raw_broker = dict(snap.raw)
         if snap.status.is_terminal:
             order.completed_at = snap.updated_at or ts
+        if snap.filled_quantity > 0:
+            await self.reconciler.apply_live_fill_delta(
+                self.db,
+                order,
+                prev_filled=0,
+                new_filled=snap.filled_quantity,
+                fill_price=snap.avg_fill_price or order.limit_price,
+                delta_fees=snap.fees,
+                ts=snap.updated_at or ts,
+            )
         self.db.add(
             OptionsOrderEvent(
                 user_id=user.id,

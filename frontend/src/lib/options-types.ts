@@ -739,3 +739,19 @@ export interface OptionsGenAiResponse {
   risk_warnings: string[];
   order_authority: string;
 }
+
+export interface OptionsSubsystemHealth {
+  status: string;
+  options_live_trading_enabled: boolean;
+  scalping_live_trading_enabled: boolean;
+  market_status: string;
+  cached_option_quotes: number;
+  last_dxlink_event_at: string | null;
+  account_streamer_up: boolean;
+  subscribed_accounts: string[];
+  last_account_event_at: string | null;
+  last_reconciled_at: string | null;
+  position_discrepancies_count: number;
+  unresolved_unknown_orders_count: number;
+  required_confirmation_phrase: string;
+}

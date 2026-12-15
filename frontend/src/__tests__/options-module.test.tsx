@@ -8,6 +8,7 @@ import OptionsBacktestingPage from "@/app/dashboard/options/backtesting/page";
 import OptionsBrokeragePage from "@/app/dashboard/options/brokerage/page";
 import OptionsChainExplorerPage from "@/app/dashboard/options/chain/page";
 import OptionsExecutionPage from "@/app/dashboard/options/execution/page";
+import OptionsOrdersPage from "@/app/dashboard/options/orders/page";
 import OptionsOverviewPage from "@/app/dashboard/options/page";
 import OptionsPaperPage from "@/app/dashboard/options/paper/page";
 import OptionsPerformancePage from "@/app/dashboard/options/performance/page";
@@ -1141,6 +1142,65 @@ describe("Options Trading Module UI & Strict Separation", () => {
     await user.click(screen.getByRole("button", { name: /Snapshot Daily Rollup/i }));
     await waitFor(() => {
       expect(screen.getByText(/Rolled up PAPER performance snapshot/i)).toBeInTheDocument();
+    });
+  });
+
+  it("renders Account Streamer & Auto-Reconciler health bar and runs manual reconciliation on Orders UI", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/orders") && (!init?.method || init.method === "GET")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/health")) {
+          return new Response(
+            JSON.stringify({
+              status: "ok",
+              options_live_trading_enabled: false,
+              scalping_live_trading_enabled: false,
+              market_status: "closed",
+              cached_option_quotes: 101,
+              last_dxlink_event_at: "2026-12-15T07:00:00Z",
+              account_streamer_up: true,
+              subscribed_accounts: ["5WP82027"],
+              last_account_event_at: "2026-12-15T07:13:34Z",
+              last_reconciled_at: "2026-12-15T07:14:00Z",
+              position_discrepancies_count: 0,
+              unresolved_unknown_orders_count: 0,
+              required_confirmation_phrase: "I AUTHORIZE LIVE OPTIONS ORDERS",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/orders/reconcile") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              checked_at: "2026-12-15T07:15:00Z",
+              orders_checked: 2,
+              unknown_orders_resolved: 0,
+              orders_updated: 0,
+              unresolved_unknown_order_ids: [],
+              positions_matched: 0,
+              position_discrepancies: [],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsOrdersPage />);
+    const bar = await screen.findByTestId("options-account-streamer-bar");
+    expect(bar).toHaveTextContent("ACCOUNT STREAMER LIVE");
+    expect(bar).toHaveTextContent("5WP82027");
+    expect(bar).toHaveTextContent("Discrepancies: 0");
+
+    await user.click(screen.getByTestId("options-reconcile-btn"));
+    await waitFor(() => {
+      expect(screen.getByText(/Orders checked:/i)).toBeInTheDocument();
     });
   });
 });
