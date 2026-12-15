@@ -1376,4 +1376,128 @@ describe("Options Trading Module UI & Strict Separation", () => {
     expect(card).toHaveTextContent("Paper Soak: 3/20 trades (15%)");
     expect(screen.getByTestId("readiness-gate-paper_trade_sample")).toHaveTextContent("3 trades");
   });
+
+  it("onboards Interactive Brokers (IBKR) Client Portal account with optional Gateway URL in Brokerage UI", async () => {
+    const user = userEvent.setup();
+    const capturedConnects: Record<string, unknown>[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/brokers/supported")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "tastytrade",
+                display_name: "tastytrade",
+                environments: ["sandbox", "production"],
+                credential_fields: [
+                  { name: "client_id", label: "OAuth Client ID", help: "", secret: false, multiline: false, required: true },
+                  { name: "client_secret", label: "OAuth Client Secret", help: "", secret: true, multiline: false, required: true },
+                  { name: "refresh_token", label: "Refresh Token", help: "", secret: true, multiline: true, required: true },
+                ],
+                setup_instructions: ["tastytrade step"],
+                capabilities: {},
+                security_notice: "Encrypted at rest.",
+              },
+              {
+                id: "ibkr",
+                display_name: "Interactive Brokers",
+                environments: ["sandbox", "production"],
+                credential_fields: [
+                  {
+                    name: "client_id",
+                    label: "IBKR Account ID (or OAuth Client ID)",
+                    help: "DU1234567 Paper",
+                    secret: false,
+                    multiline: false,
+                    required: true,
+                  },
+                  {
+                    name: "client_secret",
+                    label: "Web API Bearer / Gateway Session Token",
+                    help: "OAuth 2.0 Bearer token",
+                    secret: true,
+                    multiline: false,
+                    required: true,
+                  },
+                  {
+                    name: "refresh_token",
+                    label: "Gateway Base URL or OAuth Refresh Token (Optional)",
+                    help: "Optional https:// Gateway URL",
+                    secret: true,
+                    multiline: false,
+                    required: false,
+                  },
+                ],
+                setup_instructions: ["Choose Sandbox for an IBKR Paper Trading account (DUxxxxxxx)"],
+                capabilities: {},
+                security_notice: "Encrypted at rest.",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/brokers") && (!init?.method || init.method === "GET")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/brokers/connect")) {
+          capturedConnects.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({
+              account: {
+                id: "acct-ibkr-1",
+                broker: "ibkr",
+                environment: "sandbox",
+                label: "ibkr-sandbox",
+                status: "active",
+                broker_account_number: "DU1234567",
+                account_type: "cash",
+                trading_mode: "paper",
+                live_enabled: false,
+                key_hint: "4567",
+                available_accounts: [],
+                options_level: null,
+                last_validated_at: "2026-12-15T15:00:00Z",
+                last_error: null,
+                created_at: "2026-12-15T15:00:00Z",
+              },
+              warnings: [],
+              security_notice: "Encrypted at rest.",
+            }),
+            { status: 201 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsBrokeragePage />);
+    const brokerSelect = await screen.findByLabelText("Brokerage");
+    await user.selectOptions(brokerSelect, "ibkr");
+
+    const acctInput = await screen.findByLabelText("IBKR Account ID (or OAuth Client ID)");
+    const tokenInput = screen.getByLabelText(
+      "Web API Bearer / Gateway Session Token"
+    ) as HTMLInputElement;
+    const gwInput = screen.getByLabelText(
+      "Gateway Base URL or OAuth Refresh Token (Optional)"
+    ) as HTMLInputElement;
+    expect(gwInput.required).toBe(false);
+
+    await user.type(acctInput, "DU1234567");
+    await user.type(tokenInput, "ibkr-bearer-secret-token-7777");
+    await user.type(gwInput, "https://host.containers.internal:5000");
+    await user.click(screen.getByRole("button", { name: /Validate & Connect/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Connected ibkr \(sandbox\)/i)).toBeInTheDocument();
+    });
+    expect(tokenInput.value).toBe("");
+    expect(gwInput.value).toBe("");
+    expect(capturedConnects[0]?.broker).toBe("ibkr");
+    expect(capturedConnects[0]?.client_id).toBe("DU1234567");
+    expect(capturedConnects[0]?.refresh_token).toBe("https://host.containers.internal:5000");
+  });
 });

@@ -7,6 +7,7 @@ from scalper.options.brokers.base import (
     BrokerCredentials,
     BrokerSpec,
 )
+from scalper.options.brokers.ibkr.spec import IBKR
 from scalper.options.brokers.tastytrade.spec import TASTYTRADE
 from scalper.options.brokers.tradier.spec import TRADIER
 from scalper.options.domain.enums import OptionsEnvironment
@@ -14,6 +15,7 @@ from scalper.options.domain.enums import OptionsEnvironment
 _REGISTRY: dict[str, BrokerSpec] = {
     TASTYTRADE.id: TASTYTRADE,
     TRADIER.id: TRADIER,
+    IBKR.id: IBKR,
 }
 
 

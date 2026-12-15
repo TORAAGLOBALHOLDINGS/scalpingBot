@@ -314,6 +314,12 @@ class OptionsMarketAndRiskService:
                     }
                 )
                 if leg.bid is not None and leg.ask is not None and leg.bid >= 0 and leg.ask >= 0:
+                    cached_q = self.cache.get_option_quote(leg.occ_symbol)
+                    q_src = (
+                        cached_q.source
+                        if cached_q is not None and cached_q.source
+                        else ("dxlink" if broker == "tastytrade" else broker)
+                    )
                     quote_rows.append(
                         {
                             "occ_symbol": leg.occ_symbol,
@@ -329,7 +335,7 @@ class OptionsMarketAndRiskService:
                             "theta": leg.theta,
                             "vega": leg.vega,
                             "underlying_price": chain.underlying_price,
-                            "source": "dxlink",
+                            "source": q_src,
                         }
                     )
         if contract_rows:

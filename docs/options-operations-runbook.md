@@ -11,7 +11,7 @@ All live trading flags default to **`false`**:
 | `SCALPER_CREDENTIALS_MASTER_KEY` | required in prod | Base64 32-byte master key wrapping per-record tastytrade OAuth AES-256-GCM keys |
 | `SCALPER_JWT_SECRET` | required in prod | Session JWT & domain-separated Options order-preview HMAC signing |
 
-> **Security Rule**: Never place tastytrade `client_id`, `client_secret`, or `refresh_token` in `.env` files or source control. Enter brokerage credentials exclusively through **Options Trading → Brokerage Settings**, which encrypts them at rest via `KeyRing`.
+> **Security Rule**: Never place tastytrade, Tradier, or Interactive Brokers credentials (`client_id`, `client_secret`, access/session tokens, or `refresh_token`) in `.env` files or source control. Enter brokerage credentials exclusively through **Options Trading → Brokerage Settings**, which encrypts them at rest via `KeyRing`.
 
 ---
 

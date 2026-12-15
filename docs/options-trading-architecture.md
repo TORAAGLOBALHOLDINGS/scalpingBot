@@ -21,7 +21,7 @@ flowchart TB
   end
 
   subgraph OPT_DOMAIN["scalper.options (AST-Enforced Boundary)"]
-    BRK["brokers/ BrokerAdapter + tastytrade REST + DXLink WS"]
+    BRK["brokers/ BrokerAdapter + tastytrade / Tradier / IBKR"]
     MD["marketdata/ QuoteCache, Freshness, Scanner, Enriched Chains"]
     SEL["selection/ 6-Factor Contract Selector + Empirical Weight Calibrator"]
     RISK["risk/ 13-Check OptionsRiskEngine + Exit Evaluator + Kill Switch"]
@@ -62,7 +62,7 @@ flowchart TB
 
 ---
 
-## 3. Multi-Broker Integrations (`tastytrade` & `Tradier`)
+## 3. Multi-Broker Integrations (`tastytrade`, `Tradier` & `Interactive Brokers`)
 
 ### 3.1 tastytrade (`scalper.options.brokers.tastytrade`)
 - **Authentication**: OAuth2 Personal Grant / Refresh-Token flow (`POST /oauth/token`) with envelope-encrypted `client_id`, `client_secret`, and `refresh_token` via `KeyRing` (AES-256-GCM wrapped per-record data keys) and automatic rotated refresh-token persistence.
@@ -80,6 +80,15 @@ flowchart TB
   - `GET /user/profile`, `GET /accounts/{acct}/balances`, `GET /accounts/{acct}/positions`, `GET /accounts/{acct}/history`
   - `GET /markets/options/expirations?strikes=true`, `GET /markets/options/chains?greeks=true` (ORATS Greeks), `GET /markets/quotes?greeks=true`, `GET /markets/timesales?interval=5min`
   - `POST /accounts/{acct}/orders` with `preview=true` (`dry_run_order`) and live single-leg limit `buy_to_open` / `sell_to_close` with `tag={client_order_id}` (never retried on timeout), `PUT /accounts/{acct}/orders/{id}`, `DELETE /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders?includeTags=true`.
+
+### 3.3 Interactive Brokers (`scalper.options.brokers.ibkr`)
+- **Environments**: Paper / Sandbox (`DU...` / `DF...` accounts filtered cleanly away from live `U...` accounts in `sandbox` mode) and Production (`U...` accounts) via IBKR Web API (`https://api.ibkr.com/v1/api`) or an SSRF-validated Client Portal Gateway URL (`.../v1/api`).
+- **Authentication & Session Bridge**: Bearer Access / Session Token (`Authorization: Bearer <token>`, sealed via `KeyRing`) with optional OAuth 2.0 `/oauth2/api/v1/token` refresh rotation, `/iserver/auth/status` + `/iserver/auth/ssodh/init` brokerage session priming, and `/tickle` WebSocket session tokens.
+- **REST Endpoints**:
+  - `GET /portfolio/accounts`, `GET /iserver/accounts`, `GET /portfolio/{acct}/summary` (clamping cash-account buying power to `settledcash`), `GET /portfolio/{acct}/positions/0`, `GET /iserver/account/trades`
+  - `GET /iserver/secdef/search`, `GET /iserver/secdef/strikes`, `GET /iserver/secdef/info` (`conid` <-> canonical 21-char `OccSymbol.padded()` mapping)
+  - `GET /iserver/marketdata/snapshot` (2-pass pre-flight handling for fields `84` bid, `86` ask, `31` last, `7308`–`7311` Greeks, `7633` IV%, `7638` open interest — never synthesizing executable quotes from `31` last), `GET /iserver/marketdata/history?bar=5min`
+  - `POST /iserver/account/{acct}/orders/whatif` (`dry_run_order` after mandatory snapshot prime), `POST /iserver/account/{acct}/orders` with `cOID={client_order_id}` (single attempt — never retried on timeout; standard precautionary warnings confirmed via `POST /iserver/reply/{id}` while margin-deficit / uncovered-short warnings are hard-rejected), `POST /iserver/account/{acct}/order/{id}`, `DELETE /iserver/account/{acct}/order/{id}`, `GET /iserver/account/order/status/{id}`, `GET /iserver/account/orders`.
 
 ---
 
