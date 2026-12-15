@@ -60,6 +60,17 @@ services:
           cpus: "1.5"
           memory: 1G
 
+  options-engine:
+    <<: *json-logging
+    environment:
+      SCALPER_APP_ENV: production
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+
   worker:
     <<: *json-logging
     environment:

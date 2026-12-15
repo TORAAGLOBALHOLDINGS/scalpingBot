@@ -94,6 +94,8 @@ class Settings(BaseSettings):
 
     # Trading safety
     live_trading_enabled: bool = False
+    # Options Trading domain has its own, independent live-trading kill flag.
+    options_live_trading_enabled: bool = False
     default_exchange: str = "coinbase"
     default_symbol: str = "BTC/USD"
 
@@ -170,6 +172,10 @@ class Settings(BaseSettings):
 
         if self.live_trading_enabled and self.app_env is not AppEnv.PRODUCTION:
             raise ValueError("live_trading_enabled may only be true when app_env=production")
+        if self.options_live_trading_enabled and self.app_env is not AppEnv.PRODUCTION:
+            raise ValueError(
+                "options_live_trading_enabled may only be true when app_env=production"
+            )
         if not self.allows_dev_secrets:
             for name in ("jwt_secret", "credentials_master_key"):
                 value: SecretStr = getattr(self, name)

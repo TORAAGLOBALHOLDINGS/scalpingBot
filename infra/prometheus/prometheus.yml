@@ -27,3 +27,8 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets: ["worker:9102"]
+
+  - job_name: scalper-options-engine
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["options-engine:9103"]

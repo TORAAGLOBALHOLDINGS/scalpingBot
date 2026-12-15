@@ -110,6 +110,28 @@ services:
       start_period: 15s
       retries: 3
 
+  # Independent Options Trading Engine (options strategies, exit management, paper fills, DXLink).
+  # Strictly isolated from the scalping engine container.
+  options-engine:
+    build: ./backend
+    <<: [*backend-env, *hardening]
+    command: ["python", "-m", "scalper.options.engine"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    volumes:
+      - ml_artifacts:/app/artifacts:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9103/metrics', timeout=2)\""]
+      interval: 15s
+      timeout: 3s
+      start_period: 15s
+      retries: 3
+
   # Scheduled maintenance worker: pending AI outcome scoring, gap repair, data retention.
   # Never places or cancels exchange orders.
   worker:
@@ -126,7 +148,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9102/metrics', timeout=2)\""]
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:9103/metrics', timeout=2)\""]
       interval: 15s
       timeout: 3s
       start_period: 15s

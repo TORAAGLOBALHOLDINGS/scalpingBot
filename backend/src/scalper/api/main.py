@@ -31,6 +31,7 @@ from scalper.core.config import Settings, get_settings
 from scalper.core.db import dispose_engine
 from scalper.core.logging import configure_logging, get_logger
 from scalper.core.redis import close_redis
+from scalper.options.api.router import router as options_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -48,7 +49,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Scalper API",
-        version="0.4.0",
+        version="0.5.0",
         lifespan=lifespan,
         # Interactive docs only outside production.
         docs_url=None if s.is_production else "/api/docs",
@@ -80,6 +81,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(ai.router)
     app.include_router(studio.router)
     app.include_router(stream.router)
+    # Options Trading domain (strictly separated; additive router only).
+    app.include_router(options_router)
     return app
 
 

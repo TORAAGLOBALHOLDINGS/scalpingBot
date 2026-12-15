@@ -7,6 +7,7 @@ import {
   Coins,
   History,
   LayoutDashboard,
+  LineChart,
   LogOut,
   OctagonAlert,
   Settings,
@@ -24,15 +25,48 @@ import { apiFetch } from "@/lib/api";
 import type { RiskStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const NAV_ITEMS = [
-  { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
-  { href: "/dashboard/instruments", label: "Instruments", icon: Coins },
-  { href: "/dashboard/live", label: "Live Trading", icon: Activity },
-  { href: "/dashboard/bots", label: "Bots & Backtest", icon: BotIcon },
-  { href: "/dashboard/trades", label: "Trade History", icon: History },
-  { href: "/dashboard/ai", label: "AI Insights", icon: BrainCircuit },
-  { href: "/dashboard/studio", label: "AI Trading Studio", icon: Sparkles },
-  { href: "/dashboard/settings", label: "Settings", icon: Settings },
+type NavItem = { href: string; label: string; icon: typeof LayoutDashboard; adminOnly?: boolean };
+type NavSection = { id: string; title: string; items: NavItem[] };
+
+// Five top-level environments. Every pre-existing route URL is unchanged; Options Trading is a
+// strictly separated environment with its own pages under /dashboard/options.
+export const NAV_SECTIONS: NavSection[] = [
+  {
+    id: "scalping",
+    title: "Scalping Trading",
+    items: [
+      { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
+      { href: "/dashboard/live", label: "Live Trading", icon: Activity },
+      { href: "/dashboard/bots", label: "Bots & Backtest", icon: BotIcon },
+      { href: "/dashboard/trades", label: "Trade History", icon: History },
+    ],
+  },
+  {
+    id: "options",
+    title: "Options Trading",
+    items: [{ href: "/dashboard/options", label: "OPTIONS TRADING", icon: LineChart }],
+  },
+  {
+    id: "research",
+    title: "AI/ML Research Lab",
+    items: [
+      { href: "/dashboard/studio", label: "AI Trading Studio", icon: Sparkles },
+      { href: "/dashboard/ai", label: "AI Insights", icon: BrainCircuit },
+    ],
+  },
+  {
+    id: "intelligence",
+    title: "Market Intelligence",
+    items: [{ href: "/dashboard/instruments", label: "Instruments & Markets", icon: Coins }],
+  },
+  {
+    id: "admin",
+    title: "System Administration",
+    items: [
+      { href: "/dashboard/settings", label: "Settings", icon: Settings },
+      { href: "/dashboard/admin", label: "Admin Ops", icon: ShieldAlert, adminOnly: true },
+    ],
+  },
 ];
 
 export function DashboardShell({ children }: { children: React.ReactNode }) {
@@ -112,35 +146,45 @@ export function DashboardShell({ children }: { children: React.ReactNode }) {
               </div>
             </div>
           </div>
-          <Badge variant="sky">Coinbase</Badge>
+          <Badge variant="sky">Multi-Venue</Badge>
         </div>
 
-        <nav className="flex flex-wrap gap-1 p-3 lg:flex-1 lg:flex-col">
-          {[
-            ...NAV_ITEMS,
-            ...(user?.role === "admin"
-              ? [{ href: "/dashboard/admin", label: "Admin Ops", icon: ShieldAlert }]
-              : []),
-          ].map((item) => {
-            const Icon = item.icon;
-            const active =
-              item.href === "/dashboard"
-                ? pathname === "/dashboard"
-                : pathname.startsWith(item.href);
+        <nav aria-label="Main navigation" className="flex flex-wrap gap-3 p-3 lg:flex-1 lg:flex-col lg:gap-4">
+          {NAV_SECTIONS.map((section) => {
+            const items = section.items.filter((i) => !i.adminOnly || user?.role === "admin");
+            if (items.length === 0) return null;
             return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={cn(
-                  "flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
-                  active
-                    ? "bg-sky-500/15 text-sky-300 border border-sky-500/30"
-                    : "text-slate-400 hover:bg-elevated hover:text-slate-100"
-                )}
-              >
-                <Icon className="h-4 w-4 shrink-0" />
-                <span>{item.label}</span>
-              </Link>
+              <div key={section.id} data-testid={`nav-section-${section.id}`} className="min-w-0">
+                <div className="mb-1 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  {section.title}
+                </div>
+                <div className="flex flex-wrap gap-1 lg:flex-col">
+                  {items.map((item) => {
+                    const Icon = item.icon;
+                    const active =
+                      item.href === "/dashboard"
+                        ? pathname === "/dashboard"
+                        : pathname === item.href || pathname.startsWith(`${item.href}/`);
+                    return (
+                      <Link
+                        key={item.href}
+                        href={item.href}
+                        className={cn(
+                          "flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+                          active
+                            ? section.id === "options"
+                              ? "bg-violet-500/15 text-violet-300 border border-violet-500/30"
+                              : "bg-sky-500/15 text-sky-300 border border-sky-500/30"
+                            : "text-slate-400 hover:bg-elevated hover:text-slate-100"
+                        )}
+                      >
+                        <Icon className="h-4 w-4 shrink-0" />
+                        <span>{item.label}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </div>
             );
           })}
         </nav>

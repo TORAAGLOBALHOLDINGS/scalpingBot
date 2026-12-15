@@ -133,3 +133,33 @@ groups:
         annotations:
           summary: "Scheduled Studio PSI monitoring evaluation error"
           description: "scalper-worker encountered an error evaluating one or more active Studio deployments."
+
+  - name: scalper_options_trading
+    interval: 15s
+    rules:
+      - alert: OptionsEngineDown
+        expr: up{job="scalper-options-engine"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Dedicated Options Trading engine is down"
+          description: "Prometheus cannot scrape options-engine:9103 for >1m. Scalping engine is unaffected; reconcile open options orders."
+
+      - alert: OptionsRiskHaltTriggered
+        expr: increase(scalper_options_risk_decisions_total{outcome="halt"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Options pre-trade risk engine issued HALT decision"
+          description: "An options order proposal hit an active Options Kill Switch or halt condition."
+
+      - alert: OptionsBrokerErrorSpike
+        expr: increase(scalper_options_broker_requests_total{outcome=~"timeout|network_error|5.."}[5m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Options brokerage API error or timeout spike"
+          description: "tastytrade REST integration reported >3 timeouts or 5xx responses in 5m. Inspect UNKNOWN orders via Options Reconciler."

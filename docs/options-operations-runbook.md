@@ -1,0 +1,82 @@
+# Options Trading Module — Deployment & Operations Runbook
+
+## 1. Environment Variables
+
+All live trading flags default to **`false`**:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SCALPER_LIVE_TRADING_ENABLED` | `false` | Existing Scalping live gate (unchanged) |
+| `SCALPER_OPTIONS_LIVE_TRADING_ENABLED` | `false` | Server-level master gate for live Options order submission |
+| `SCALPER_CREDENTIALS_MASTER_KEY` | required in prod | Base64 32-byte master key wrapping per-record tastytrade OAuth AES-256-GCM keys |
+| `SCALPER_JWT_SECRET` | required in prod | Session JWT & domain-separated Options order-preview HMAC signing |
+
+> **Security Rule**: Never place tastytrade `client_id`, `client_secret`, or `refresh_token` in `.env` files or source control. Enter brokerage credentials exclusively through **Options Trading → Brokerage Settings**, which encrypts them at rest via `KeyRing`.
+
+---
+
+## 2. Container Stack & Deployment
+
+### Local Development (Podman / Docker Compose)
+```bash
+podman compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+```
+
+### Production Deployment
+```bash
+SCALPER_ENV_FILE=env/production.env \
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+Services relating to Options Trading:
+- `migrate`: Applies additive Alembic migrations `0014` → `0017`.
+- `api` (`:8000`): Serves `/api/options/*` endpoints with authentication, CSRF validation, rate limiting, and `/metrics`.
+- `options-engine` (`:9103`): Dedicated background runtime (`python -m scalper.options.engine`) managing intraday DXLink refreshes, automated paper strategy evaluation, exit rule evaluation, and paper working-order fills/expirations.
+- `frontend` (`:3000`): Serves all 15 Options Trading pages under `/dashboard/options/*`.
+- `prometheus` (`:9090`) & `grafana` (`:3001`): Scrapes `options-engine:9103` and provisions the **Scalper — Options Trading & Risk Engine** dashboard (`uid: scalper-options-trading`).
+
+---
+
+## 3. Health Checks & Monitoring
+
+- **Options API Health**: `GET /api/options/health`
+  - Reports `status`, `options_live_trading_enabled`, `scalping_live_trading_enabled`, `market_status`, `cached_option_quotes`, and `last_dxlink_event_at`.
+- **Options Engine Health**: `http://127.0.0.1:9103/metrics` (`scalper_options_engine_up == 1`).
+- **Prometheus Alerts (`infra/prometheus/alerts.yml` → `scalper_options_trading`)**:
+  - `OptionsEngineDown`: Fires if `options-engine:9103` is unreachable for >1 minute.
+  - `OptionsRiskHaltTriggered`: Fires whenever `OptionsRiskEngine` emits a `HALT` decision.
+  - `OptionsBrokerErrorSpike`: Fires if tastytrade REST timeouts or 5xx responses exceed 3 in 5 minutes.
+
+---
+
+## 4. Incident Response Procedures
+
+### A. Emergency Halt (Options Kill Switch)
+1. Click **Options Kill Switch** on `/dashboard/options` (or `POST /api/options/kill-switch`).
+2. Effect: Immediately blocks all new `buy_to_open` options orders while keeping `sell_to_close` exits and **Emergency Close All** (`/dashboard/options/positions`) operational. Scalping bots are completely unaffected.
+
+### B. Handling `UNKNOWN` Orders After Network Timeout
+1. If a network timeout occurs during `POST /accounts/{acct}/orders`, the order transitions to `unknown` and is **never automatically retried**.
+2. Navigate to **Options Trading → Orders** and click **Reconcile Broker** (`POST /api/options/orders/reconcile`).
+3. `OptionsReconciler` queries tastytrade orders, matches `broker_order_id` or `source` (`client_order_id`), transitions the order to its authoritative broker status, and reports any position discrepancies.
+
+### C. Enabling or Disabling Live Options Execution
+Live execution requires all three gates simultaneously:
+1. Server environment `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=true` (and `SCALPER_APP_ENV=production`).
+2. User account TOTP MFA enabled (`mfa_enabled = true`).
+3. Explicit authorization ceremony on **Options Trading → Brokerage Settings** typing `I AUTHORIZE LIVE OPTIONS ORDERS`.
+To immediately disarm live mode at any time, click **Revert to PAPER Mode** (`POST /api/options/brokers/{id}/disable-live`), which also disables any live-enabled options strategies.
+
+---
+
+## 5. Safe Database Rollback Procedure
+
+Because migrations `0014`–`0017` are 100% additive and touch zero scalping tables, rolling back the Options schema leaves all scalping data intact:
+
+```bash
+# 1. Stop options-engine
+docker compose stop options-engine
+
+# 2. Downgrade Options migrations back to 0013 (pre-Options head)
+docker compose run --rm migrate alembic downgrade 0013
+```

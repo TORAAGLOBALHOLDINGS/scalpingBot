@@ -1,6 +1,6 @@
 [project]
 name = "scalper"
-version = "0.4.0"
+version = "0.5.0"
 description = "AI-assisted BTC/USDT scalping platform (paper trading first). Hypothetical performance only; no profit guarantees."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

@@ -1,0 +1,740 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import React from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import OptionsAccountConfigPage from "@/app/dashboard/options/account/page";
+import OptionsContractAnalysisPage from "@/app/dashboard/options/analysis/page";
+import OptionsBrokeragePage from "@/app/dashboard/options/brokerage/page";
+import OptionsChainExplorerPage from "@/app/dashboard/options/chain/page";
+import OptionsExecutionPage from "@/app/dashboard/options/execution/page";
+import OptionsOverviewPage from "@/app/dashboard/options/page";
+import OptionsPaperPage from "@/app/dashboard/options/paper/page";
+import OptionsRiskManagementPage from "@/app/dashboard/options/risk/page";
+import OptionsScannerPage from "@/app/dashboard/options/scanner/page";
+import { DashboardShell } from "@/components/dashboard-shell";
+
+vi.mock("next/navigation", () => ({
+  usePathname: () => "/dashboard/options",
+  useSearchParams: () => new URLSearchParams(),
+}));
+
+vi.mock("@/components/auth-provider", () => ({
+  useAuth: () => ({
+    user: {
+      id: "u-opt-1",
+      email: "trader@example.com",
+      display_name: "Options Trader",
+      role: "admin",
+      email_verified: true,
+      mfa_enabled: true,
+      preferences: {},
+      created_at: "2026-12-14T00:00:00Z",
+    },
+    loading: false,
+    refreshUser: vi.fn(),
+    logout: vi.fn(),
+  }),
+}));
+
+describe("Options Trading Module UI & Strict Separation", () => {
+  beforeEach(() => {
+    document.cookie = "sc_csrf=csrf_options_test; path=/";
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders all 5 top-level navigation domains with dedicated OPTIONS TRADING entry", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ trading_blocked: false, active_switches: [], recent_events: [] }),
+          { status: 200 }
+        )
+      )
+    );
+
+    render(
+      <DashboardShell>
+        <div>child</div>
+      </DashboardShell>
+    );
+
+    await screen.findByText(/RISK ENGINE ARMED/i);
+    expect(screen.getByTestId("nav-section-scalping")).toHaveTextContent("Scalping Trading");
+    expect(screen.getByTestId("nav-section-options")).toHaveTextContent("OPTIONS TRADING");
+    expect(screen.getByTestId("nav-section-research")).toHaveTextContent("AI/ML Research Lab");
+    expect(screen.getByTestId("nav-section-intelligence")).toHaveTextContent("Market Intelligence");
+    expect(screen.getByTestId("nav-section-admin")).toHaveTextContent("System Administration");
+  });
+
+  it("displays PAPER mode banner and toggles independent Options kill switch", async () => {
+    const user = userEvent.setup();
+    let ksActive = false;
+    const hitUrls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        hitUrls.push(`${init?.method ?? "GET"} ${url}`);
+        if (url.endsWith("/api/options/overview")) {
+          return new Response(
+            JSON.stringify({
+              trading_mode: "paper",
+              server_live_trading_enabled: false,
+              connected: true,
+              broker: "tastytrade",
+              environment: "sandbox",
+              broker_account_number: "5WT00001",
+              account_type: "cash",
+              brokerage_status: "active",
+              last_validated_at: "2026-12-14T15:00:00Z",
+              balances_as_of: "2026-12-14T15:01:00Z",
+              account_equity: "100.25",
+              cash_balance: "100.25",
+              settled_cash_estimate: "95.00",
+              derivative_buying_power: "100.25",
+              open_positions: null,
+              realized_pnl_today: null,
+              unrealized_pnl: null,
+              fees_today: null,
+              trades_today: null,
+              win_rate: null,
+              profit_factor: null,
+              max_drawdown_pct: null,
+              daily_loss_limit: "7",
+              daily_risk_used: "0",
+              max_trades_per_day: 1,
+              market_status: "open",
+              data_connection_status: "not_streaming",
+              kill_switch_active: ksActive,
+              kill_switch_reason: ksActive ? "options dashboard emergency halt" : null,
+              starting_capital: "100",
+              notes: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/kill-switch")) {
+          ksActive = (init?.method ?? "GET") === "POST";
+          return new Response(
+            JSON.stringify({
+              active: ksActive,
+              reason: ksActive ? "options dashboard emergency halt" : null,
+              activated_at: "2026-12-14T15:02:00Z",
+              note: "isolated",
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsOverviewPage />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("options-mode-banner")).toHaveTextContent("PAPER MODE");
+    });
+    expect(screen.getByText("5WT00001")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("options-kill-switch-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-kill-switch-btn")).toHaveTextContent(
+        "Clear Options Kill Switch"
+      );
+    });
+    expect(hitUrls.some((u) => u.includes("/api/risk/kill-switch"))).toBe(false);
+  });
+
+  it("clears write-only tastytrade OAuth secrets immediately on submit and fetches balances & chain", async () => {
+    const user = userEvent.setup();
+    let accounts: Array<Record<string, unknown>> = [];
+    let submittedSecret = "";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/brokers/supported")) {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "tastytrade",
+                display_name: "tastytrade",
+                environments: ["sandbox", "production"],
+                credential_fields: [],
+                setup_instructions: ["Use OAuth2 credentials from my.tastytrade.com"],
+                capabilities: { supports_order_dry_run: true },
+                security_notice: "Credentials encrypted at rest.",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/brokers") && (!init?.method || init.method === "GET")) {
+          return new Response(JSON.stringify(accounts), { status: 200 });
+        }
+        if (url.endsWith("/api/options/brokers/connect")) {
+          const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, string>;
+          submittedSecret = parsed.client_secret ?? "";
+          const created = {
+            id: "opt-acct-1",
+            broker: "tastytrade",
+            environment: "sandbox",
+            label: parsed.label,
+            status: "active",
+            broker_account_number: "5WT00001",
+            account_type: "cash",
+            trading_mode: "paper",
+            live_enabled: false,
+            key_hint: "0001",
+            available_accounts: [
+              {
+                account_number: "5WT00001",
+                account_type: "cash",
+                nickname: "Options Cash",
+                is_closed: false,
+                options_level: "Covered And Long",
+              },
+            ],
+            options_level: "Covered And Long",
+            last_validated_at: "2026-12-14T15:00:00Z",
+            last_error: null,
+            created_at: "2026-12-14T15:00:00Z",
+          };
+          accounts = [created];
+          return new Response(
+            JSON.stringify({ account: created, warnings: [], security_notice: "ok" }),
+            { status: 201 }
+          );
+        }
+        if (url.endsWith("/api/options/brokers/opt-acct-1/balances")) {
+          return new Response(
+            JSON.stringify({
+              account_id: "opt-acct-1",
+              broker_account_number: "5WT00001",
+              environment: "sandbox",
+              cash_balance: "100.25",
+              net_liquidating_value: "100.25",
+              derivative_buying_power: "100.25",
+              equity_buying_power: "100.25",
+              cash_available_to_withdraw: "95",
+              settled_cash_estimate: "95",
+              pending_cash: "-5.25",
+              fetched_at: "2026-12-14T15:05:00Z",
+              source: "broker",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/chains/SPY/expirations")) {
+          return new Response(
+            JSON.stringify({
+              underlying_symbol: "SPY",
+              shares_per_contract: 100,
+              note: "Contract listing only.",
+              expirations: [
+                {
+                  expiration: "2026-12-31",
+                  days_to_expiration: 17,
+                  expiration_type: "Weekly",
+                  settlement_type: "PM",
+                  strike_count: 42,
+                  min_strike: "580",
+                  max_strike: "620",
+                  within_profile_dte: true,
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsBrokeragePage />);
+
+    const clientIdInput = await screen.findByLabelText("OAuth Client ID");
+    const secretInput = screen.getByLabelText("OAuth Client Secret") as HTMLInputElement;
+    const refreshInput = screen.getByLabelText("Refresh Token") as HTMLInputElement;
+
+    await user.type(clientIdInput, "scalper-client-0001");
+    await user.type(secretInput, "super-secret-client-value-12345");
+    await user.type(refreshInput, "super-secret-refresh-token-123456789");
+
+    await user.click(screen.getByRole("button", { name: /validate & connect/i }));
+
+    await waitFor(() => {
+      expect(secretInput.value).toBe("");
+      expect(refreshInput.value).toBe("");
+      expect(screen.getByTestId("options-broker-account")).toHaveTextContent("5WT00001");
+    });
+    expect(submittedSecret).toBe("super-secret-client-value-12345");
+
+    await user.click(screen.getByRole("button", { name: /fetch balances/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-balances")).toHaveTextContent("Settled cash (est.): $95");
+    });
+
+    await user.click(screen.getByRole("button", { name: /retrieve option chain/i }));
+    await waitFor(() => {
+      expect(screen.getByText("2026-12-31")).toBeInTheDocument();
+      expect(screen.getByText("eligible")).toBeInTheDocument();
+    });
+  });
+
+  it("loads and updates independent Options risk profile and watchlist", async () => {
+    const user = userEvent.setup();
+    let savedCapital = "100";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/risk-profile")) {
+          if (init?.method === "PUT") {
+            const body = JSON.parse(String(init.body ?? "{}"));
+            savedCapital = String(body.starting_capital);
+          }
+          return new Response(
+            JSON.stringify({
+              id: "prof-1",
+              version: init?.method === "PUT" ? 2 : 1,
+              name: "Default options risk profile",
+              account_type: "cash",
+              starting_capital: savedCapital,
+              max_premium_per_trade: "15",
+              preferred_premium_min: "5",
+              preferred_premium_max: "10",
+              max_contracts: 1,
+              max_loss_per_trade: "5",
+              max_daily_loss: "7",
+              max_trades_per_day: 1,
+              max_open_positions: 1,
+              max_consecutive_losses: 2,
+              allow_overnight: false,
+              allow_0dte: false,
+              settled_cash_only: true,
+              allowed_rights: ["call", "put"],
+              min_dte: 14,
+              max_dte: 30,
+              allowed_underlyings: ["IWM", "SPY", "QQQ", "F", "SOFI"],
+              trading_start: "09:45",
+              trading_end: "15:30",
+              force_exit_time: "15:45",
+              timezone: "America/New_York",
+              commission_per_contract_open: "1.00",
+              commission_per_contract_close: "0.00",
+              fees_per_contract: "0.15",
+              max_spread_pct: "10",
+              max_quote_age_seconds: 5,
+              updated_at: "2026-12-14T15:00:00Z",
+              max_debit_note: "Premium limits are TOTAL debits per contract (quoted price x 100).",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/watchlist")) {
+          const syms =
+            init?.method === "PUT"
+              ? JSON.parse(String(init.body ?? "{}")).symbols
+              : ["IWM", "SPY", "QQQ", "F", "SOFI"];
+          return new Response(JSON.stringify({ symbols: syms }), { status: 200 });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsAccountConfigPage />);
+
+    const capInput = (await screen.findByLabelText("Starting Capital")) as HTMLInputElement;
+    expect(capInput.value).toBe("100");
+    expect(screen.getByTestId("watchlist-chip-F")).toBeInTheDocument();
+
+    await user.clear(capInput);
+    await user.type(capInput, "2500");
+    await user.click(screen.getByRole("button", { name: /save options risk configuration/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Saved Options Risk Profile v2/i)).toBeInTheDocument();
+    });
+  });
+
+  it("renders Market Scanner, Chain Explorer, Contract Selector, and 13-Check Risk Simulator", async () => {
+    const user = userEvent.setup();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/watchlist")) {
+          return new Response(JSON.stringify({ symbols: ["SPY", "F"] }), { status: 200 });
+        }
+        if (url.includes("/api/options/scanner")) {
+          return new Response(
+            JSON.stringify({
+              data_status: "dxlink_demo_events_12",
+              scanned_at: "2026-12-14T15:10:00Z",
+              items: [
+                {
+                  symbol: "SPY",
+                  underlying_price: "600.25",
+                  bid: "600.24",
+                  ask: "600.26",
+                  daily_change_pct: "0.65",
+                  vwap: "599.10",
+                  ema_9: "599.80",
+                  ema_20: "598.90",
+                  relative_volume: "1.45",
+                  atr_14: "1.12",
+                  support_level: "597.50",
+                  resistance_level: "600.00",
+                  market_direction: "bullish",
+                  trend_strength: 74,
+                  breakout_signal: "resistance_breakout",
+                  market_regime: "trending_up",
+                  bars_count: 35,
+                  as_of: "2026-12-14T15:10:00Z",
+                  data_source: "dxlink",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/options/chains/")) {
+          return new Response(
+            JSON.stringify({
+              underlying_symbol: "SPY",
+              underlying_price: "600.25",
+              shares_per_contract: 100,
+              selected_expiration: "2026-12-31",
+              days_to_expiration: 17,
+              available_expirations: [],
+              rows: [
+                {
+                  strike: "600",
+                  strike_distance_pct: "0.04",
+                  call: {
+                    occ_symbol: "SPY   261231C00600000",
+                    streamer_symbol: ".SPY261231C600",
+                    underlying_symbol: "SPY",
+                    expiration: "2026-12-31",
+                    days_to_expiration: 17,
+                    right: "call",
+                    strike: "600",
+                    multiplier: 100,
+                    bid: "5.10",
+                    ask: "5.20",
+                    mid: "5.15",
+                    last: "5.15",
+                    spread: "0.10",
+                    spread_pct: "1.94",
+                    volume: "1200",
+                    open_interest: "8400",
+                    implied_volatility: "0.18",
+                    delta: "0.51",
+                    gamma: "0.04",
+                    theta: "-0.12",
+                    vega: "0.35",
+                    intrinsic_value: "0.25",
+                    extrinsic_value: "4.95",
+                    breakeven_price: "605.21",
+                    total_debit: "520",
+                    estimated_open_fees: "1.15",
+                    total_entry_cost: "521.15",
+                    quote_fresh: true,
+                    quote_executable: true,
+                    quote_age_seconds: 0.8,
+                    freshness_reasons: [],
+                    affordable: false,
+                    profile_eligible: false,
+                    ineligible_reasons: ["debit_exceeds_max_premium"],
+                  },
+                  put: null,
+                },
+              ],
+              available_capital: "100",
+              max_debit_limit: "15",
+              data_status: "dxlink_demo_events_8",
+              pricing_notice: "Executable entry prices use current ASK quotes only.",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/selection/weights")) {
+          return new Response(
+            JSON.stringify({
+              liquidity: "20",
+              spread: "20",
+              strategy_alignment: "20",
+              delta_suitability: "15",
+              affordability: "15",
+              iv_suitability: "10",
+              empirically_validated: false,
+              validation_note: "Default heuristic weights.",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/contracts/rank")) {
+          return new Response(
+            JSON.stringify({
+              underlying_symbol: "F",
+              evaluated_count: 10,
+              eligible_count: 0,
+              rejected_count: 10,
+              rejection_counts: { premium_ceiling: 10 },
+              weights: {
+                liquidity: "20",
+                spread: "20",
+                strategy_alignment: "20",
+                delta_suitability: "15",
+                affordability: "15",
+                iv_suitability: "10",
+                empirically_validated: false,
+                validation_note: "Default heuristic weights.",
+              },
+              ranked: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/kill-switch")) {
+          return new Response(
+            JSON.stringify({ active: false, reason: null, activated_at: null, note: "ok" }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/risk-profile")) {
+          return new Response(
+            JSON.stringify({
+              id: "prof-1",
+              version: 1,
+              name: "Default",
+              account_type: "cash",
+              starting_capital: "100",
+              max_premium_per_trade: "15",
+              preferred_premium_min: "5",
+              preferred_premium_max: "10",
+              max_contracts: 1,
+              max_loss_per_trade: "5",
+              max_daily_loss: "7",
+              max_trades_per_day: 1,
+              max_open_positions: 1,
+              max_consecutive_losses: 2,
+              allow_overnight: false,
+              allow_0dte: false,
+              settled_cash_only: true,
+              allowed_rights: ["call", "put"],
+              min_dte: 14,
+              max_dte: 30,
+              allowed_underlyings: ["F", "SPY"],
+              trading_start: "09:45",
+              trading_end: "15:30",
+              force_exit_time: "15:45",
+              timezone: "America/New_York",
+              commission_per_contract_open: "1.00",
+              commission_per_contract_close: "0.00",
+              fees_per_contract: "0.15",
+              max_spread_pct: "10",
+              max_quote_age_seconds: 5,
+              updated_at: "2026-12-14T15:00:00Z",
+              max_debit_note: "note",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/risk/validate")) {
+          return new Response(
+            JSON.stringify({
+              approved: true,
+              halt: false,
+              estimated_debit: "10",
+              estimated_fees: "1.15",
+              total_cost: "11.15",
+              max_possible_loss: "11.30",
+              planned_loss: "4.30",
+              stop_disclaimer: "Not guaranteed.",
+              checks: [
+                { name: "kill_switch", verdict: "pass", passed: true, message: "", details: {} },
+              ],
+              reasons: [],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const { unmount: u1 } = render(<OptionsScannerPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("options-scanner-table")).toHaveTextContent("resistance_breakout");
+    });
+    u1();
+
+    const { unmount: u2 } = render(<OptionsChainExplorerPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId("options-chain-table")).toHaveTextContent("600.00");
+    });
+    u2();
+
+    const { unmount: u3 } = render(<OptionsContractAnalysisPage />);
+    await user.click(await screen.findByRole("button", { name: /run contract selector/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-rank-report")).toHaveTextContent("premium_ceiling: 10");
+    });
+    u3();
+
+    render(<OptionsRiskManagementPage />);
+    await user.click(await screen.findByRole("button", { name: /run 13-check pre-trade validation/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("options-risk-verdict")).toHaveTextContent("APPROVED");
+    });
+  });
+
+  it("enforces two-step preview + explicit confirmation on Options Trade Execution and isolates Paper Trading", async () => {
+    const user = userEvent.setup();
+    let submittedConfirmed = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/orders/preview")) {
+          return new Response(
+            JSON.stringify({
+              trading_mode: "paper",
+              occ_symbol: "F     261231C00011000",
+              underlying_symbol: "F",
+              option_right: "call",
+              strike: "11",
+              expiration_date: "2026-12-31",
+              days_to_expiration: 16,
+              action: "buy_to_open",
+              quantity: 1,
+              limit_price: "0.10",
+              bid: "0.09",
+              ask: "0.10",
+              risk_validation: {
+                approved: true,
+                halt: false,
+                estimated_debit: "10",
+                estimated_fees: "1.15",
+                total_cost: "11.15",
+                max_possible_loss: "11.30",
+                planned_loss: "4.30",
+                stop_disclaimer: "Stop thresholds do not guarantee fill prices.",
+                checks: [
+                  {
+                    name: "quote_freshness",
+                    verdict: "pass",
+                    passed: true,
+                    message: "quote age 0.4s",
+                    details: {},
+                  },
+                ],
+                reasons: [],
+              },
+              preview_token: "signed.preview.tok",
+              preview_expires_at: "2026-12-15T16:00:00Z",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/orders") && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+          submittedConfirmed = Boolean(parsed.confirmed) && parsed.preview_token === "signed.preview.tok";
+          return new Response(
+            JSON.stringify({
+              id: "ord-1",
+              trading_mode: "paper",
+              client_order_id: "opt-abc123",
+              broker_order_id: null,
+              occ_symbol: "F     261231C00011000",
+              underlying_symbol: "F",
+              option_right: "call",
+              strike: "11",
+              expiration_date: "2026-12-31",
+              multiplier: 100,
+              action: "buy_to_open",
+              order_type: "limit",
+              time_in_force: "day",
+              quantity: 1,
+              filled_quantity: 1,
+              limit_price: "0.10",
+              avg_fill_price: "0.10",
+              estimated_fees: "1.15",
+              realized_fees: "1.15",
+              status: "filled",
+              rejection_reason: null,
+              profit_target_pct: "25",
+              stop_threshold_pct: "30",
+              underlying_invalidation_price: null,
+              max_hold_minutes: 120,
+              submitted_at: "2026-12-15T15:00:00Z",
+              completed_at: "2026-12-15T15:00:00Z",
+              created_at: "2026-12-15T15:00:00Z",
+              updated_at: "2026-12-15T15:00:00Z",
+              idempotent_replay: false,
+            }),
+            { status: 201 }
+          );
+        }
+        if (url.endsWith("/api/options/paper/account")) {
+          return new Response(
+            JSON.stringify({
+              id: "pa-1",
+              starting_capital: "100",
+              cash_balance: "88.85",
+              settled_cash: "88.85",
+              unsettled_proceeds: "0",
+              reserved_cash: "0",
+              available_settled_cash: "88.85",
+              total_equity: "98.85",
+              unrealized_pnl: "0",
+              realized_pnl_today: "0",
+              realized_pnl_total: "0",
+              total_fees_paid: "1.15",
+              slippage_bps: "25",
+              open_positions_count: 1,
+              working_orders_count: 0,
+              trades_today: 1,
+              reset_count: 0,
+              last_settlement_date: "2026-12-15",
+              isolation_note: "Options Paper Account is completely isolated from scalping paper bots.",
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const { unmount } = render(<OptionsExecutionPage />);
+    await user.click(screen.getByTestId("options-preview-order-btn"));
+
+    const submitBtn = await screen.findByTestId("options-submit-order-btn");
+    expect(submitBtn).toBeDisabled();
+
+    await user.click(screen.getByTestId("options-confirm-order-checkbox"));
+    expect(submitBtn).not.toBeDisabled();
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("options-order-submitted-banner")).toHaveTextContent("opt-abc123");
+    });
+    expect(submittedConfirmed).toBe(true);
+    unmount();
+
+    render(<OptionsPaperPage />);
+    await screen.findByText(/completely isolated from scalping paper bots/i);
+    expect(screen.getByText("$98.85")).toBeInTheDocument();
+  });
+});

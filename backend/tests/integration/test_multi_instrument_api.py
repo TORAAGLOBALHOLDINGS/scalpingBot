@@ -317,4 +317,4 @@ async def test_strategy_incompatibility_rejected_and_unvalidated_instrument_bloc
         assert confirm_eth.json()["error"]["code"] == "instrument_live_not_approved"
     finally:
         reset_instrument_registry()
-        assert get_instrument_registry().get_by_symbol("AAPL/USD") is None
+        assert get_instrument_registry().get("coinbase:AAPL/USD") is None

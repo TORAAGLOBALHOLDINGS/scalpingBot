@@ -1,0 +1,533 @@
+"""Application service orchestrating M3 (Market Scanner, DXLink quote refresh, Options Chain
+Explorer) and M4 (Contract Selection scorer & 13-check pre-trade ``OptionsRiskEngine``)."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from scalper.core.audit import record_audit
+from scalper.core.errors import AppError
+from scalper.core.logging import get_logger
+from scalper.db.models.identity import User
+from scalper.options.brokers.base import BrokerError, ChainExpiration, OptionChain
+from scalper.options.brokers.tastytrade.dxlink import (
+    WsConnectFn,
+    collect_dxlink_snapshot,
+    default_dxlink_connect,
+)
+from scalper.options.domain.enums import (
+    OptionRight,
+    OptionsAccountStatus,
+    OptionsTradingMode,
+)
+from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
+from scalper.options.marketdata.chains import (
+    ChainFilterSpec,
+    EnrichedOptionChain,
+    EnrichedOptionLeg,
+    build_enriched_chain,
+    select_target_expiration,
+)
+from scalper.options.marketdata.quotes import (
+    OptionQuote,
+    OptionsQuoteCache,
+    get_options_quote_cache,
+)
+from scalper.options.marketdata.scanner import UnderlyingScanRow, compute_underlying_scan
+from scalper.options.persistence.models import (
+    OptionsAccountSnapshot,
+    OptionsBrokerageAccount,
+    OptionsContract,
+    OptionsMarketQuote,
+    OptionsRiskProfile,
+)
+from scalper.options.risk.engine import (
+    OptionsOrderProposal,
+    OptionsPortfolioState,
+    OptionsRiskDecision,
+    OptionsRiskEngine,
+    OptionsRiskLimits,
+)
+from scalper.options.selection.selector import (
+    ContractScoringWeights,
+    ContractSelectionReport,
+    OptionsContractSelector,
+)
+from scalper.options.services.brokerage import OptionsBrokerageService, map_broker_error
+from scalper.options.services.config import OptionsConfigService
+from scalper.options.services.overview import active_kill_switches
+
+log = get_logger("options.market_and_risk")
+
+WEIGHTS_PREF_KEY = "options_scoring_weights"
+
+
+def _pick_strikes_for_streaming(
+    exp: ChainExpiration,
+    underlying_price: Decimal | None,
+    *,
+    max_strikes: int = 36,
+) -> dict[str, str]:
+    """Return ``{streamer_symbol: occ_symbol}`` for strikes nearest ATM (or centered in chain)."""
+    strikes = list(exp.strikes)
+    if not strikes:
+        return {}
+    if underlying_price is not None and underlying_price > 0:
+        strikes.sort(key=lambda s: abs(s.strike - underlying_price))
+        chosen = strikes[:max_strikes]
+    else:
+        mid_i = len(strikes) // 2
+        half = max_strikes // 2
+        chosen = strikes[max(0, mid_i - half) : mid_i + half]
+
+    mapping: dict[str, str] = {}
+    for s in chosen:
+        if s.call_symbol and s.call_streamer_symbol:
+            mapping[s.call_streamer_symbol] = s.call_symbol
+        if s.put_symbol and s.put_streamer_symbol:
+            mapping[s.put_streamer_symbol] = s.put_symbol
+    return mapping
+
+
+class OptionsMarketAndRiskService:
+    def __init__(
+        self,
+        db: AsyncSession,
+        brokerage: OptionsBrokerageService,
+        config: OptionsConfigService,
+        *,
+        quote_cache: OptionsQuoteCache | None = None,
+        dxlink_connect: WsConnectFn = default_dxlink_connect,
+        server_live_enabled: bool = False,
+        ip: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
+        self.db = db
+        self.brokerage = brokerage
+        self.config = config
+        self.cache = quote_cache or get_options_quote_cache()
+        self.dxlink_connect = dxlink_connect
+        self.server_live_enabled = server_live_enabled
+        self.ip = ip
+        self.request_id = request_id
+        self.risk_engine = OptionsRiskEngine()
+        self.selector = OptionsContractSelector(self.risk_engine)
+
+    async def _primary_account(self, user: User) -> OptionsBrokerageAccount | None:
+        return (
+            await self.db.execute(
+                select(OptionsBrokerageAccount)
+                .where(
+                    OptionsBrokerageAccount.user_id == user.id,
+                    OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE,
+                )
+                .order_by(
+                    OptionsBrokerageAccount.live_enabled.desc(),
+                    OptionsBrokerageAccount.created_at,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+    async def _latest_snapshot(
+        self, acct: OptionsBrokerageAccount | None
+    ) -> OptionsAccountSnapshot | None:
+        if acct is None:
+            return None
+        return (
+            await self.db.execute(
+                select(OptionsAccountSnapshot)
+                .where(OptionsAccountSnapshot.account_id == acct.id)
+                .order_by(OptionsAccountSnapshot.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+    async def build_portfolio_state(
+        self, user: User, profile: OptionsRiskProfile
+    ) -> tuple[OptionsPortfolioState, Decimal]:
+        acct = await self._primary_account(user)
+        snap = await self._latest_snapshot(acct)
+        ks = await active_kill_switches(self.db, user.id)
+
+        mode = (
+            OptionsTradingMode.LIVE
+            if (
+                acct is not None
+                and acct.live_enabled
+                and acct.trading_mode is OptionsTradingMode.LIVE
+                and self.server_live_enabled
+            )
+            else OptionsTradingMode.PAPER
+        )
+
+        # In PAPER mode, size/affordability respects the user's configured starting_capital unless
+        # live mode is active (where real broker balances govern).
+        if mode is OptionsTradingMode.LIVE and snap is not None:
+            cash = snap.cash_balance
+            settled = snap.settled_cash_estimate
+            bp = (
+                snap.derivative_buying_power
+                if snap.derivative_buying_power > 0
+                else snap.settled_cash_estimate
+            )
+        else:
+            cash = profile.starting_capital
+            settled = profile.starting_capital
+            bp = profile.starting_capital
+
+        usable_cap = settled if profile.settled_cash_only else cash
+        pf = OptionsPortfolioState(
+            trading_mode=mode,
+            broker_account_status=(
+                acct.status if acct is not None else OptionsAccountStatus.ACTIVE
+            ),
+            account_live_enabled=bool(acct.live_enabled) if acct is not None else False,
+            server_live_enabled=self.server_live_enabled,
+            cash_balance=cash,
+            settled_cash=settled,
+            derivative_buying_power=bp,
+            kill_switch_active=bool(ks),
+            kill_switch_reason=ks[0].reason if ks else None,
+        )
+        return pf, min(usable_cap, bp)
+
+    # -------------------------------------------------------------- M3 Scanner
+    async def scan_watchlist(
+        self,
+        user: User,
+        *,
+        refresh_live: bool = True,
+        collect_timeout_s: float = 2.0,
+    ) -> tuple[list[UnderlyingScanRow], str]:
+        symbols = await self.config.get_watchlist(user)
+        acct = await self._primary_account(user)
+        data_status = "no_broker_connected"
+
+        if acct is not None and refresh_live:
+            from_ms = int((datetime.now(UTC) - timedelta(hours=36)).timestamp() * 1000)
+            candle_reqs = [(s, "5m", from_ms) for s in symbols]
+            try:
+                async with self.brokerage._adapter(acct) as adapter:
+                    qtok = await adapter.get_quote_stream_token()
+                events = await collect_dxlink_snapshot(
+                    qtok,
+                    self.cache,
+                    underlying_symbols=symbols,
+                    candle_symbols=candle_reqs,
+                    collect_timeout_s=collect_timeout_s,
+                    connect=self.dxlink_connect,
+                )
+                data_status = f"dxlink_{qtok.level or 'live'}_events_{events}"
+                await self.db.commit()
+            except (AppError, BrokerError) as exc:
+                log.warning("options_scanner_dxlink_degraded", error=str(exc)[:160])
+                data_status = "dxlink_degraded_cached"
+        elif acct is not None:
+            data_status = "cached"
+
+        rows = [
+            compute_underlying_scan(
+                sym,
+                self.cache.get_underlying_quote(sym),
+                self.cache.get_bars(sym, "5m"),
+            )
+            for sym in symbols
+        ]
+        return rows, data_status
+
+    # --------------------------------------------------------- M3 Chain Explorer
+    async def _persist_chain_contracts_and_quotes(
+        self,
+        broker: str,
+        chain: EnrichedOptionChain,
+        now: datetime,
+    ) -> None:
+        contract_rows: list[dict[str, Any]] = []
+        quote_rows: list[dict[str, Any]] = []
+        for row in chain.rows:
+            for leg in (row.call, row.put):
+                if leg is None:
+                    continue
+                contract_rows.append(
+                    {
+                        "occ_symbol": leg.occ_symbol,
+                        "underlying_symbol": leg.underlying_symbol,
+                        "root_symbol": leg.underlying_symbol,
+                        "expiration_date": leg.expiration,
+                        "option_right": leg.right.value,
+                        "strike": leg.strike,
+                        "multiplier": leg.multiplier,
+                        "streamer_symbol": leg.streamer_symbol,
+                        "active": True,
+                        "source_broker": broker,
+                    }
+                )
+                if leg.bid is not None and leg.ask is not None and leg.bid >= 0 and leg.ask >= 0:
+                    quote_rows.append(
+                        {
+                            "occ_symbol": leg.occ_symbol,
+                            "ts": now,
+                            "bid": leg.bid,
+                            "ask": leg.ask,
+                            "last": leg.last,
+                            "volume": leg.volume,
+                            "open_interest": leg.open_interest,
+                            "implied_volatility": leg.implied_volatility,
+                            "delta": leg.delta,
+                            "gamma": leg.gamma,
+                            "theta": leg.theta,
+                            "vega": leg.vega,
+                            "underlying_price": chain.underlying_price,
+                            "source": "dxlink",
+                        }
+                    )
+        if contract_rows:
+            stmt = pg_insert(OptionsContract).values(contract_rows)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["occ_symbol"],
+                set_={"streamer_symbol": stmt.excluded.streamer_symbol, "active": True},
+            )
+            await self.db.execute(stmt)
+        if quote_rows:
+            qstmt = pg_insert(OptionsMarketQuote).values(quote_rows).on_conflict_do_nothing()
+            await self.db.execute(qstmt)
+
+    async def explore_chain(
+        self,
+        user: User,
+        underlying: str,
+        *,
+        filters: ChainFilterSpec | None = None,
+        refresh_live: bool = True,
+        collect_timeout_s: float = 2.2,
+    ) -> tuple[EnrichedOptionChain, str]:
+        sym = underlying.strip().upper()
+        profile = await self.config.get_default_profile(user)
+        _, avail_cap = await self.build_portfolio_state(user, profile)
+
+        acct = await self._primary_account(user)
+        if acct is None:
+            raise AppError(
+                409,
+                "broker_not_connected",
+                "Connect an options brokerage account under Options → Brokerage Settings first.",
+            )
+
+        qtok = None
+        try:
+            async with self.brokerage._adapter(acct) as adapter:
+                raw_chain: OptionChain = await adapter.get_option_chain(sym)
+                if refresh_live:
+                    qtok = await adapter.get_quote_stream_token()
+        except BrokerError as exc:
+            raise map_broker_error(exc) from None
+
+        flt = filters or ChainFilterSpec()
+        target_exp = select_target_expiration(raw_chain, profile, flt.expiration)
+        data_status = "chain_only"
+
+        if qtok is not None and target_exp is not None and refresh_live:
+            # First ensure underlying quote is known (or fetched concurrently with center strikes)
+            uq = self.cache.get_underlying_quote(sym)
+            opt_map = _pick_strikes_for_streaming(
+                target_exp, uq.mark if uq is not None else None, max_strikes=40
+            )
+            try:
+                ev_count = await collect_dxlink_snapshot(
+                    qtok,
+                    self.cache,
+                    underlying_symbols=[sym],
+                    option_streamer_to_occ=opt_map,
+                    collect_timeout_s=collect_timeout_s,
+                    connect=self.dxlink_connect,
+                )
+                # Refine centered strikes if underlying price first arrived during this batch
+                uq_after = self.cache.get_underlying_quote(sym)
+                if uq is None and uq_after is not None and uq_after.mark is not None:
+                    refined = _pick_strikes_for_streaming(target_exp, uq_after.mark, max_strikes=30)
+                    missing = {
+                        k: v for k, v in refined.items() if self.cache.get_option_quote(v) is None
+                    }
+                    if missing:
+                        ev_count += await collect_dxlink_snapshot(
+                            qtok,
+                            self.cache,
+                            option_streamer_to_occ=missing,
+                            collect_timeout_s=1.2,
+                            connect=self.dxlink_connect,
+                        )
+                data_status = f"dxlink_{qtok.level or 'live'}_events_{ev_count}"
+            except (AppError, BrokerError) as exc:
+                log.warning("options_chain_dxlink_degraded", symbol=sym, error=str(exc)[:160])
+                data_status = "dxlink_degraded_cached"
+
+        now = datetime.now(UTC)
+        enriched = build_enriched_chain(
+            raw_chain,
+            self.cache,
+            profile,
+            filters=flt,
+            available_capital=avail_cap,
+            now=now,
+        )
+        await self._persist_chain_contracts_and_quotes(acct.broker, enriched, now)
+        await self.db.commit()
+        return enriched, data_status
+
+    # ------------------------------------------------ M4 Weights & Contract Selector
+    def get_scoring_weights(self, user: User) -> ContractScoringWeights:
+        raw = (user.preferences or {}).get(WEIGHTS_PREF_KEY)
+        if not isinstance(raw, dict):
+            return ContractScoringWeights()
+        try:
+            w = ContractScoringWeights(
+                liquidity=Decimal(str(raw.get("liquidity", "20"))),
+                spread=Decimal(str(raw.get("spread", "20"))),
+                strategy_alignment=Decimal(str(raw.get("strategy_alignment", "20"))),
+                delta_suitability=Decimal(str(raw.get("delta_suitability", "15"))),
+                affordability=Decimal(str(raw.get("affordability", "15"))),
+                iv_suitability=Decimal(str(raw.get("iv_suitability", "10"))),
+                empirically_validated=False,
+            )
+            w.validate()
+            return w
+        except (ValueError, ArithmeticError):
+            return ContractScoringWeights()
+
+    async def update_scoring_weights(
+        self, user: User, weights: ContractScoringWeights
+    ) -> ContractScoringWeights:
+        try:
+            weights.validate()
+        except ValueError as exc:
+            raise AppError(422, "invalid_scoring_weights", str(exc)) from None
+        prefs = dict(user.preferences or {})
+        prefs[WEIGHTS_PREF_KEY] = weights.to_json()
+        user.preferences = prefs
+        record_audit(
+            self.db,
+            action="options.selection_weights.update",
+            user_id=user.id,
+            entity_type="options_selection_weights",
+            ip_address=self.ip,
+            request_id=self.request_id,
+            details=weights.to_json(),
+        )
+        await self.db.commit()
+        return weights
+
+    async def rank_contracts_for_underlying(
+        self,
+        user: User,
+        *,
+        underlying: str,
+        expiration: date | None = None,
+        desired_right: OptionRight | None = None,
+        weights_override: ContractScoringWeights | None = None,
+        signal_quality: Decimal = Decimal("0.75"),
+        planned_stop_loss_pct: Decimal | None = Decimal("30"),
+        refresh_live: bool = True,
+        top_n: int = 10,
+    ) -> ContractSelectionReport:
+        sym = underlying.strip().upper()
+        enriched, _ = await self.explore_chain(
+            user,
+            sym,
+            filters=ChainFilterSpec(expiration=expiration, max_strike_distance_pct=Decimal("20")),
+            refresh_live=refresh_live,
+        )
+        profile = await self.config.get_default_profile(user)
+        limits = OptionsRiskLimits.from_profile_model(profile)
+        portfolio, _ = await self.build_portfolio_state(user, profile)
+        weights = weights_override or self.get_scoring_weights(user)
+        try:
+            weights.validate()
+        except ValueError as exc:
+            raise AppError(422, "invalid_scoring_weights", str(exc)) from None
+
+        scan = compute_underlying_scan(
+            sym,
+            self.cache.get_underlying_quote(sym),
+            self.cache.get_bars(sym, "5m"),
+        )
+        candidates: list[EnrichedOptionLeg] = []
+        quotes_by_occ: dict[str, OptionQuote] = {}
+        for row in enriched.rows:
+            for leg in (row.call, row.put):
+                if leg is not None:
+                    candidates.append(leg)
+                    q = self.cache.get_option_quote(leg.occ_symbol)
+                    if q is not None:
+                        quotes_by_occ[leg.occ_symbol] = q
+
+        return self.selector.rank_contracts(
+            candidates,
+            limits=limits,
+            portfolio=portfolio,
+            quotes_by_occ=quotes_by_occ,
+            weights=weights,
+            underlying_scan=scan,
+            desired_right=desired_right,
+            signal_quality=signal_quality,
+            planned_stop_loss_pct=planned_stop_loss_pct,
+            now=datetime.now(UTC),
+            top_n=top_n,
+        )
+
+    # ------------------------------------------------ M4 Pre-Trade Risk Validation
+    async def validate_order(
+        self,
+        user: User,
+        *,
+        occ_symbol: str,
+        action: str,
+        order_type: str,
+        quantity: int,
+        limit_price: Decimal,
+        planned_stop_loss_pct: Decimal | None = None,
+        leg_count: int = 1,
+        use_margin: bool = False,
+        quote_override: OptionQuote | None = None,
+        now_override: datetime | None = None,
+    ) -> OptionsRiskDecision:
+        try:
+            occ = OccSymbol.parse(occ_symbol)
+        except InvalidOccSymbol as exc:
+            raise AppError(422, "invalid_occ_symbol", str(exc)) from None
+
+        now = now_override or datetime.now(UTC)
+        profile = await self.config.get_default_profile(user)
+        limits = OptionsRiskLimits.from_profile_model(profile)
+        portfolio, _ = await self.build_portfolio_state(user, profile)
+
+        padded = occ.padded()
+        quote = (
+            quote_override
+            or self.cache.get_option_quote(padded)
+            or self.cache.get_option_quote(occ.compact())
+        )
+        dte = occ.days_to_expiration(now.date())
+        proposal = OptionsOrderProposal(
+            occ_symbol=padded,
+            underlying_symbol=occ.root,
+            right=occ.right,
+            strike=occ.strike,
+            days_to_expiration=dte,
+            contract_active=True,
+            action=action,
+            order_type=order_type,
+            quantity=quantity,
+            limit_price=limit_price,
+            multiplier=100,
+            leg_count=leg_count,
+            use_margin=use_margin,
+            planned_stop_loss_pct=planned_stop_loss_pct,
+        )
+        return self.risk_engine.evaluate(proposal, limits, portfolio, quote, now=now)

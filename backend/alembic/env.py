@@ -9,6 +9,7 @@ from alembic import context
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import scalper.options.persistence.models  # noqa: F401  (register options_* tables)
 from scalper.core.config import get_settings
 from scalper.db.models import Base
 
@@ -21,7 +22,7 @@ target_metadata = Base.metadata
 # Objects created by raw SQL in migrations (or by TimescaleDB itself) that are not
 # modelled in SQLAlchemy metadata; exclude them from autogenerate/`alembic check`.
 _UNMODELLED_INDEXES = {"ix_market_trades_ts", "ix_orderbook_snapshots_ts"}
-_HYPERTABLES = {"candles", "market_trades", "orderbook_snapshots"}
+_HYPERTABLES = {"candles", "market_trades", "orderbook_snapshots", "options_market_quotes"}
 
 
 def include_object(obj, name, type_, reflected, compare_to):  # type: ignore[no-untyped-def]
