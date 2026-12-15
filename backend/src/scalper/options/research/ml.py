@@ -411,6 +411,36 @@ def train_and_evaluate_options_experiment(
             lin_weights = [round(float(w), 6) for w in beta[:-1]]
             lin_intercept = round(float(beta[-1]), 6)
 
+    def _build_ref_hist(arr_1d: np.ndarray) -> dict[str, list[float]]:
+        if len(arr_1d) == 0:
+            return {"cuts": [0.0], "probs": [0.5, 0.5]}
+        raw_q = np.quantile(arr_1d, [0.2, 0.4, 0.6, 0.8])
+        cuts = sorted({round(float(v), 6) for v in raw_q})
+        if len(cuts) <= 1 and float(np.std(arr_1d)) <= 1e-6:
+            center = float(np.mean(arr_1d))
+            tol = max(1e-4, abs(center) * 0.05)
+            cuts = [round(center - tol, 6), round(center + tol, 6)]
+        idx = np.searchsorted(np.asarray(cuts, dtype=np.float64), arr_1d, side="right")
+        counts = np.bincount(idx, minlength=len(cuts) + 1).astype(np.float64)
+        eps = 1e-4
+        probs = (counts + eps) / (float(len(arr_1d)) + float(len(cuts) + 1) * eps)
+        return {
+            "cuts": cuts,
+            "probs": [round(float(p), 6) for p in probs],
+        }
+
+    ref_feature_quantiles: dict[str, Any] = {
+        fname: _build_ref_hist(x[:, col_idx]) for col_idx, fname in enumerate(feature_names)
+    }
+    z_full = np.clip(x_full_s, -6.0, 6.0)
+    json_logits = np.clip(
+        z_full @ np.asarray(lin_weights, dtype=np.float64) + float(lin_intercept),
+        -20.0,
+        20.0,
+    )
+    json_probs = 1.0 / (1.0 + np.exp(-json_logits))
+    pred_ref_hist = _build_ref_hist(json_probs)
+
     artifact = {
         "format": "options_ml_inference_v2",
         "backend": backend_used,
@@ -422,6 +452,9 @@ def train_and_evaluate_options_experiment(
         "linear_weights": lin_weights,
         "linear_intercept": lin_intercept,
         "base_positive_rate": round(pos_rate, 4),
+        "reference_quantiles": ref_feature_quantiles,
+        "prediction_quantiles": pred_ref_hist,
+        "oos_brier_baseline": round(oos_brier, 4),
     }
     return TrainedExperimentOutput(
         in_sample_metrics=in_sample,

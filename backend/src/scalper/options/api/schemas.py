@@ -1220,6 +1220,28 @@ class MlModelDeploymentOut(BaseModel):
     deactivated_at: datetime | None
 
 
+class MlModelHealthOut(BaseModel):
+    model_id: uuid.UUID
+    model_name: str
+    model_version: int
+    task_type: str
+    target_environment: str
+    active: bool
+    evaluated_at: datetime
+    status: Literal["healthy", "warning", "fallback_rules_only", "insufficient_data"]
+    fallback_to_rules_only: bool
+    evaluation_samples: int
+    realized_samples: int
+    max_feature_psi: float
+    prediction_psi: float
+    oos_brier_baseline: float
+    realized_brier: float | None
+    brier_ceiling: float
+    feature_psi: dict[str, float]
+    drifted_features: list[str]
+    reasons: list[str]
+
+
 class GenAiQueryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

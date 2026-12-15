@@ -181,3 +181,21 @@ groups:
         annotations:
           summary: "Unresolved UNKNOWN live options order requires operator review"
           description: "A timed-out live options order remains in UNKNOWN status after automated broker reconciliation."
+
+      - alert: OptionsMlDriftRuleOnlyFallbackActive
+        expr: scalper_options_ml_fallback_active == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Options ML deployment {{ $labels.model_name }} fell back to rule-only scoring"
+          description: "Feature PSI, prediction PSI, or Brier calibration breached thresholds on {{ $labels.model_name }} ({{ $labels.model_id }}). options-engine automatically bypassed ML scoring/vetoing in favor of deterministic rule-only signal quality; inspect Options Trading -> AI/ML Research."
+
+      - alert: OptionsMlBrierCalibrationDegraded
+        expr: scalper_options_ml_realized_brier > 0.28
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Options ML deployment {{ $labels.model_name }} realized Brier score > 0.28"
+          description: "Realized Brier calibration degraded on {{ $labels.model_name }}. Re-train on recent multi-regime intraday 5m bars under Options Trading -> AI/ML Research."

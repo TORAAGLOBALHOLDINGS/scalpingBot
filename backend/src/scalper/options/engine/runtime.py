@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from scalper.core.config import Settings, get_settings
 from scalper.core.db import dispose_engine, get_sessionmaker
+from scalper.core.errors import AppError
 from scalper.core.logging import configure_logging, get_logger
 from scalper.core.redis import close_redis, get_redis
 from scalper.db.models.identity import User
@@ -38,8 +39,13 @@ from scalper.options.domain.enums import (
     OptionsPositionStatus,
     OptionsTradingMode,
 )
-from scalper.options.marketdata.quotes import OptionsQuoteCache, get_options_quote_cache
+from scalper.options.marketdata.quotes import (
+    OptionsQuoteCache,
+    UnderlyingBar,
+    get_options_quote_cache,
+)
 from scalper.options.marketdata.redis_bus import (
+    publish_options_ml_health_to_redis,
     publish_options_quotes_to_redis,
     publish_options_reconcile_status_to_redis,
     read_options_reconcile_status_from_redis,
@@ -57,6 +63,11 @@ from scalper.options.persistence.models import (
     OptionsStrategyVersion,
 )
 from scalper.options.research.ml import predict_options_model_score
+from scalper.options.research.monitoring import (
+    OptionsMlHealthReport,
+    evaluate_options_model_health,
+)
+from scalper.options.research.service import collect_realized_ml_signal_outcomes
 from scalper.options.risk.exits import OpenOptionPositionView, evaluate_option_exit
 from scalper.options.services.brokerage import OptionsBrokerageService
 from scalper.options.services.config import OptionsConfigService
@@ -115,6 +126,31 @@ OPTIONS_POSITION_DISCREPANCIES = Gauge(
 OPTIONS_UNRESOLVED_UNKNOWN_ORDERS = Gauge(
     "scalper_options_unresolved_unknown_orders",
     "Current count of unresolved UNKNOWN live options orders",
+)
+OPTIONS_ML_MAX_FEATURE_PSI = Gauge(
+    "scalper_options_ml_max_feature_psi",
+    "Max feature Population Stability Index (PSI) for active Options ML deployments",
+    ["model_id", "model_name"],
+)
+OPTIONS_ML_PREDICTION_PSI = Gauge(
+    "scalper_options_ml_prediction_psi",
+    "Predicted probability Population Stability Index (PSI) for active Options ML deployments",
+    ["model_id", "model_name"],
+)
+OPTIONS_ML_REALIZED_BRIER = Gauge(
+    "scalper_options_ml_realized_brier",
+    "Realized Brier calibration score for active Options ML deployments",
+    ["model_id", "model_name"],
+)
+OPTIONS_ML_FALLBACK_ACTIVE = Gauge(
+    "scalper_options_ml_fallback_active",
+    "1 when active Options ML deployment automatically fell back to rule-only scoring",
+    ["model_id", "model_name"],
+)
+OPTIONS_ML_FALLBACK_EVENTS = Counter(
+    "scalper_options_ml_fallback_events_total",
+    "Options strategy signals evaluated under automatic rule-only ML fallback",
+    ["strategy_kind"],
 )
 
 
@@ -464,6 +500,54 @@ async def run_options_engine_cycle(
                 )
             ).scalars()
         )
+
+        ml_health: OptionsMlHealthReport | None = None
+        if active_paper_ml is not None:
+            eval_bars_map: dict[str, list[UnderlyingBar]] = {}
+            watchlist_syms = await cfg.get_watchlist(user)
+            cand_syms = list(
+                dict.fromkeys(
+                    [str(s).upper() for s in watchlist_syms]
+                    + [str(s).upper() for st in enabled_strats for s in (st.underlyings or [])]
+                )
+            )
+            for c_sym in cand_syms:
+                c_bars = cache.get_bars(c_sym, "5m")
+                if c_bars:
+                    eval_bars_map[c_sym] = list(c_bars)
+            realized_outcomes = await collect_realized_ml_signal_outcomes(
+                db, user_id=user.id, model_id=active_paper_ml.id
+            )
+            ml_health = evaluate_options_model_health(
+                model_id=str(active_paper_ml.id),
+                model_name=active_paper_ml.name,
+                model_version=active_paper_ml.version,
+                task_type=active_paper_ml.task_type,
+                oos_brier_baseline=float(active_paper_ml.oos_brier),
+                artifact_json=dict(active_paper_ml.artifact_json or {}),
+                bars_by_symbol=eval_bars_map,
+                target_environment=OptionsTradingMode.PAPER.value,
+                active=True,
+                recent_signal_outcomes=realized_outcomes,
+                now=ts,
+            )
+            mid_lbl = str(active_paper_ml.id)
+            mname_lbl = active_paper_ml.name[:48]
+            OPTIONS_ML_MAX_FEATURE_PSI.labels(model_id=mid_lbl, model_name=mname_lbl).set(
+                ml_health.max_feature_psi
+            )
+            OPTIONS_ML_PREDICTION_PSI.labels(model_id=mid_lbl, model_name=mname_lbl).set(
+                ml_health.prediction_psi
+            )
+            if ml_health.realized_brier is not None:
+                OPTIONS_ML_REALIZED_BRIER.labels(model_id=mid_lbl, model_name=mname_lbl).set(
+                    ml_health.realized_brier
+                )
+            OPTIONS_ML_FALLBACK_ACTIVE.labels(model_id=mid_lbl, model_name=mname_lbl).set(
+                1.0 if ml_health.fallback_to_rules_only else 0.0
+            )
+            await publish_options_ml_health_to_redis(redis, [ml_health.to_json()])
+
         for strat in enabled_strats:
             ver = (
                 await db.execute(
@@ -497,64 +581,108 @@ async def run_options_engine_cycle(
 
                 effective_quality = cand.signal_quality
                 ml_score: float | None = None
+                ml_status = "not_deployed"
+                ml_fallback_reasons: list[str] = []
                 if active_paper_ml is not None:
-                    ml_score = predict_options_model_score(
-                        active_paper_ml.artifact_json,
-                        bars,
-                        task_type=active_paper_ml.task_type,
-                        direction=cand.direction.value,
-                    )
-                    if ml_score is not None and ml_score < min_ml_score:
-                        db.add(
-                            OptionsSignal(
-                                user_id=user.id,
-                                strategy_id=strat.id,
-                                strategy_version=strat.active_version,
-                                underlying_symbol=cand.underlying_symbol,
-                                direction=cand.direction,
-                                signal_quality=cand.signal_quality,
-                                underlying_price=cand.underlying_price,
-                                rationale={
-                                    **cand.rationale,
-                                    "outcome": "ml_vetoed",
-                                    "raw_signal_quality": str(cand.signal_quality),
-                                    "ml_score": round(ml_score, 4),
-                                    "min_ml_score": min_ml_score,
-                                    "deployed_model_id": str(active_paper_ml.id),
-                                },
-                            )
-                        )
-                        OPTIONS_ENGINE_SIGNALS.labels(
-                            strategy_kind=strat.strategy_kind.value,
-                            direction=cand.direction.value,
-                            outcome="ml_vetoed",
+                    if ml_health is not None and ml_health.fallback_to_rules_only:
+                        ml_status = "fallback_rules_only"
+                        ml_fallback_reasons = list(ml_health.reasons)
+                        stats["ml_fallbacks"] = stats.get("ml_fallbacks", 0) + 1
+                        OPTIONS_ML_FALLBACK_EVENTS.labels(
+                            strategy_kind=strat.strategy_kind.value
                         ).inc()
-                        stats["ml_vetoed"] += 1
-                        continue
-                    if ml_score is not None:
-                        ml_q = Decimal(str(round(ml_score * 100.0, 2)))
-                        effective_quality = min(
-                            Decimal("100"),
-                            max(
-                                Decimal("0"),
-                                (
-                                    Decimal("0.65") * cand.signal_quality + Decimal("0.35") * ml_q
-                                ).quantize(Decimal("0.01")),
-                            ),
+                    else:
+                        ml_status = "active"
+                        ml_score = predict_options_model_score(
+                            active_paper_ml.artifact_json,
+                            bars,
+                            task_type=active_paper_ml.task_type,
+                            direction=cand.direction.value,
                         )
+                        if ml_score is not None and ml_score < min_ml_score:
+                            db.add(
+                                OptionsSignal(
+                                    user_id=user.id,
+                                    strategy_id=strat.id,
+                                    strategy_version=strat.active_version,
+                                    underlying_symbol=cand.underlying_symbol,
+                                    direction=cand.direction,
+                                    signal_quality=cand.signal_quality,
+                                    underlying_price=cand.underlying_price,
+                                    rationale={
+                                        **cand.rationale,
+                                        "outcome": "ml_vetoed",
+                                        "ml_status": ml_status,
+                                        "raw_signal_quality": str(cand.signal_quality),
+                                        "ml_score": round(ml_score, 4),
+                                        "min_ml_score": min_ml_score,
+                                        "deployed_model_id": str(active_paper_ml.id),
+                                    },
+                                )
+                            )
+                            OPTIONS_ENGINE_SIGNALS.labels(
+                                strategy_kind=strat.strategy_kind.value,
+                                direction=cand.direction.value,
+                                outcome="ml_vetoed",
+                            ).inc()
+                            stats["ml_vetoed"] += 1
+                            continue
+                        if ml_score is not None:
+                            ml_q = Decimal(str(round(ml_score * 100.0, 2)))
+                            effective_quality = min(
+                                Decimal("100"),
+                                max(
+                                    Decimal("0"),
+                                    (
+                                        Decimal("0.65") * cand.signal_quality
+                                        + Decimal("0.35") * ml_q
+                                    ).quantize(Decimal("0.01")),
+                                ),
+                            )
 
                 # Rank eligible contracts via Contract Selection Engine (enforces Risk Engine!)
-                rank_rep = await mr.rank_contracts_for_underlying(
-                    user,
-                    underlying=cand.underlying_symbol,
-                    desired_right=cand.direction,
-                    signal_quality=effective_quality,
-                    planned_stop_loss_pct=sl_pct,
-                    refresh_live=(
-                        refresh_live_quotes and (streamer is None or not streamer.is_streaming)
-                    ),
-                    top_n=3,
-                )
+                try:
+                    rank_rep = await mr.rank_contracts_for_underlying(
+                        user,
+                        underlying=cand.underlying_symbol,
+                        desired_right=cand.direction,
+                        signal_quality=effective_quality,
+                        planned_stop_loss_pct=sl_pct,
+                        refresh_live=(
+                            refresh_live_quotes and (streamer is None or not streamer.is_streaming)
+                        ),
+                        top_n=3,
+                    )
+                except AppError as exc:
+                    db.add(
+                        OptionsSignal(
+                            user_id=user.id,
+                            strategy_id=strat.id,
+                            strategy_version=strat.active_version,
+                            underlying_symbol=cand.underlying_symbol,
+                            direction=cand.direction,
+                            signal_quality=effective_quality,
+                            underlying_price=cand.underlying_price,
+                            rationale={
+                                **cand.rationale,
+                                "outcome": "chain_unavailable",
+                                "error_code": exc.code,
+                                "ml_status": ml_status,
+                                "ml_fallback_reasons": ml_fallback_reasons,
+                                "raw_signal_quality": str(cand.signal_quality),
+                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                                "deployed_model_id": (
+                                    str(active_paper_ml.id) if active_paper_ml is not None else None
+                                ),
+                            },
+                        )
+                    )
+                    OPTIONS_ENGINE_SIGNALS.labels(
+                        strategy_kind=strat.strategy_kind.value,
+                        direction=cand.direction.value,
+                        outcome="chain_unavailable",
+                    ).inc()
+                    continue
                 if not rank_rep.ranked:
                     db.add(
                         OptionsSignal(
@@ -568,6 +696,8 @@ async def run_options_engine_cycle(
                             rationale={
                                 **cand.rationale,
                                 "outcome": "no_eligible_contract",
+                                "ml_status": ml_status,
+                                "ml_fallback_reasons": ml_fallback_reasons,
                                 "raw_signal_quality": str(cand.signal_quality),
                                 "ml_score": round(ml_score, 4) if ml_score is not None else None,
                                 "deployed_model_id": (
@@ -654,6 +784,8 @@ async def run_options_engine_cycle(
                         rationale={
                             **cand.rationale,
                             "outcome": "paper_order_submitted",
+                            "ml_status": ml_status,
+                            "ml_fallback_reasons": ml_fallback_reasons,
                             "raw_signal_quality": str(cand.signal_quality),
                             "effective_signal_quality": str(effective_quality),
                             "ml_score": round(ml_score, 4) if ml_score is not None else None,

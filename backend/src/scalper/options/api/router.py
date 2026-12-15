@@ -71,6 +71,7 @@ from scalper.options.api.schemas import (
     MlExperimentOut,
     MlModelDeploymentOut,
     MlModelDeployRequest,
+    MlModelHealthOut,
     MlModelOut,
     OptionsFillOut,
     OptionsHealthOut,
@@ -2182,6 +2183,45 @@ async def list_options_ml_deployments(
             deactivated_at=d.deactivated_at,
         )
         for d in rows
+    ]
+
+
+@router.get("/research/monitoring", response_model=list[MlModelHealthOut])
+async def list_options_ml_monitoring(
+    user: VerifiedUser,
+    svc: ResearchSvc,
+    mr: MarketRisk,
+    redis: OptionsRedisDep,
+    refresh_live_bars: bool = Query(default=False),
+) -> list[MlModelHealthOut]:
+    if refresh_live_bars:
+        await mr.scan_watchlist(user, refresh_live=True, collect_timeout_s=1.8)
+    else:
+        await hydrate_options_cache_from_redis(redis, svc.cache, include_bars=True)
+    reports = await svc.evaluate_models_health(user)
+    return [
+        MlModelHealthOut(
+            model_id=uuid.UUID(r.model_id),
+            model_name=r.model_name,
+            model_version=r.model_version,
+            task_type=r.task_type,
+            target_environment=r.target_environment,
+            active=r.active,
+            evaluated_at=r.evaluated_at,
+            status=r.status,
+            fallback_to_rules_only=r.fallback_to_rules_only,
+            evaluation_samples=r.evaluation_samples,
+            realized_samples=r.realized_samples,
+            max_feature_psi=round(r.max_feature_psi, 4),
+            prediction_psi=round(r.prediction_psi, 4),
+            oos_brier_baseline=round(r.oos_brier_baseline, 4),
+            realized_brier=(round(r.realized_brier, 4) if r.realized_brier is not None else None),
+            brier_ceiling=round(r.brier_ceiling, 4),
+            feature_psi={k: round(v, 4) for k, v in r.feature_psi.items()},
+            drifted_features=list(r.drifted_features),
+            reasons=list(r.reasons),
+        )
+        for r in reports
     ]
 
 

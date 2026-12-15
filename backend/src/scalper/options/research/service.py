@@ -26,7 +26,9 @@ from scalper.options.persistence.models import (
     OptionsMlExperiment,
     OptionsMlModel,
     OptionsModelDeployment,
+    OptionsPosition,
     OptionsRiskEvent,
+    OptionsSignal,
     OptionsStrategy,
     OptionsTrade,
 )
@@ -41,6 +43,10 @@ from scalper.options.research.ml import (
     SUPPORTED_TASKS,
     build_options_feature_dataset,
     train_and_evaluate_options_experiment,
+)
+from scalper.options.research.monitoring import (
+    OptionsMlHealthReport,
+    evaluate_options_model_health,
 )
 from scalper.options.services.config import OptionsConfigService, normalize_symbols
 
@@ -372,3 +378,118 @@ class OptionsResearchService:
             strategies=strategies,
             scanner_snapshot=scanner_snap,
         )
+
+    async def evaluate_models_health(
+        self,
+        user: User,
+        *,
+        override_bars: dict[str, Sequence[UnderlyingBar]] | None = None,
+        now: datetime | None = None,
+    ) -> list[OptionsMlHealthReport]:
+        prof = await self.config.get_default_profile(user)
+        watchlist = await self.config.get_watchlist(user)
+        syms = normalize_symbols(list(watchlist) + list(prof.allowed_underlyings)[:4])
+
+        bars_map: dict[str, Sequence[UnderlyingBar]] = {}
+        if override_bars is not None:
+            bars_map = dict(override_bars)
+        else:
+            for s in syms:
+                bars = self.cache.get_bars(s, "5m")
+                if bars:
+                    bars_map[s] = bars
+
+        active_deps = list(
+            (
+                await self.db.execute(
+                    select(OptionsModelDeployment, OptionsMlModel)
+                    .join(OptionsMlModel, OptionsModelDeployment.model_id == OptionsMlModel.id)
+                    .where(
+                        OptionsModelDeployment.user_id == user.id,
+                        OptionsModelDeployment.active.is_(True),
+                    )
+                    .order_by(OptionsModelDeployment.deployed_at.desc())
+                )
+            ).all()
+        )
+
+        targets: list[tuple[OptionsMlModel, str, bool]] = [
+            (
+                m,
+                (
+                    dep.target_environment.value
+                    if hasattr(dep.target_environment, "value")
+                    else str(dep.target_environment)
+                ),
+                bool(dep.active),
+            )
+            for dep, m in active_deps
+        ]
+        if not targets:
+            latest_models = await self.list_models(user, limit=5)
+            targets = [(m, OptionsTradingMode.PAPER.value, False) for m in latest_models]
+
+        reports: list[OptionsMlHealthReport] = []
+        for model, env_str, is_active in targets:
+            outcomes = await collect_realized_ml_signal_outcomes(
+                self.db, user_id=user.id, model_id=model.id
+            )
+            reports.append(
+                evaluate_options_model_health(
+                    model_id=str(model.id),
+                    model_name=model.name,
+                    model_version=model.version,
+                    task_type=model.task_type,
+                    oos_brier_baseline=float(model.oos_brier),
+                    artifact_json=dict(model.artifact_json or {}),
+                    bars_by_symbol=bars_map,
+                    target_environment=env_str,
+                    active=is_active,
+                    recent_signal_outcomes=outcomes,
+                    now=now,
+                )
+            )
+        return reports
+
+
+async def collect_realized_ml_signal_outcomes(
+    db: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    model_id: uuid.UUID,
+    limit: int = 60,
+) -> list[tuple[float, int]]:
+    """Join acted ``OptionsSignal`` rows scored by ``model_id`` to closed ``OptionsTrade`` rows."""
+    rows = (
+        await db.execute(
+            select(OptionsSignal.rationale, OptionsTrade.net_pnl)
+            .join(OptionsPosition, OptionsPosition.entry_order_id == OptionsSignal.acted_order_id)
+            .join(OptionsTrade, OptionsTrade.position_id == OptionsPosition.id)
+            .where(
+                OptionsSignal.user_id == user_id,
+                OptionsSignal.acted_order_id.is_not(None),
+            )
+            .order_by(OptionsTrade.closed_at.desc())
+            .limit(max(10, limit * 2))
+        )
+    ).all()
+
+    target_mid = str(model_id)
+    paired: list[tuple[float, int]] = []
+    for rat, net_pnl in rows:
+        if not isinstance(rat, dict):
+            continue
+        if str(rat.get("deployed_model_id") or "") != target_mid:
+            continue
+        raw_score = rat.get("ml_score")
+        if raw_score is None:
+            continue
+        try:
+            score_f = float(raw_score)
+        except (TypeError, ValueError):
+            continue
+        label = 1 if net_pnl > 0 else 0
+        paired.append((score_f, label))
+        if len(paired) >= limit:
+            break
+    return paired

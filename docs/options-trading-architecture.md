@@ -29,7 +29,7 @@ flowchart TB
     PAPER["paper/ Isolated Paper Account, Bid/Ask Fills, T+1 Settlement"]
     STRAT["strategies/ VWAP Retest, ORB, Momentum Pullback, Trend Cont."]
     BT["backtest/ Anti-Lookahead Engine + Data-Quality Labeling + Walk-Forward Tournament"]
-    RES["research/ Purged Walk-Forward ML + Read-Only Grounded GenAI"]
+    RES["research/ Purged Walk-Forward ML + PSI/Brier Drift Fallback + Grounded GenAI"]
   end
 
   SC_ENG["scalper-engine (:9101) — Crypto/Equity Scalping"]

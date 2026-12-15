@@ -28,6 +28,7 @@ from scalper.options.marketdata.quotes import (
 
 OPTIONS_MD_HEALTH_KEY = "options:md:health"
 OPTIONS_RECONCILE_STATUS_KEY = "options:md:reconcile"
+OPTIONS_ML_HEALTH_KEY = "options:md:ml_health"
 OPTIONS_MD_UNDERLYING_PREFIX = "options:md:underlying:"
 OPTIONS_MD_OPTION_PREFIX = "options:md:option:"
 OPTIONS_MD_BARS_PREFIX = "options:md:bars:"
@@ -407,6 +408,42 @@ async def read_options_reconcile_status_from_redis(
         return None
     try:
         raw = await redis.get(OPTIONS_RECONCILE_STATUS_KEY)
+        if not raw:
+            return None
+        parsed = json.loads(_as_str(raw))
+        return parsed if isinstance(parsed, dict) else None
+    except (RedisError, OSError, ValueError):
+        return None
+
+
+async def publish_options_ml_health_to_redis(
+    redis: Redis | None,
+    reports: Sequence[dict[str, Any]],
+) -> bool:
+    """Publish latest Options ML drift, Brier calibration & rule-only fallback reports to Redis."""
+    if redis is None:
+        return False
+    payload = json.dumps(
+        {
+            "published_at": datetime.now(UTC).isoformat(),
+            "reports": list(reports),
+        }
+    )
+    try:
+        await redis.set(OPTIONS_ML_HEALTH_KEY, payload, ex=RECONCILE_TTL_S)
+        return True
+    except (RedisError, OSError):
+        return False
+
+
+async def read_options_ml_health_from_redis(
+    redis: Redis | None,
+) -> dict[str, Any] | None:
+    """Read the latest Options ML drift & fallback telemetry from Redis."""
+    if redis is None:
+        return None
+    try:
+        raw = await redis.get(OPTIONS_ML_HEALTH_KEY)
         if not raw:
             return None
         parsed = json.loads(_as_str(raw))

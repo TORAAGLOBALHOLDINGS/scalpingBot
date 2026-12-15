@@ -732,6 +732,28 @@ export interface OptionsModelDeployment {
   deactivated_at: string | null;
 }
 
+export interface OptionsMlModelHealth {
+  model_id: string;
+  model_name: string;
+  model_version: number;
+  task_type: string;
+  target_environment: string;
+  active: boolean;
+  evaluated_at: string;
+  status: "healthy" | "warning" | "fallback_rules_only" | "insufficient_data";
+  fallback_to_rules_only: boolean;
+  evaluation_samples: number;
+  realized_samples: number;
+  max_feature_psi: number;
+  prediction_psi: number;
+  oos_brier_baseline: number;
+  realized_brier: number | null;
+  brier_ceiling: number;
+  feature_psi: Record<string, number>;
+  drifted_features: string[];
+  reasons: string[];
+}
+
 export interface OptionsGenAiResponse {
   report_type: string;
   answer: string;

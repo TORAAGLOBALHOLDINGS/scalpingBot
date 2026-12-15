@@ -48,6 +48,8 @@ Services relating to Options Trading:
   - `OptionsBrokerErrorSpike`: Fires if tastytrade REST timeouts or 5xx responses exceed 3 in 5 minutes.
   - `OptionsPositionDiscrepancyDetected`: Fires (`critical`) if `scalper_options_position_discrepancies > 0` for >1 minute.
   - `OptionsUnresolvedUnknownOrder`: Fires (`warning`) if `scalper_options_unresolved_unknown_orders > 0` for >2 minutes.
+  - `OptionsMlDriftRuleOnlyFallbackActive`: Fires (`warning`) if `scalper_options_ml_fallback_active == 1` for >2 minutes when a deployed Options ML model breaches feature PSI (`> 0.25`), prediction PSI (`> 0.25`), or Brier calibration thresholds and `options-engine` automatically falls back to deterministic rule-only signal quality.
+  - `OptionsMlBrierCalibrationDegraded`: Fires (`warning`) if `scalper_options_ml_realized_brier > 0.28` for >5 minutes.
 
 ---
 
@@ -109,3 +111,9 @@ To calibrate the 6-factor `ContractScoringWeights` against archived multi-strike
 To evaluate parameter + exit-rule candidates across all 4 canonical strategies (`vwap_breakout_retest`, `opening_range_breakout`, `momentum_pullback`, `trend_continuation`) using a chronological 70% Train / 30% Out-of-Sample purged split net of round-trip commissions and clearing fees:
 - Click **Run 4-Strategy Walk-Forward Tournament** on **Options Trading → Backtesting** (`POST /api/options/backtests/tournament`).
 - Promote a validated variant via **Promote to PAPER** (`POST /api/options/strategies/{id}/promote-paper`), which creates a new immutable `OptionsStrategyVersion` enabled in `PAPER` mode while keeping `enabled_live = false`.
+
+### E. Options ML Signal Drift (PSI), Brier Calibration & Automatic Rule-Only Fallback (§10)
+`options-engine` continuously monitors paper-deployed Options ML models via `scalper.options.research.monitoring`:
+- Computes 5-bin Population Stability Index (PSI) across causal intraday 5m features (`max_feature_psi <= 0.25`) and predicted probability distributions (`prediction_psi <= 0.25`), plus realized Brier calibration (`realized_brier <= min(0.28, oos_brier_baseline + 0.06)`).
+- Whenever drift or Brier degradation breaches thresholds, `options-engine` sets `scalper_options_ml_fallback_active = 1`, records `ml_status = "fallback_rules_only"` on emitted `options_signals`, and bypasses ML vetoing/blending in favor of deterministic rule-only signal quality while keeping `OptionsRiskEngine` 100% active.
+- Operators can inspect or trigger an immediate re-evaluation on **Options Trading → AI/ML Research** (`GET /api/options/research/monitoring?refresh_live_bars=true`).

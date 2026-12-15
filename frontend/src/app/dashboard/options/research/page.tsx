@@ -1,6 +1,6 @@
 "use client";
 
-import { BrainCircuit, Rocket, Sparkles } from "lucide-react";
+import { Activity, BrainCircuit, RefreshCw, Rocket, Sparkles } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
 import { ErrorBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -11,6 +11,7 @@ import type {
   OptionsGenAiResponse,
   OptionsMlExperiment,
   OptionsMlModel,
+  OptionsMlModelHealth,
   OptionsModelDeployment,
 } from "@/lib/options-types";
 
@@ -20,6 +21,7 @@ export default function OptionsResearchPage() {
   const [experiments, setExperiments] = useState<OptionsMlExperiment[]>([]);
   const [models, setModels] = useState<OptionsMlModel[]>([]);
   const [deployments, setDeployments] = useState<OptionsModelDeployment[]>([]);
+  const [monitoring, setMonitoring] = useState<OptionsMlModelHealth[]>([]);
 
   const [expName, setExpName] = useState("Options Breakout Classifier");
   const [taskType, setTaskType] = useState("breakout_probability");
@@ -42,17 +44,19 @@ export default function OptionsResearchPage() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [feats, exps, mods, deps] = await Promise.all([
+      const [feats, exps, mods, deps, mon] = await Promise.all([
         apiFetch<string[]>("/api/options/research/features"),
         apiFetch<OptionsMlExperiment[]>("/api/options/research/experiments"),
         apiFetch<OptionsMlModel[]>("/api/options/research/models"),
         apiFetch<OptionsModelDeployment[]>("/api/options/research/deployments"),
+        apiFetch<OptionsMlModelHealth[]>("/api/options/research/monitoring").catch(() => []),
       ]);
       setFeatures(feats);
       setSelectedFeatures((prev) => (prev.length > 0 ? prev : feats.slice(0, 6)));
       setExperiments(exps);
       setModels(mods);
       setDeployments(deps);
+      setMonitoring(Array.isArray(mon) ? mon : []);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load options research.");
     }
@@ -134,6 +138,21 @@ export default function OptionsResearchPage() {
       setGenaiOut(res);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "GenAI query failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const refreshDriftMonitoring = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const mon = await apiFetch<OptionsMlModelHealth[]>(
+        "/api/options/research/monitoring?refresh_live_bars=true"
+      );
+      setMonitoring(Array.isArray(mon) ? mon : []);
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : "Drift monitoring evaluation failed.");
     } finally {
       setBusy(false);
     }
@@ -252,7 +271,22 @@ export default function OptionsResearchPage() {
                 <div className="flex flex-wrap gap-1.5">
                   {features.map((f) => {
                     const active = selectedFeatures.includes(f);
-                    return (
+                    const refreshDriftMonitoring = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const mon = await apiFetch<OptionsMlModelHealth[]>(
+        "/api/options/research/monitoring?refresh_live_bars=true"
+      );
+      setMonitoring(Array.isArray(mon) ? mon : []);
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : "Drift monitoring evaluation failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
                       <button
                         type="button"
                         key={f}
@@ -344,6 +378,99 @@ export default function OptionsResearchPage() {
           </CardContent>
         </Card>
       </div>
+
+      <Card data-testid="options-ml-monitoring-card">
+        <CardHeader className="flex flex-row items-center justify-between gap-2">
+          <CardTitle className="text-sm flex items-center gap-1.5">
+            <Activity className="h-4 w-4 text-sky-300" /> Deployed ML Drift, Brier Calibration
+            &amp; Automatic Rule-Only Fallback Monitor
+          </CardTitle>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy}
+            onClick={() => void refreshDriftMonitoring()}
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Re-Evaluate Drift
+          </Button>
+        </CardHeader>
+        <CardContent>
+          {monitoring.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              Train or deploy an Options ML model to monitor feature PSI, prediction PSI, realized
+              Brier calibration, and automatic rule-only fallback status.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {monitoring.map((h) => {
+                const badgeVariant =
+                  h.status === "healthy"
+                    ? "emerald"
+                    : h.status === "fallback_rules_only"
+                      ? "rose"
+                      : h.status === "warning"
+                        ? "amber"
+                        : "neutral";
+                const statusLabel =
+                  h.status === "fallback_rules_only"
+                    ? "RULE-ONLY FALLBACK ACTIVE"
+                    : h.status === "healthy"
+                      ? "ML SCORER HEALTHY"
+                      : h.status === "warning"
+                        ? "DRIFT WARNING"
+                        : "AWAITING SAMPLES";
+                return (
+                  <div
+                    key={`${h.model_id}-${h.target_environment}`}
+                    data-testid={`ml-health-${h.model_id}`}
+                    className="rounded-lg border border-border bg-elevated/40 p-3 text-xs space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold">
+                          {h.model_name} v{h.model_version}
+                        </span>
+                        <Badge variant="sky">{h.task_type}</Badge>
+                        <Badge variant={h.active ? "emerald" : "neutral"}>
+                          {h.active ? `${h.target_environment.toUpperCase()} DEPLOYED` : "CANDIDATE"}
+                        </Badge>
+                        <Badge variant={badgeVariant}>{statusLabel}</Badge>
+                      </div>
+                      <span className="font-mono text-[11px] text-slate-400">
+                        Window: {h.evaluation_samples} bars · Realized: {h.realized_samples} samples
+                      </span>
+                    </div>
+                    <div className="grid gap-2 font-mono text-[11px] text-slate-300 sm:grid-cols-4">
+                      <div>Max Feature PSI: {h.max_feature_psi.toFixed(4)} (cap 0.25)</div>
+                      <div>Prediction PSI: {h.prediction_psi.toFixed(4)} (cap 0.25)</div>
+                      <div>
+                        Realized Brier:{" "}
+                        {h.realized_brier !== null ? h.realized_brier.toFixed(4) : "—"} (cap{" "}
+                        {h.brier_ceiling.toFixed(4)})
+                      </div>
+                      <div>Baseline OOS Brier: {h.oos_brier_baseline.toFixed(4)}</div>
+                    </div>
+                    {h.drifted_features.length > 0 && (
+                      <div className="text-[11px] text-amber-200">
+                        Drifted features:{" "}
+                        <span className="font-mono">{h.drifted_features.join(", ")}</span>
+                      </div>
+                    )}
+                    {h.reasons.length > 0 && (
+                      <div className="text-[11px] text-rose-200">
+                        {h.fallback_to_rules_only
+                          ? "Auto-fallback active (options-engine using deterministic rule-only signal quality): "
+                          : "Monitor notice: "}
+                        <span className="font-mono">{h.reasons.join(" · ")}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

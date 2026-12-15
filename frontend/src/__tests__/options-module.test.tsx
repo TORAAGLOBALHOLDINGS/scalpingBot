@@ -12,6 +12,7 @@ import OptionsOrdersPage from "@/app/dashboard/options/orders/page";
 import OptionsOverviewPage from "@/app/dashboard/options/page";
 import OptionsPaperPage from "@/app/dashboard/options/paper/page";
 import OptionsPerformancePage from "@/app/dashboard/options/performance/page";
+import OptionsResearchPage from "@/app/dashboard/options/research/page";
 import OptionsRiskManagementPage from "@/app/dashboard/options/risk/page";
 import OptionsScannerPage from "@/app/dashboard/options/scanner/page";
 import { DashboardShell } from "@/components/dashboard-shell";
@@ -1499,5 +1500,79 @@ describe("Options Trading Module UI & Strict Separation", () => {
     expect(capturedConnects[0]?.broker).toBe("ibkr");
     expect(capturedConnects[0]?.client_id).toBe("DU1234567");
     expect(capturedConnects[0]?.refresh_token).toBe("https://host.containers.internal:5000");
+  });
+
+  it("renders Options ML Signal Drift, Brier Calibration & Automatic Rule-Only Fallback Monitor in Research UI", async () => {
+    const user = userEvent.setup();
+    let refreshCalled = false;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/research/features")) {
+          return new Response(
+            JSON.stringify(["vwap_distance_pct", "ema_9_20_spread_pct", "atr_pct", "relative_volume"]),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/research/experiments")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/research/models")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/research/deployments")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.includes("/api/options/research/monitoring")) {
+          if (url.includes("refresh_live_bars=true")) refreshCalled = true;
+          return new Response(
+            JSON.stringify([
+              {
+                model_id: "mod-opt-1",
+                model_name: "Options Breakout Classifier",
+                model_version: 2,
+                task_type: "breakout_probability",
+                target_environment: "paper",
+                active: true,
+                evaluated_at: "2026-12-15T15:00:00Z",
+                status: "fallback_rules_only",
+                fallback_to_rules_only: true,
+                evaluation_samples: 84,
+                realized_samples: 14,
+                max_feature_psi: 0.4125,
+                prediction_psi: 0.192,
+                oos_brier_baseline: 0.184,
+                realized_brier: 0.295,
+                brier_ceiling: 0.244,
+                feature_psi: { atr_pct: 0.4125, relative_volume: 0.281 },
+                drifted_features: ["atr_pct", "relative_volume"],
+                reasons: [
+                  "feature_drift_high: max_psi=0.412 > 0.25 (atr_pct, relative_volume)",
+                  "brier_calibration_degraded: realized=0.2950 > ceiling=0.2440",
+                ],
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsResearchPage />);
+    const card = await screen.findByTestId("options-ml-monitoring-card");
+    await waitFor(() => {
+      expect(card).toHaveTextContent("RULE-ONLY FALLBACK ACTIVE");
+    });
+    expect(card).toHaveTextContent("Options Breakout Classifier v2");
+    expect(card).toHaveTextContent("Max Feature PSI: 0.4125");
+    expect(card).toHaveTextContent("atr_pct, relative_volume");
+
+    await user.click(screen.getByRole("button", { name: /Re-Evaluate Drift/i }));
+    await waitFor(() => {
+      expect(refreshCalled).toBe(true);
+    });
   });
 });
