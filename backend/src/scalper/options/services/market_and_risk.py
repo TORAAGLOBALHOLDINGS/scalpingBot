@@ -241,20 +241,33 @@ class OptionsMarketAndRiskService:
             candle_reqs = [(s, "5m", from_ms) for s in symbols]
             try:
                 async with self.brokerage._adapter(acct) as adapter:
-                    qtok = await adapter.get_quote_stream_token()
-                events = await collect_dxlink_snapshot(
-                    qtok,
-                    self.cache,
-                    underlying_symbols=symbols,
-                    candle_symbols=candle_reqs,
-                    collect_timeout_s=collect_timeout_s,
-                    connect=self.dxlink_connect,
-                )
-                data_status = f"dxlink_{qtok.level or 'live'}_events_{events}"
+                    snap_fn: Any = getattr(adapter, "refresh_market_snapshot", None)
+                    if snap_fn is not None:
+                        events = int(
+                            await snap_fn(
+                                self.cache,
+                                underlying_symbols=symbols,
+                                include_bars=True,
+                            )
+                        )
+                        data_status = f"{acct.broker}_rest_events_{events}"
+                        qtok = None
+                    else:
+                        qtok = await adapter.get_quote_stream_token()
+                if qtok is not None:
+                    events = await collect_dxlink_snapshot(
+                        qtok,
+                        self.cache,
+                        underlying_symbols=symbols,
+                        candle_symbols=candle_reqs,
+                        collect_timeout_s=collect_timeout_s,
+                        connect=self.dxlink_connect,
+                    )
+                    data_status = f"dxlink_{qtok.level or 'live'}_events_{events}"
                 await self.db.commit()
             except (AppError, BrokerError) as exc:
                 log.warning("options_scanner_dxlink_degraded", error=str(exc)[:160])
-                data_status = "dxlink_degraded_cached"
+                data_status = f"{acct.broker}_degraded_cached"
         elif acct is not None:
             data_status = "cached"
 
@@ -346,21 +359,37 @@ class OptionsMarketAndRiskService:
                 "Connect an options brokerage account under Options → Brokerage Settings first.",
             )
 
+        flt = filters or ChainFilterSpec()
         qtok = None
+        rest_refreshed_status: str | None = None
         try:
             async with self.brokerage._adapter(acct) as adapter:
                 raw_chain: OptionChain = await adapter.get_option_chain(sym)
+                target_exp = select_target_expiration(raw_chain, profile, flt.expiration)
                 if refresh_live:
-                    qtok = await adapter.get_quote_stream_token()
+                    snap_fn: Any = getattr(adapter, "refresh_market_snapshot", None)
+                    if snap_fn is not None:
+                        ev_rest = int(
+                            await snap_fn(
+                                self.cache,
+                                underlying_symbols=[sym],
+                                include_bars=False,
+                                chain_underlying=sym,
+                                chain_expiration=(
+                                    target_exp.expiration if target_exp is not None else None
+                                ),
+                            )
+                        )
+                        rest_refreshed_status = f"{acct.broker}_rest_events_{ev_rest}"
+                    else:
+                        qtok = await adapter.get_quote_stream_token()
         except BrokerError as exc:
             raise map_broker_error(exc) from None
 
         await hydrate_options_cache_from_redis(
             self.redis, self.cache, underlying_symbols=[sym], include_bars=False
         )
-        flt = filters or ChainFilterSpec()
-        target_exp = select_target_expiration(raw_chain, profile, flt.expiration)
-        data_status = "chain_only"
+        data_status = rest_refreshed_status or "chain_only"
 
         if target_exp is not None:
             uq_cur = self.cache.get_underlying_quote(sym)

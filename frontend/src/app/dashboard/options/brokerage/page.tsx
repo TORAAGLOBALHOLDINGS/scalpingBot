@@ -58,6 +58,24 @@ export default function OptionsBrokeragePage() {
   }, [load]);
 
   const spec = brokers.find((b) => b.id === brokerId);
+  const fieldSpec = (name: string) => spec?.credential_fields.find((f) => f.name === name);
+  const cidSpec = fieldSpec("client_id");
+  const secSpec = fieldSpec("client_secret");
+  const refSpec = fieldSpec("refresh_token");
+
+  const handleBrokerChange = (nextId: string) => {
+    setBrokerId(nextId);
+    if (label === `${brokerId}-${environment}`) {
+      setLabel(`${nextId}-${environment}`);
+    }
+  };
+
+  const handleEnvChange = (nextEnv: OptionsEnvironment) => {
+    if (label === `${brokerId}-${environment}`) {
+      setLabel(`${brokerId}-${nextEnv}`);
+    }
+    setEnvironment(nextEnv);
+  };
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -134,7 +152,11 @@ export default function OptionsBrokeragePage() {
           <form onSubmit={handleConnect} className="grid gap-3 sm:grid-cols-2" autoComplete="off">
             <label className="text-xs text-slate-400">
               Brokerage
-              <Select aria-label="Brokerage" value={brokerId} onChange={(e) => setBrokerId(e.target.value)}>
+              <Select
+                aria-label="Brokerage"
+                value={brokerId}
+                onChange={(e) => handleBrokerChange(e.target.value)}
+              >
                 {brokers.map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.display_name}
@@ -147,7 +169,7 @@ export default function OptionsBrokeragePage() {
               <Select
                 aria-label="Environment"
                 value={environment}
-                onChange={(e) => setEnvironment(e.target.value as OptionsEnvironment)}
+                onChange={(e) => handleEnvChange(e.target.value as OptionsEnvironment)}
               >
                 <option value="sandbox">Sandbox (certification)</option>
                 <option value="production">Production (real account)</option>
@@ -158,30 +180,38 @@ export default function OptionsBrokeragePage() {
               <Input aria-label="Label" value={label} onChange={(e) => setLabel(e.target.value)} required />
             </label>
             <label className="text-xs text-slate-400">
-              OAuth Client ID
-              <Input aria-label="OAuth Client ID" value={clientId} onChange={(e) => setClientId(e.target.value)} required />
+              {cidSpec?.label ?? "OAuth Client ID"}
+              <Input
+                aria-label={cidSpec?.label ?? "OAuth Client ID"}
+                value={clientId}
+                onChange={(e) => setClientId(e.target.value)}
+                required={cidSpec?.required ?? true}
+              />
+              {cidSpec?.help && <span className="mt-0.5 block text-[10px] text-slate-500">{cidSpec.help}</span>}
             </label>
             <label className="text-xs text-slate-400">
-              OAuth Client Secret
+              {secSpec?.label ?? "OAuth Client Secret"}
               <Input
-                aria-label="OAuth Client Secret"
+                aria-label={secSpec?.label ?? "OAuth Client Secret"}
                 type="password"
                 autoComplete="new-password"
                 value={clientSecret}
                 onChange={(e) => setClientSecret(e.target.value)}
-                required
+                required={secSpec?.required ?? true}
               />
+              {secSpec?.help && <span className="mt-0.5 block text-[10px] text-slate-500">{secSpec.help}</span>}
             </label>
             <label className="text-xs text-slate-400">
-              Refresh Token
+              {refSpec?.label ?? "Refresh Token"}
               <Input
-                aria-label="Refresh Token"
+                aria-label={refSpec?.label ?? "Refresh Token"}
                 type="password"
                 autoComplete="new-password"
                 value={refreshToken}
                 onChange={(e) => setRefreshToken(e.target.value)}
-                required
+                required={refSpec?.required ?? true}
               />
+              {refSpec?.help && <span className="mt-0.5 block text-[10px] text-slate-500">{refSpec.help}</span>}
             </label>
             <div className="sm:col-span-2 flex items-center justify-between gap-3">
               <p className="text-[11px] text-slate-500">{spec?.security_notice}</p>

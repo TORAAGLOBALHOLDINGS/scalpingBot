@@ -11,6 +11,7 @@ export interface OptionsCredentialField {
   help: string;
   secret: boolean;
   multiline: boolean;
+  required?: boolean;
 }
 
 export interface OptionsSupportedBroker {

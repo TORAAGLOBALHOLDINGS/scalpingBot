@@ -73,7 +73,7 @@ async def test_supported_brokers_requires_auth_and_lists_tastytrade(api: ApiHarn
     await api.signup_verified()
     r = await api.client.get("/api/options/brokers/supported")
     assert r.status_code == 200
-    (tt,) = r.json()
+    tt = next(b for b in r.json() if b["id"] == "tastytrade")
     assert tt["id"] == "tastytrade"
     assert set(tt["environments"]) == {"sandbox", "production"}
     assert tt["capabilities"]["supports_historical_option_quotes"] is False

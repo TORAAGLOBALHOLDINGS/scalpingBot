@@ -228,6 +228,7 @@ class BrokerCredentialField:
     help: str
     secret: bool = True
     multiline: bool = False
+    required: bool = True
 
 
 @dataclass(frozen=True, slots=True)

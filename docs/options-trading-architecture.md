@@ -62,21 +62,24 @@ flowchart TB
 
 ---
 
-## 3. tastytrade Brokerage & DXLink Market Data Integration
+## 3. Multi-Broker Integrations (`tastytrade` & `Tradier`)
 
+### 3.1 tastytrade (`scalper.options.brokers.tastytrade`)
 - **Authentication**: OAuth2 Personal Grant / Refresh-Token flow (`POST /oauth/token`) with envelope-encrypted `client_id`, `client_secret`, and `refresh_token` via `KeyRing` (AES-256-GCM wrapped per-record data keys) and automatic rotated refresh-token persistence.
 - **REST Endpoints**:
-  - `GET /customers/me/accounts`
-  - `GET /accounts/{acct}/balances`
-  - `GET /accounts/{acct}/positions`
-  - `GET /accounts/{acct}/transactions`
-  - `GET /option-chains/{symbol}/nested`
-  - `GET /instruments/equity-options/{symbol}`
-  - `GET /api-quote-tokens`
-  - `POST /accounts/{acct}/orders/dry-run` (mandatory pre-submission fee & buying-power check)
-  - `POST /accounts/{acct}/orders` (single attempt — never retried on timeout)
-  - `PUT /accounts/{acct}/orders/{id}`, `DELETE /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders`
-- **DXLink WebSocket Streamer**: Subscribes to `Quote`, `Trade`, `Summary`, `Greeks`, and `Candle` (`5m`) feeds. Scrubs `"NaN"` / `"Infinity"` frames and validates quote freshness (`bid > 0`, `ask >= bid`, `age <= max_quote_age_seconds`). **Last-traded option prices are never treated as executable.**
+  - `GET /customers/me/accounts`, `GET /accounts/{acct}/balances`, `GET /accounts/{acct}/positions`, `GET /accounts/{acct}/transactions`
+  - `GET /option-chains/{symbol}/nested`, `GET /instruments/equity-options/{symbol}`, `GET /api-quote-tokens`
+  - `POST /accounts/{acct}/orders/dry-run` (pre-submission fee & buying-power check)
+  - `POST /accounts/{acct}/orders` (single attempt — never retried on timeout), `PUT /accounts/{acct}/orders/{id}`, `DELETE /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders`
+- **Persistent DXLink WebSocket Streamer & Redis Quote Bus**: `PersistentDxlinkStreamer` in `options-engine` subscribes to `Quote`, `Trade`, `Summary`, `Greeks`, and `Candle` (`5m`) feeds and publishes sub-second snapshots into Redis (`options:md:*`). **Last-traded option prices are never treated as executable.**
+
+### 3.2 Tradier (`scalper.options.brokers.tradier`)
+- **Environments**: Sandbox (`https://api.sandbox.tradier.com/v1`) and Production (`https://api.tradier.com/v1`).
+- **Authentication**: Bearer API Access Token (`Authorization: Bearer <token>`, sealed via `KeyRing`), with optional 3-legged OAuth `/oauth/refreshtoken` rotation.
+- **REST Endpoints**:
+  - `GET /user/profile`, `GET /accounts/{acct}/balances`, `GET /accounts/{acct}/positions`, `GET /accounts/{acct}/history`
+  - `GET /markets/options/expirations?strikes=true`, `GET /markets/options/chains?greeks=true` (ORATS Greeks), `GET /markets/quotes?greeks=true`, `GET /markets/timesales?interval=5min`
+  - `POST /accounts/{acct}/orders` with `preview=true` (`dry_run_order`) and live single-leg limit `buy_to_open` / `sell_to_close` with `tag={client_order_id}` (never retried on timeout), `PUT /accounts/{acct}/orders/{id}`, `DELETE /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders/{id}`, `GET /accounts/{acct}/orders?includeTags=true`.
 
 ---
 

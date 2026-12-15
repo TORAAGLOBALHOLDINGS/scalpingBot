@@ -49,6 +49,7 @@ class BrokerCredentialFieldOut(BaseModel):
     help: str
     secret: bool
     multiline: bool
+    required: bool = True
 
 
 class SupportedBrokerOut(BaseModel):
@@ -68,10 +69,10 @@ class ConnectBrokerRequest(BaseModel):
     environment: OptionsEnvironment = OptionsEnvironment.SANDBOX
     label: Label = "default"
     client_id: Annotated[
-        str, StringConstraints(strip_whitespace=True, min_length=8, max_length=128)
+        str, StringConstraints(strip_whitespace=True, min_length=4, max_length=128)
     ]
     client_secret: SecretStr
-    refresh_token: SecretStr
+    refresh_token: SecretStr = Field(default_factory=lambda: SecretStr(""))
     account_number: AccountNumber | None = None
 
 

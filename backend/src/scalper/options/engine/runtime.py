@@ -587,7 +587,10 @@ async def _fetch_primary_quote_token(
         acct = (
             await db.execute(
                 select(OptionsBrokerageAccount)
-                .where(OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE)
+                .where(
+                    OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE,
+                    OptionsBrokerageAccount.broker == "tastytrade",
+                )
                 .order_by(OptionsBrokerageAccount.created_at.asc())
                 .limit(1)
             )

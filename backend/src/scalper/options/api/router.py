@@ -360,7 +360,12 @@ async def supported_brokers(_user: VerifiedUser) -> list[SupportedBrokerOut]:
             environments=sorted(s.environments),
             credential_fields=[
                 BrokerCredentialFieldOut(
-                    name=f.name, label=f.label, help=f.help, secret=f.secret, multiline=f.multiline
+                    name=f.name,
+                    label=f.label,
+                    help=f.help,
+                    secret=f.secret,
+                    multiline=f.multiline,
+                    required=f.required,
                 )
                 for f in s.credential_fields
             ],

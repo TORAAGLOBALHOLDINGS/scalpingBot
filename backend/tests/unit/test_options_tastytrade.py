@@ -79,7 +79,7 @@ def test_credential_normalization_and_registry() -> None:
         normalize_tastytrade_credentials(TEST_CLIENT_ID, TEST_CLIENT_SECRET, "has space " * 3)
 
     spec = get_broker_spec("tastytrade")
-    assert [s.id for s in list_broker_specs()] == ["tastytrade"]
+    assert "tastytrade" in [s.id for s in list_broker_specs()]
     assert spec.environments == {OptionsEnvironment.SANDBOX, OptionsEnvironment.PRODUCTION}
     assert spec.capabilities.supports_order_dry_run is True
     assert spec.capabilities.supports_historical_option_quotes is False
