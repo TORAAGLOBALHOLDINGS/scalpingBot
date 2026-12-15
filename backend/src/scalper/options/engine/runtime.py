@@ -68,9 +68,17 @@ from scalper.options.research.monitoring import (
     evaluate_options_model_health,
 )
 from scalper.options.research.service import collect_realized_ml_signal_outcomes
+from scalper.options.risk.engine import (
+    OptionsPortfolioState,
+    OptionsRiskLimits,
+)
 from scalper.options.risk.exits import OpenOptionPositionView, evaluate_option_exit
 from scalper.options.services.brokerage import OptionsBrokerageService
 from scalper.options.services.config import OptionsConfigService
+from scalper.options.services.digest import (
+    has_digest_for_date,
+    run_options_post_close_digest,
+)
 from scalper.options.services.journal_and_analytics import (
     OptionsJournalAndAnalyticsService,
     should_run_post_market_rollup,
@@ -152,6 +160,28 @@ OPTIONS_ML_FALLBACK_EVENTS = Counter(
     "Options strategy signals evaluated under automatic rule-only ML fallback",
     ["strategy_kind"],
 )
+OPTIONS_POST_CLOSE_DIGESTS = Counter(
+    "scalper_options_post_close_digests_total",
+    "Automated 16:05 ET / 13:05 ET post-close RTH readiness & tournament digests",
+    ["outcome"],
+)
+
+
+def _portfolio_entry_block_reason(
+    pf: OptionsPortfolioState, limits: OptionsRiskLimits
+) -> str | None:
+    if pf.kill_switch_active:
+        return "kill_switch_active"
+    if pf.daily_realized_pnl <= -limits.max_daily_loss:
+        return "daily_loss_limit_reached"
+    if pf.consecutive_losses >= limits.max_consecutive_losses:
+        return "max_consecutive_losses_reached"
+    if pf.open_positions_count >= limits.max_open_positions:
+        return "max_open_positions_reached"
+    eff_max_trades = limits.effective_max_trades_per_day(pf.trading_mode)
+    if pf.trades_today >= eff_max_trades:
+        return f"max_trades_per_day_reached({pf.trades_today}/{eff_max_trades})"
+    return None
 
 
 async def _sync_streamer_subscriptions_for_user(
@@ -454,7 +484,7 @@ async def run_options_engine_cycle(
                         error=str(exc)[:160],
                     )
 
-        # 1b. Automated 16:05 ET (or 13:05 ET early-close) daily performance snapshot rollup
+        # 1b. Automated 16:05 ET (or 13:05 ET early-close) daily performance snapshot & RTH digest
         due_rollup, snap_date = should_run_post_market_rollup(ts)
         if due_rollup:
             already_rolled = (
@@ -476,6 +506,27 @@ async def run_options_engine_cycle(
                     quote_cache=cache,
                 )
                 stats["snapshots_rolled_up"] = stats.get("snapshots_rolled_up", 0) + 1
+            if not has_digest_for_date(user, snap_date):
+                try:
+                    await run_options_post_close_digest(
+                        db,
+                        user,
+                        settings,
+                        cache=cache,
+                        redis=redis,
+                        session_date=snap_date,
+                        send_email=True,
+                        now=ts,
+                    )
+                    stats["digests_generated"] = stats.get("digests_generated", 0) + 1
+                    OPTIONS_POST_CLOSE_DIGESTS.labels(outcome="ok").inc()
+                except Exception as exc:
+                    OPTIONS_POST_CLOSE_DIGESTS.labels(outcome="error").inc()
+                    log.warning(
+                        "options_engine_post_close_digest_failed",
+                        user_id=str(uid),
+                        error=str(exc)[:180],
+                    )
 
         # 2. Automated PAPER strategy signal -> ML Scorer -> Selector -> 13-Check Risk -> Order
         if session_state != "open":
@@ -556,6 +607,35 @@ async def run_options_engine_cycle(
             )
             await publish_options_ml_health_to_redis(redis, [ml_health.to_json()])
 
+        # Build recent 5m-candle signal deduplication set: (strategy_id, symbol, direction, bar_ts)
+        recent_sigs = list(
+            (
+                await db.execute(
+                    select(OptionsSignal)
+                    .where(OptionsSignal.user_id == user.id)
+                    .order_by(OptionsSignal.created_at.desc())
+                    .limit(120)
+                )
+            ).scalars()
+        )
+        seen_bar_signals: set[tuple[str, str, str, str]] = set()
+        for rs in recent_sigs:
+            if rs.strategy_id is None or not isinstance(rs.rationale, dict):
+                continue
+            bts = str(rs.rationale.get("bar_ts") or "")
+            if bts:
+                seen_bar_signals.add(
+                    (
+                        str(rs.strategy_id),
+                        rs.underlying_symbol.upper(),
+                        rs.direction.value,
+                        bts,
+                    )
+                )
+
+        limits = OptionsRiskLimits.from_profile_model(prof)
+        pf, _ = await mr.build_portfolio_state(user, prof, now=ts)
+
         for strat in enabled_strats:
             ver = (
                 await db.execute(
@@ -585,6 +665,21 @@ async def run_options_engine_cycle(
                 )
                 if cand is None:
                     continue
+
+                ordered_bars = sorted(bars, key=lambda b: b.ts)
+                bar_ts_iso = ordered_bars[-1].ts.isoformat() if ordered_bars else ""
+                dedup_key = (
+                    str(strat.id),
+                    cand.underlying_symbol.upper(),
+                    cand.direction.value,
+                    bar_ts_iso,
+                )
+                if bar_ts_iso and dedup_key in seen_bar_signals:
+                    stats["deduplicated_bar_signals"] = stats.get("deduplicated_bar_signals", 0) + 1
+                    continue
+                if bar_ts_iso:
+                    seen_bar_signals.add(dedup_key)
+
                 stats["signals"] += 1
 
                 effective_quality = cand.signal_quality
@@ -619,6 +714,7 @@ async def run_options_engine_cycle(
                                     underlying_price=cand.underlying_price,
                                     rationale={
                                         **cand.rationale,
+                                        "bar_ts": bar_ts_iso,
                                         "outcome": "ml_vetoed",
                                         "ml_status": ml_status,
                                         "raw_signal_quality": str(cand.signal_quality),
@@ -648,6 +744,42 @@ async def run_options_engine_cycle(
                                 ),
                             )
 
+                # Pre-chain portfolio short-circuit (avoids redundant chain exploration when daily
+                # trade cap, max open positions, daily loss cap, or kill switch is already reached)
+                pf_block = _portfolio_entry_block_reason(pf, limits)
+                if pf_block is not None:
+                    db.add(
+                        OptionsSignal(
+                            user_id=user.id,
+                            strategy_id=strat.id,
+                            strategy_version=strat.active_version,
+                            underlying_symbol=cand.underlying_symbol,
+                            direction=cand.direction,
+                            signal_quality=effective_quality,
+                            underlying_price=cand.underlying_price,
+                            rationale={
+                                **cand.rationale,
+                                "bar_ts": bar_ts_iso,
+                                "outcome": "portfolio_limit_reached",
+                                "portfolio_block_reason": pf_block,
+                                "ml_status": ml_status,
+                                "ml_fallback_reasons": ml_fallback_reasons,
+                                "raw_signal_quality": str(cand.signal_quality),
+                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                                "deployed_model_id": (
+                                    str(active_paper_ml.id) if active_paper_ml is not None else None
+                                ),
+                            },
+                        )
+                    )
+                    OPTIONS_ENGINE_SIGNALS.labels(
+                        strategy_kind=strat.strategy_kind.value,
+                        direction=cand.direction.value,
+                        outcome="portfolio_limit_reached",
+                    ).inc()
+                    stats["portfolio_blocked"] = stats.get("portfolio_blocked", 0) + 1
+                    continue
+
                 # Rank eligible contracts via Contract Selection Engine (enforces Risk Engine!)
                 try:
                     rank_rep = await mr.rank_contracts_for_underlying(
@@ -672,6 +804,7 @@ async def run_options_engine_cycle(
                             underlying_price=cand.underlying_price,
                             rationale={
                                 **cand.rationale,
+                                "bar_ts": bar_ts_iso,
                                 "outcome": "chain_unavailable",
                                 "error_code": exc.code,
                                 "ml_status": ml_status,
@@ -709,6 +842,7 @@ async def run_options_engine_cycle(
                             underlying_price=cand.underlying_price,
                             rationale={
                                 **cand.rationale,
+                                "bar_ts": bar_ts_iso,
                                 "outcome": "no_eligible_contract",
                                 "contracts_evaluated": rank_rep.evaluated_count,
                                 "rejection_counts": top_rejections,
@@ -755,6 +889,7 @@ async def run_options_engine_cycle(
                             underlying_price=cand.underlying_price,
                             rationale={
                                 **cand.rationale,
+                                "bar_ts": bar_ts_iso,
                                 "outcome": "risk_rejected",
                                 "reasons": prev.decision.reasons,
                                 "raw_signal_quality": str(cand.signal_quality),
@@ -799,6 +934,7 @@ async def run_options_engine_cycle(
                         acted_order_id=submitted_order.id,
                         rationale={
                             **cand.rationale,
+                            "bar_ts": bar_ts_iso,
                             "outcome": "paper_order_submitted",
                             "ml_status": ml_status,
                             "ml_fallback_reasons": ml_fallback_reasons,
@@ -817,6 +953,7 @@ async def run_options_engine_cycle(
                     outcome="paper_order_submitted",
                 ).inc()
                 stats["entries_submitted"] += 1
+                pf, _ = await mr.build_portfolio_state(user, prof, now=ts)
 
         await db.commit()
 

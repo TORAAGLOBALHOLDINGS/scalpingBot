@@ -1632,8 +1632,198 @@ describe("Options Trading Module UI & Strict Separation", () => {
     render(<OptionsStrategiesPage />);
     const funnel = await screen.findByTestId("options-signal-funnel-card");
     expect(funnel).toHaveTextContent("Last 42 Signals");
+    expect(funnel).toHaveTextContent("Portfolio Capped");
     expect(funnel).toHaveTextContent("max_loss_per_trade: 24");
     expect(screen.getByText(/Quality: 82%/i)).toBeInTheDocument();
     expect(screen.getByText(/\[max_loss_per_trade\(8\)\]/i)).toBeInTheDocument();
+  });
+
+  it("triggers on-demand Post-Close RTH Digest on Options Overview and saves Max Paper-Soak Trades in Account Config", async () => {
+    const user = userEvent.setup();
+    let digestPosted = false;
+    let savedPaperCap: unknown = undefined;
+
+    const sampleDigest = {
+      session_date: "2026-12-15",
+      generated_at: "2026-12-15T21:05:00Z",
+      equity: "102.85",
+      realized_pnl_day: "2.85",
+      fees_day: "1.15",
+      trades_day: 1,
+      readiness_passed_count: 5,
+      readiness_total_count: 8,
+      ready_for_live: false,
+      soak_ready: false,
+      completed_paper_trades: 4,
+      min_required_paper_trades: 20,
+      paper_net_pnl: "8.55",
+      paper_net_expectancy: "2.14",
+      paper_fee_drag_pct: "26.5",
+      blocking_reasons: ["paper_trade_sample: need >= 20 trades"],
+      weights_empirically_validated: true,
+      calibration_snapshots: 130,
+      calibrated_oos_edge_pct: "3.42",
+      ml_status: "healthy",
+      ml_fallback_active: false,
+      ml_max_feature_psi: 0.0083,
+      ml_realized_brier: 0.1983,
+      tournament_data_quality: "qualified_historical_chains",
+      tournament_is_approximation: false,
+      tournament_underlyings: ["F", "SOFI", "SLV", "XLF"],
+      tournament_top_variant: "orb_asymmetric_rth",
+      tournament_top_strategy_kind: "opening_range_breakout",
+      tournament_top_oos_net_pnl: "4.60",
+      tournament_top_oos_trades: 2,
+      email_delivered: true,
+    };
+
+    const baseRiskProfile = {
+      id: "rp-1",
+      name: "Default options risk profile",
+      version: 1,
+      account_type: "cash",
+      starting_capital: "100",
+      max_premium_per_trade: "15",
+      preferred_premium_min: "5",
+      preferred_premium_max: "10",
+      max_contracts: 1,
+      max_loss_per_trade: "5",
+      max_daily_loss: "7",
+      max_trades_per_day: 1,
+      max_paper_trades_per_day: null,
+      max_open_positions: 1,
+      max_consecutive_losses: 2,
+      allow_overnight: false,
+      allow_0dte: false,
+      settled_cash_only: true,
+      allowed_rights: ["call", "put"],
+      min_dte: 14,
+      max_dte: 30,
+      allowed_underlyings: ["IWM", "SPY", "QQQ", "F", "SOFI"],
+      trading_start: "09:45",
+      trading_end: "15:30",
+      force_exit_time: "15:45",
+      timezone: "America/New_York",
+      commission_per_contract_open: "1.00",
+      commission_per_contract_close: "0.00",
+      fees_per_contract: "0.15",
+      max_spread_pct: "10",
+      max_quote_age_seconds: 5,
+      max_debit_note: "Max debit $15",
+      updated_at: "2026-12-15T15:00:00Z",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/overview")) {
+          return new Response(
+            JSON.stringify({
+              trading_mode: "paper",
+              server_live_trading_enabled: false,
+              connected: true,
+              broker: "tastytrade",
+              environment: "sandbox",
+              broker_account_number: "5WP82027",
+              account_type: "cash",
+              brokerage_status: "active",
+              last_validated_at: "2026-12-15T14:00:00Z",
+              balances_as_of: "2026-12-15T14:01:00Z",
+              account_equity: "102.85",
+              cash_balance: "102.85",
+              settled_cash_estimate: "102.85",
+              derivative_buying_power: "102.85",
+              open_positions: 0,
+              realized_pnl_today: "2.85",
+              unrealized_pnl: "0",
+              fees_today: "1.15",
+              trades_today: 1,
+              win_rate: "100",
+              profit_factor: null,
+              max_drawdown_pct: "0",
+              daily_loss_limit: "7",
+              daily_risk_used: "0",
+              max_trades_per_day: 1,
+              market_status: "after_hours",
+              data_connection_status: "dxlink_ready",
+              kill_switch_active: false,
+              kill_switch_reason: null,
+              starting_capital: "100",
+              notes: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/readiness")) {
+          return new Response(
+            JSON.stringify({
+              evaluated_at: "2026-12-15T21:05:00Z",
+              ready_for_live: false,
+              soak_ready: false,
+              passed_count: 5,
+              total_count: 8,
+              min_required_paper_trades: 20,
+              completed_paper_trades: 4,
+              paper_net_pnl: "8.55",
+              paper_net_expectancy: "2.14",
+              paper_profit_factor: "2.40",
+              paper_fee_drag_pct: "26.5",
+              worst_daily_paper_pnl: "2.85",
+              max_daily_loss_limit: "7.00",
+              gates: [],
+              blocking_reasons: ["paper_trade_sample: need >= 20 trades"],
+              summary_note: "5/8 readiness gates passed.",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/options/readiness/digests")) {
+          return new Response(JSON.stringify(digestPosted ? [sampleDigest] : []), { status: 200 });
+        }
+        if (url.endsWith("/api/options/readiness/digest") && init?.method === "POST") {
+          digestPosted = true;
+          return new Response(JSON.stringify(sampleDigest), { status: 200 });
+        }
+        if (url.endsWith("/api/options/risk-profile") && (!init?.method || init.method === "GET")) {
+          return new Response(JSON.stringify(baseRiskProfile), { status: 200 });
+        }
+        if (url.endsWith("/api/options/risk-profile") && init?.method === "PUT") {
+          const parsed = JSON.parse(String(init.body)) as Record<string, unknown>;
+          savedPaperCap = parsed.max_paper_trades_per_day;
+          return new Response(
+            JSON.stringify({
+              ...baseRiskProfile,
+              version: 2,
+              max_paper_trades_per_day: savedPaperCap,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/watchlist")) {
+          return new Response(JSON.stringify({ symbols: ["IWM", "F", "SOFI"] }), { status: 200 });
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    const { unmount } = render(<OptionsOverviewPage />);
+    const genBtn = await screen.findByTestId("options-generate-digest-btn");
+    await user.click(genBtn);
+    const banner = await screen.findByTestId("options-latest-digest-banner");
+    expect(banner).toHaveTextContent("Post-Close RTH Digest (2026-12-15)");
+    expect(banner).toHaveTextContent("qualified_historical_chains");
+    expect(banner).toHaveTextContent("EMAIL SENT");
+    expect(banner).toHaveTextContent("opening_range_breakout");
+    unmount();
+
+    render(<OptionsAccountConfigPage />);
+    const paperCapInput = await screen.findByLabelText("Max Paper Trades");
+    await user.clear(paperCapInput);
+    await user.type(paperCapInput, "3");
+    await user.click(screen.getByRole("button", { name: /Save Options Risk Configuration/i }));
+    await waitFor(() => {
+      expect(savedPaperCap).toBe(3);
+    });
   });
 });

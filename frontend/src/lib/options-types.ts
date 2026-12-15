@@ -102,6 +102,7 @@ export interface OptionsRiskProfile {
   max_loss_per_trade: string;
   max_daily_loss: string;
   max_trades_per_day: number;
+  max_paper_trades_per_day?: number | null;
   max_open_positions: number;
   max_consecutive_losses: number;
   allow_overnight: boolean;
@@ -854,4 +855,38 @@ export interface OptionsLiveReadiness {
   gates: OptionsReadinessGate[];
   blocking_reasons: string[];
   summary_note: string;
+}
+
+export interface OptionsDailyDigest {
+  session_date: string;
+  generated_at: string;
+  equity: string;
+  realized_pnl_day: string;
+  fees_day: string;
+  trades_day: number;
+  readiness_passed_count: number;
+  readiness_total_count: number;
+  ready_for_live: boolean;
+  soak_ready: boolean;
+  completed_paper_trades: number;
+  min_required_paper_trades: number;
+  paper_net_pnl: string;
+  paper_net_expectancy: string | null;
+  paper_fee_drag_pct: string | null;
+  blocking_reasons: string[];
+  weights_empirically_validated: boolean;
+  calibration_snapshots: number;
+  calibrated_oos_edge_pct: string | null;
+  ml_status: string;
+  ml_fallback_active: boolean;
+  ml_max_feature_psi: number;
+  ml_realized_brier: number | null;
+  tournament_data_quality: string;
+  tournament_is_approximation: boolean;
+  tournament_underlyings: string[];
+  tournament_top_variant: string | null;
+  tournament_top_strategy_kind: string | null;
+  tournament_top_oos_net_pnl: string | null;
+  tournament_top_oos_trades: number;
+  email_delivered: boolean;
 }

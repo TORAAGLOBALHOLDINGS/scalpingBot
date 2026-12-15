@@ -9,11 +9,11 @@ import json
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from scalper.core.audit import record_audit
@@ -37,6 +37,7 @@ from scalper.options.backtest.tournament import (
 )
 from scalper.options.domain.enums import OptionsStrategyKind
 from scalper.options.domain.occ import InvalidOccSymbol, OccSymbol
+from scalper.options.marketdata.calendar import NY
 from scalper.options.marketdata.quotes import (
     OptionsQuoteCache,
     UnderlyingBar,
@@ -52,6 +53,30 @@ from scalper.options.persistence.models import (
 from scalper.options.services.config import OptionsConfigService, normalize_symbols
 from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
 from scalper.options.strategies.service import OptionsStrategyService
+
+
+def _align_bars_to_quote_archive(
+    bars: Sequence[UnderlyingBar],
+    quotes: Sequence[HistoricalOptionQuotePoint],
+    *,
+    min_bars: int = 18,
+) -> Sequence[UnderlyingBar]:
+    """Restrict cached 24h equity bars to the RTH window covered by archived OPRA quotes."""
+    if not bars or not quotes:
+        return bars
+    q_min = quotes[0].ts - timedelta(minutes=5)
+    q_max = quotes[-1].ts + timedelta(minutes=5)
+    in_span = [b for b in bars if q_min <= b.ts <= q_max]
+    rth_in_span = [
+        b
+        for b in in_span
+        if 9 * 60 + 30 <= (b.ts.astimezone(NY).hour * 60 + b.ts.astimezone(NY).minute) < 16 * 60
+    ]
+    if len(rth_in_span) >= min_bars:
+        return rth_in_span
+    if len(in_span) >= min_bars:
+        return in_span
+    return bars
 
 
 class OptionsBacktestService:
@@ -76,20 +101,23 @@ class OptionsBacktestService:
     ]:
         start_dt = datetime.combine(start_date, time.min, tzinfo=UTC)
         end_dt = datetime.combine(end_date, time.max, tzinfo=UTC)
+        sym_set = {s.upper() for s in symbols}
+        prefix_clauses = []
+        for s in sorted(sym_set):
+            padded_root = f"{s:<6}"
+            prefix_clauses.append(OptionsMarketQuote.occ_symbol.like(f"{padded_root}%"))
+            prefix_clauses.append(OptionsMarketQuote.occ_symbol.like(f"{s}2%"))
+        stmt = select(OptionsMarketQuote).where(
+            OptionsMarketQuote.ts >= start_dt,
+            OptionsMarketQuote.ts <= end_dt,
+        )
+        if prefix_clauses:
+            stmt = stmt.where(or_(*prefix_clauses))
         rows = list(
             (
-                await self.db.execute(
-                    select(OptionsMarketQuote)
-                    .where(
-                        OptionsMarketQuote.ts >= start_dt,
-                        OptionsMarketQuote.ts <= end_dt,
-                    )
-                    .order_by(OptionsMarketQuote.ts.asc())
-                    .limit(25000)
-                )
+                await self.db.execute(stmt.order_by(OptionsMarketQuote.ts.asc()).limit(250000))
             ).scalars()
         )
-        sym_set = {s.upper() for s in symbols}
         out: dict[str, list[HistoricalOptionQuotePoint]] = {s: [] for s in sym_set}
         spot_buckets: dict[str, dict[datetime, list[Decimal]]] = {
             s: defaultdict(list) for s in sym_set
@@ -251,6 +279,10 @@ class OptionsBacktestService:
             for s in syms:
                 if not bars_map.get(s) and db_derived_bars.get(s):
                     bars_map[s] = db_derived_bars[s]
+                elif bars_map.get(s) and quotes_map.get(s):
+                    bars_map[s] = _align_bars_to_quote_archive(
+                        bars_map[s], quotes_map[s], min_bars=12
+                    )
 
         cap = starting_capital if starting_capital is not None else Decimal("1000")
         max_prem = (
@@ -393,6 +425,8 @@ class OptionsBacktestService:
         for s in syms:
             if not bars_map.get(s) and db_derived_bars.get(s):
                 bars_map[s] = db_derived_bars[s]
+            elif bars_map.get(s) and quotes_map.get(s):
+                bars_map[s] = _align_bars_to_quote_archive(bars_map[s], quotes_map[s], min_bars=18)
 
         cap = starting_capital if starting_capital is not None else prof.starting_capital
         default_prem_cap = (

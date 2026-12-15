@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from scalper.core.audit import record_audit
 from scalper.core.errors import AppError
@@ -26,6 +27,7 @@ _SYMBOL = re.compile(r"^[A-Z][A-Z0-9.]{0,9}$")
 MAX_WATCHLIST = 30
 
 EDITABLE_FIELDS: tuple[str, ...] = tuple(DEFAULT_RISK_PROFILE)
+PAPER_MAX_TRADES_PREF_KEY = "options_max_paper_trades_per_day"
 
 
 def normalize_symbols(raw: list[str]) -> list[str]:
@@ -95,6 +97,17 @@ class OptionsConfigService:
         self.ip = ip
         self.request_id = request_id
 
+    @staticmethod
+    def get_max_paper_trades_per_day(user: User) -> int | None:
+        raw = (user.preferences or {}).get(PAPER_MAX_TRADES_PREF_KEY)
+        if raw is None or raw == "":
+            return None
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if 0 <= val <= 100 else None
+
     async def get_default_profile(self, user: User) -> OptionsRiskProfile:
         prof = (
             await self.db.execute(
@@ -105,6 +118,7 @@ class OptionsConfigService:
             )
         ).scalar_one_or_none()
         if prof is not None:
+            prof.max_paper_trades_per_day = self.get_max_paper_trades_per_day(user)  # type: ignore[attr-defined]
             return prof
         values = dict(DEFAULT_RISK_PROFILE)
         values["account_type"] = OptionsAccountType(str(values["account_type"]))
@@ -112,23 +126,50 @@ class OptionsConfigService:
         self.db.add(prof)
         await self.db.commit()
         await self.db.refresh(prof)
+        prof.max_paper_trades_per_day = self.get_max_paper_trades_per_day(user)  # type: ignore[attr-defined]
         return prof
 
     async def update_default_profile(
         self, user: User, updates: dict[str, Any]
     ) -> OptionsRiskProfile:
+        updates_copy = dict(updates)
+        has_paper_cap = "max_paper_trades_per_day" in updates_copy
+        raw_paper_cap = updates_copy.pop("max_paper_trades_per_day", None)
+        paper_cap: int | None = None
+        if has_paper_cap and raw_paper_cap is not None:
+            paper_cap = int(raw_paper_cap)
+            if not (0 <= paper_cap <= 100):
+                raise AppError(
+                    422,
+                    "invalid_paper_trade_cap",
+                    "max_paper_trades_per_day must be between 0 and 100 (or null).",
+                )
+
         prof = await self.get_default_profile(user)
         merged = {k: getattr(prof, k) for k in EDITABLE_FIELDS}
-        merged.update(updates)
+        merged.update(updates_copy)
         merged["allowed_underlyings"] = normalize_symbols(list(merged["allowed_underlyings"]))
         merged["allowed_rights"] = sorted({str(r).lower() for r in merged["allowed_rights"]})
         validate_profile_values(merged)
-        changed = sorted(k for k in updates if getattr(prof, k) != merged[k])
+        changed = sorted(k for k in updates_copy if getattr(prof, k) != merged[k])
         for k in EDITABLE_FIELDS:
             val = merged[k]
             if k == "account_type":
                 val = OptionsAccountType(str(val))
             setattr(prof, k, val)
+
+        if has_paper_cap:
+            prev_cap = self.get_max_paper_trades_per_day(user)
+            if prev_cap != paper_cap:
+                prefs = dict(user.preferences or {})
+                if paper_cap is None:
+                    prefs.pop(PAPER_MAX_TRADES_PREF_KEY, None)
+                else:
+                    prefs[PAPER_MAX_TRADES_PREF_KEY] = paper_cap
+                user.preferences = prefs
+                flag_modified(user, "preferences")
+                changed.append("max_paper_trades_per_day")
+
         if changed:
             prof.version = prof.version + 1
             record_audit(
@@ -143,6 +184,7 @@ class OptionsConfigService:
             )
         await self.db.commit()
         await self.db.refresh(prof)
+        prof.max_paper_trades_per_day = self.get_max_paper_trades_per_day(user)  # type: ignore[attr-defined]
         return prof
 
     async def get_watchlist(self, user: User) -> list[str]:

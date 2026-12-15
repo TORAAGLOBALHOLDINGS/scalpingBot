@@ -642,6 +642,12 @@ class OptionsStrategyService:
                     if k:
                         rejection_reasons[k] = rejection_reasons.get(k, 0) + 1
 
+            pf_block = rat.get("portfolio_block_reason")
+            if pf_block:
+                k = str(pf_block).split("(")[0].strip()[:64]
+                if k:
+                    rejection_reasons[k] = rejection_reasons.get(k, 0) + 1
+
         sorted_rejections = dict(
             sorted(rejection_reasons.items(), key=lambda kv: kv[1], reverse=True)[:12]
         )

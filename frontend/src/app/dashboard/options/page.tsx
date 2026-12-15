@@ -10,6 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiClientError, apiFetch } from "@/lib/api";
 import type {
+  OptionsDailyDigest,
   OptionsKillSwitch,
   OptionsLiveReadiness,
   OptionsOverview,
@@ -44,6 +45,8 @@ const MARKET_LABEL: Record<string, string> = {
 export default function OptionsOverviewPage() {
   const [ov, setOv] = useState<OptionsOverview | null>(null);
   const [readiness, setReadiness] = useState<OptionsLiveReadiness | null>(null);
+  const [latestDigest, setLatestDigest] = useState<OptionsDailyDigest | null>(null);
+  const [digestBusy, setDigestBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [streamConnected, setStreamConnected] = useState(false);
@@ -51,12 +54,16 @@ export default function OptionsOverviewPage() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [ovRes, rdyRes] = await Promise.all([
+      const [ovRes, rdyRes, digRes] = await Promise.all([
         apiFetch<OptionsOverview>("/api/options/overview"),
         apiFetch<OptionsLiveReadiness>("/api/options/readiness").catch(() => null),
+        apiFetch<OptionsDailyDigest[]>("/api/options/readiness/digests?limit=1").catch(
+          () => null
+        ),
       ]);
       setOv(ovRes);
-      if (rdyRes) setReadiness(rdyRes);
+      if (rdyRes && Array.isArray(rdyRes.gates)) setReadiness(rdyRes);
+      if (Array.isArray(digRes) && digRes.length > 0) setLatestDigest(digRes[0]);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load options overview.");
     }
@@ -116,6 +123,25 @@ export default function OptionsOverviewPage() {
       setError(err instanceof ApiClientError ? err.message : "Kill switch update failed.");
     } finally {
       setBusy(false);
+    }
+  };
+
+  const generateDigest = async () => {
+    setDigestBusy(true);
+    setError(null);
+    try {
+      const dig = await apiFetch<OptionsDailyDigest>("/api/options/readiness/digest", {
+        method: "POST",
+        body: JSON.stringify({ send_email: true, force: true }),
+      });
+      if (dig && typeof dig.session_date === "string") {
+        setLatestDigest(dig);
+      }
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : "Failed to generate RTH digest.");
+    } finally {
+      setDigestBusy(false);
     }
   };
 
@@ -237,7 +263,12 @@ export default function OptionsOverviewPage() {
             </CardContent>
           </Card>
 
-          <OptionsReadinessCard readiness={readiness} />
+          <OptionsReadinessCard
+            readiness={readiness}
+            latestDigest={latestDigest}
+            onGenerateDigest={() => void generateDigest()}
+            digestBusy={digestBusy}
+          />
 
           <ul className="list-disc space-y-1 pl-5 text-[11px] text-slate-400">
             {ov.notes.map((n) => (

@@ -423,11 +423,17 @@ export default function OptionsStrategiesPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 text-xs">
-            <div className="grid grid-cols-2 gap-2 font-mono sm:grid-cols-5">
+            <div className="grid grid-cols-2 gap-2 font-mono sm:grid-cols-6">
               <div className="rounded border border-border bg-elevated/40 p-2">
                 <div className="text-[10px] text-slate-500">Orders Submitted</div>
                 <div className="text-emerald-300 font-semibold">
                   {diagnostics.outcomes.paper_order_submitted ?? 0}
+                </div>
+              </div>
+              <div className="rounded border border-border bg-elevated/40 p-2">
+                <div className="text-[10px] text-slate-500">Portfolio Capped</div>
+                <div className="text-slate-200">
+                  {diagnostics.outcomes.portfolio_limit_reached ?? 0}
                 </div>
               </div>
               <div className="rounded border border-border bg-elevated/40 p-2">
@@ -480,6 +486,9 @@ export default function OptionsStrategiesPage() {
               const qPct = rawQ > 1.0 ? rawQ : rawQ * 100;
               const outcome = String(sg.rationale?.outcome ?? "manual_scan");
               const mlStatus = String(sg.rationale?.ml_status ?? "");
+              const portfolioBlockReason = sg.rationale?.portfolio_block_reason
+                ? String(sg.rationale.portfolio_block_reason)
+                : null;
               const rejCounts = sg.rationale?.rejection_counts as
                 | Record<string, number>
                 | undefined;
@@ -489,7 +498,7 @@ export default function OptionsStrategiesPage() {
                       .slice(0, 2)
                       .map(([k, v]) => `${k}(${v})`)
                       .join(", ")
-                  : null;
+                  : portfolioBlockReason;
               return (
                 <div
                   key={sg.id}

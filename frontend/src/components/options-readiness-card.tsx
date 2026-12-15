@@ -1,15 +1,22 @@
 "use client";
 
-import { CheckCircle2, Clock, ShieldCheck } from "lucide-react";
+import { CheckCircle2, Clock, MailCheck, ShieldCheck } from "lucide-react";
 import React from "react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import type { OptionsLiveReadiness } from "@/lib/options-types";
+import type { OptionsDailyDigest, OptionsLiveReadiness } from "@/lib/options-types";
 
 export function OptionsReadinessCard({
   readiness,
+  latestDigest = null,
+  onGenerateDigest,
+  digestBusy = false,
 }: {
   readiness: OptionsLiveReadiness | null;
+  latestDigest?: OptionsDailyDigest | null;
+  onGenerateDigest?: () => void;
+  digestBusy?: boolean;
 }) {
   if (!readiness || !Array.isArray(readiness.gates)) return null;
 
@@ -30,7 +37,20 @@ export function OptionsReadinessCard({
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
             Micro-Live Readiness Scorecard &amp; RTH Paper Soak Gate
           </CardTitle>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {onGenerateDigest && (
+              <Button
+                size="sm"
+                variant="secondary"
+                type="button"
+                disabled={digestBusy}
+                onClick={onGenerateDigest}
+                data-testid="options-generate-digest-btn"
+              >
+                <MailCheck className="h-3.5 w-3.5" />
+                {digestBusy ? "Generating Digest..." : "Generate RTH Digest"}
+              </Button>
+            )}
             <Badge variant={readiness.soak_ready ? "emerald" : "amber"}>
               {readiness.soak_ready ? "PAPER SOAK PASSED" : "PAPER SOAK IN PROGRESS"}
             </Badge>
@@ -80,6 +100,36 @@ export function OptionsReadinessCard({
             </div>
           ))}
         </div>
+
+        {latestDigest && (
+          <div
+            data-testid="options-latest-digest-banner"
+            className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-3 py-2 font-mono text-[11px] text-sky-100"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold">
+                Post-Close RTH Digest ({latestDigest.session_date})
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge
+                  variant={
+                    latestDigest.tournament_is_approximation === false ? "emerald" : "amber"
+                  }
+                >
+                  {latestDigest.tournament_data_quality ?? "tournament pending"}
+                </Badge>
+                {latestDigest.email_delivered && <Badge variant="sky">EMAIL SENT</Badge>}
+              </div>
+            </div>
+            <div className="mt-1 text-slate-300">
+              Trades Today: {latestDigest.trades_day} | Realized P&amp;L: $
+              {Number(latestDigest.realized_pnl_day).toFixed(2)} | Soak:{" "}
+              {latestDigest.completed_paper_trades}/{latestDigest.min_required_paper_trades} |
+              Champion: {latestDigest.tournament_top_strategy_kind ?? "—"} | ML:{" "}
+              {latestDigest.ml_status}
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

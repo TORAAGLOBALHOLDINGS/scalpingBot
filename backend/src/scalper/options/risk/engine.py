@@ -99,14 +99,29 @@ class OptionsRiskLimits:
     fees_per_contract: Decimal
     max_spread_pct: Decimal
     max_quote_age_seconds: int
+    max_paper_trades_per_day: int | None = None
+
+    def effective_max_trades_per_day(self, mode: OptionsTradingMode) -> int:
+        """Paper-soak daily trade cap override; LIVE mode strictly enforces `max_trades_per_day`."""
+        if mode is OptionsTradingMode.PAPER and self.max_paper_trades_per_day is not None:
+            return self.max_paper_trades_per_day
+        return self.max_trades_per_day
 
     @classmethod
-    def from_profile_model(cls, prof: Any) -> OptionsRiskLimits:
+    def from_profile_model(
+        cls, prof: Any, *, max_paper_trades_per_day: int | None = None
+    ) -> OptionsRiskLimits:
         acct_t = (
             prof.account_type.value
             if hasattr(prof.account_type, "value")
             else str(prof.account_type)
         )
+        raw_paper_cap = (
+            max_paper_trades_per_day
+            if max_paper_trades_per_day is not None
+            else getattr(prof, "max_paper_trades_per_day", None)
+        )
+        paper_cap = int(raw_paper_cap) if raw_paper_cap is not None else None
         return cls(
             account_type=acct_t,
             starting_capital=Decimal(str(prof.starting_capital)),
@@ -135,6 +150,7 @@ class OptionsRiskLimits:
             fees_per_contract=Decimal(str(prof.fees_per_contract)),
             max_spread_pct=Decimal(str(prof.max_spread_pct)),
             max_quote_age_seconds=int(prof.max_quote_age_seconds),
+            max_paper_trades_per_day=paper_cap,
         )
 
 
@@ -554,8 +570,9 @@ class OptionsRiskEngine:
             lim_errs.append(
                 f"open positions {pf.open_positions_count} >= max {lim.max_open_positions}"
             )
-        if pf.trades_today >= lim.max_trades_per_day:
-            lim_errs.append(f"trades today {pf.trades_today} >= max {lim.max_trades_per_day}")
+        eff_max_trades = lim.effective_max_trades_per_day(pf.trading_mode)
+        if pf.trades_today >= eff_max_trades:
+            lim_errs.append(f"trades today {pf.trades_today} >= max {eff_max_trades}")
         if (p.occ_symbol, p.action) in pf.open_order_symbols_and_actions:
             lim_errs.append(f"duplicate working order already exists for {p.occ_symbol}")
         in_win, win_reason = _in_entry_window(now, lim)

@@ -338,9 +338,7 @@ def run_options_backtest(
                 strike = hq_entry.strike
                 exp_date = hq_entry.expiration_date
                 pricing_src = "historical_chain"
-                used_qualified = True
             else:
-                used_synthetic = True
                 strike = Decimal(str(round(float(exec_spot), 0)))
                 if strike <= 0:
                     strike = _q_cent(exec_spot)
@@ -364,6 +362,11 @@ def run_options_backtest(
             open_fee = spec.commission_open + spec.fees_per_contract
             if debit > spec.max_premium_per_trade or (debit + open_fee) > cash:
                 continue
+
+            if pricing_src == "historical_chain":
+                used_qualified = True
+            else:
+                used_synthetic = True
 
             cash -= debit + open_fee
             total_fees += open_fee

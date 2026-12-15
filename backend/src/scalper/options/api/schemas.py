@@ -191,6 +191,7 @@ class RiskProfileOut(BaseModel):
     max_loss_per_trade: DecimalStr
     max_daily_loss: DecimalStr
     max_trades_per_day: int
+    max_paper_trades_per_day: int | None = None
     max_open_positions: int
     max_consecutive_losses: int
     allow_overnight: bool
@@ -232,6 +233,7 @@ class RiskProfileUpdate(BaseModel):
     max_loss_per_trade: Decimal | None = Field(default=None, gt=0)
     max_daily_loss: Decimal | None = Field(default=None, gt=0)
     max_trades_per_day: int | None = Field(default=None, ge=0, le=100)
+    max_paper_trades_per_day: int | None = Field(default=None, ge=0, le=100)
     max_open_positions: int | None = Field(default=None, ge=0, le=50)
     max_consecutive_losses: int | None = Field(default=None, ge=1, le=50)
     allow_overnight: bool | None = None
@@ -1309,6 +1311,48 @@ class OptionsLiveReadinessOut(BaseModel):
     gates: list[ReadinessGateOut]
     blocking_reasons: list[str]
     summary_note: str
+
+
+class OptionsDailyDigestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_date: date | None = None
+    send_email: bool = True
+    force: bool = True
+
+
+class OptionsDailyDigestOut(BaseModel):
+    session_date: str
+    generated_at: str
+    equity: str
+    realized_pnl_day: str
+    fees_day: str
+    trades_day: int
+    readiness_passed_count: int
+    readiness_total_count: int
+    ready_for_live: bool
+    soak_ready: bool
+    completed_paper_trades: int
+    min_required_paper_trades: int
+    paper_net_pnl: str
+    paper_net_expectancy: str | None = None
+    paper_fee_drag_pct: str | None = None
+    blocking_reasons: list[str] = Field(default_factory=list)
+    weights_empirically_validated: bool
+    calibration_snapshots: int
+    calibrated_oos_edge_pct: str | None = None
+    ml_status: str
+    ml_fallback_active: bool = False
+    ml_max_feature_psi: float = 0.0
+    ml_realized_brier: float | None = None
+    tournament_data_quality: str
+    tournament_is_approximation: bool
+    tournament_underlyings: list[str] = Field(default_factory=list)
+    tournament_top_variant: str | None = None
+    tournament_top_strategy_kind: str | None = None
+    tournament_top_oos_net_pnl: str | None = None
+    tournament_top_oos_trades: int = 0
+    email_delivered: bool = False
 
 
 class OptionsHealthOut(BaseModel):

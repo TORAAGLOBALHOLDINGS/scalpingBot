@@ -30,6 +30,7 @@ export default function OptionsAccountConfigPage() {
   const [maxLossPerTrade, setMaxLossPerTrade] = useState("5");
   const [maxDailyLoss, setMaxDailyLoss] = useState("7");
   const [maxTradesPerDay, setMaxTradesPerDay] = useState("1");
+  const [maxPaperTradesPerDay, setMaxPaperTradesPerDay] = useState("");
   const [maxOpenPositions, setMaxOpenPositions] = useState("1");
   const [maxConsecutiveLosses, setMaxConsecutiveLosses] = useState("2");
   const [allowOvernight, setAllowOvernight] = useState(false);
@@ -62,6 +63,11 @@ export default function OptionsAccountConfigPage() {
     setMaxLossPerTrade(p.max_loss_per_trade);
     setMaxDailyLoss(p.max_daily_loss);
     setMaxTradesPerDay(String(p.max_trades_per_day));
+    setMaxPaperTradesPerDay(
+      p.max_paper_trades_per_day !== null && p.max_paper_trades_per_day !== undefined
+        ? String(p.max_paper_trades_per_day)
+        : ""
+    );
     setMaxOpenPositions(String(p.max_open_positions));
     setMaxConsecutiveLosses(String(p.max_consecutive_losses));
     setAllowOvernight(p.allow_overnight);
@@ -129,6 +135,8 @@ export default function OptionsAccountConfigPage() {
           max_loss_per_trade: maxLossPerTrade,
           max_daily_loss: maxDailyLoss,
           max_trades_per_day: Number(maxTradesPerDay),
+          max_paper_trades_per_day:
+            maxPaperTradesPerDay.trim() === "" ? null : Number(maxPaperTradesPerDay),
           max_open_positions: Number(maxOpenPositions),
           max_consecutive_losses: Number(maxConsecutiveLosses),
           allow_overnight: allowOvernight,
@@ -322,14 +330,27 @@ export default function OptionsAccountConfigPage() {
                 />
               </label>
               <label className="text-xs text-slate-400">
-                Max Trades / Day
+                Max Trades / Day (Live &amp; Default)
                 <Input
+                  aria-label="Max Trades"
                   type="number"
                   min={0}
                   max={100}
                   value={maxTradesPerDay}
                   onChange={(e) => setMaxTradesPerDay(e.target.value)}
                   required
+                />
+              </label>
+              <label className="text-xs text-slate-400">
+                Max Paper-Soak Trades / Day (Optional)
+                <Input
+                  aria-label="Max Paper Trades"
+                  type="number"
+                  min={1}
+                  max={50}
+                  placeholder="Uses Max Trades / Day (LIVE always enforces Live limit)"
+                  value={maxPaperTradesPerDay}
+                  onChange={(e) => setMaxPaperTradesPerDay(e.target.value)}
                 />
               </label>
               <label className="text-xs text-slate-400">

@@ -117,3 +117,17 @@ To evaluate parameter + exit-rule candidates across all 4 canonical strategies (
 - Computes 5-bin Population Stability Index (PSI) across causal intraday 5m features (`max_feature_psi <= 0.25`) and predicted probability distributions (`prediction_psi <= 0.25`), plus realized Brier calibration (`realized_brier <= min(0.28, oos_brier_baseline + 0.06)`).
 - Whenever drift or Brier degradation breaches thresholds, `options-engine` sets `scalper_options_ml_fallback_active = 1`, records `ml_status = "fallback_rules_only"` on emitted `options_signals`, and bypasses ML vetoing/blending in favor of deterministic rule-only signal quality while keeping `OptionsRiskEngine` 100% active.
 - Operators can inspect or trigger an immediate re-evaluation on **Options Trading → AI/ML Research** (`GET /api/options/research/monitoring?refresh_live_bars=true`).
+
+### F. 5-Minute Bar Signal Deduplication, Pre-Chain Portfolio Short-Circuit & Paper-Soak Trade Allowance (§5 & §7)
+- **5m Candle Signal Deduplication**: `options-engine` deduplicates strategy signals by `(strategy_id, underlying_symbol, direction, bar_ts)` so 15-second engine ticks evaluate each new 5m candle once per strategy/underlying/direction without flooding `options_signals` or execution funnel metrics.
+- **Pre-Chain Portfolio Short-Circuit**: When `kill_switch_active`, `daily_realized_pnl <= -max_daily_loss`, `consecutive_losses >= max_consecutive_losses`, `open_positions_count >= max_open_positions`, or `trades_today >= effective_max_trades_per_day`, `options-engine` short-circuits before live chain exploration and records an auditable `OptionsSignal` with `outcome = "portfolio_limit_reached"` and `portfolio_block_reason`.
+- **Optional Paper-Soak Daily Trade Allowance (`max_paper_trades_per_day`)**: Operators can configure an optional paper-only daily trade cap on **Options Trading → Account & Risk Config** (`PUT /api/options/risk-profile`) to accelerate the 20-trade RTH Paper Soak while keeping `LIVE` mode strictly locked to `max_trades_per_day` (default `1`).
+
+### G. Automated 16:05 ET Post-Close RTH Readiness & Qualified Walk-Forward Digest (§9, §10 & §15)
+At `16:05 ET` (`13:05 ET` on early-close sessions), `options-engine` automatically executes `run_options_post_close_digest` (`scalper_options_post_close_digests_total`):
+1. Rolls up `options_performance_snapshots` for the completed RTH session.
+2. Re-calibrates the 6-factor `ContractScoringWeights` across archived RTH multi-strike chains.
+3. Evaluates active Options ML PSI & realized Brier calibration health.
+4. Runs the 4-strategy purged walk-forward tournament across covered RTH chain archives (`qualified_historical_chains`, `is_approximation = false`).
+5. Evaluates the 8-Gate Micro-Live Readiness Scorecard, persists the digest (retaining 14 sessions), and sends a plain-text operator summary email via SMTP/Mailpit (zero secrets or tokens).
+- Operators can also trigger or inspect digests on demand from **Options Trading → Overview** (`POST /api/options/readiness/digest`, `GET /api/options/readiness/digests`).

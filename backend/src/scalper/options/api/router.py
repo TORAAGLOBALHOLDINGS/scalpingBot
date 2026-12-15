@@ -26,6 +26,7 @@ from scalper.api.deps import (
     DbSession,
     Keys,
     Limiter,
+    Mailer,
     ReqCtx,
     SettingsDep,
     VerifiedUser,
@@ -73,6 +74,8 @@ from scalper.options.api.schemas import (
     MlModelDeployRequest,
     MlModelHealthOut,
     MlModelOut,
+    OptionsDailyDigestOut,
+    OptionsDailyDigestRequest,
     OptionsFillOut,
     OptionsHealthOut,
     OptionsLiveReadinessOut,
@@ -160,6 +163,10 @@ from scalper.options.risk.engine import OptionsRiskDecision
 from scalper.options.selection.selector import ContractScoringWeights
 from scalper.options.services.brokerage import OptionsBrokerageService
 from scalper.options.services.config import OptionsConfigService
+from scalper.options.services.digest import (
+    list_daily_digests,
+    run_options_post_close_digest,
+)
 from scalper.options.services.journal_and_analytics import OptionsJournalAndAnalyticsService
 from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
 from scalper.options.services.overview import (
@@ -344,6 +351,7 @@ def _profile_out(p: OptionsRiskProfile) -> RiskProfileOut:
         max_loss_per_trade=p.max_loss_per_trade,
         max_daily_loss=p.max_daily_loss,
         max_trades_per_day=p.max_trades_per_day,
+        max_paper_trades_per_day=getattr(p, "max_paper_trades_per_day", None),
         max_open_positions=p.max_open_positions,
         max_consecutive_losses=p.max_consecutive_losses,
         allow_overnight=p.allow_overnight,
@@ -587,7 +595,10 @@ async def update_risk_profile(
     body: RiskProfileUpdate, user: VerifiedUser, cfg: Config, limiter: Limiter
 ) -> RiskProfileOut:
     await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
-    updates = body.model_dump(exclude_none=True)
+    raw_updates = body.model_dump(exclude_unset=True)
+    updates = {
+        k: v for k, v in raw_updates.items() if v is not None or k == "max_paper_trades_per_day"
+    }
     return _profile_out(await cfg.update_default_profile(user, updates))
 
 
@@ -2299,6 +2310,38 @@ async def get_options_live_readiness(
         blocking_reasons=list(rep.blocking_reasons),
         summary_note=rep.summary_note,
     )
+
+
+@router.get("/readiness/digests", response_model=list[OptionsDailyDigestOut])
+async def get_options_daily_digests(
+    user: VerifiedUser,
+    limit: int = Query(default=14, ge=1, le=14),
+) -> list[OptionsDailyDigestOut]:
+    return [OptionsDailyDigestOut(**d) for d in list_daily_digests(user, limit=limit)]
+
+
+@router.post("/readiness/digest", response_model=OptionsDailyDigestOut)
+async def generate_options_daily_digest(
+    body: OptionsDailyDigestRequest,
+    user: VerifiedUser,
+    db: DbSession,
+    settings: SettingsDep,
+    redis: OptionsRedisDep,
+    mailer: Mailer,
+    limiter: Limiter,
+) -> OptionsDailyDigestOut:
+    await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
+    digest = await run_options_post_close_digest(
+        db,
+        user,
+        settings,
+        redis=redis,
+        email_sender=mailer,
+        session_date=body.session_date,
+        send_email=body.send_email,
+        force=body.force,
+    )
+    return OptionsDailyDigestOut(**digest)
 
 
 @router.post("/brokers/{account_id}/enable-live", response_model=BrokerageAccountOut)
