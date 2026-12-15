@@ -2,6 +2,7 @@
 
 import { KeyRound, RefreshCw, Trash2 } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
+import { OptionsReadinessCard } from "@/components/options-readiness-card";
 import { ErrorBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -14,6 +15,7 @@ import type {
   OptionsChainSummary,
   OptionsConnectResponse,
   OptionsEnvironment,
+  OptionsLiveReadiness,
   OptionsSupportedBroker,
 } from "@/lib/options-types";
 
@@ -36,18 +38,21 @@ export default function OptionsBrokeragePage() {
   const [balances, setBalances] = useState<Record<string, OptionsBalances>>({});
   const [chainSymbol, setChainSymbol] = useState("SPY");
   const [chain, setChain] = useState<OptionsChainSummary | null>(null);
+  const [readiness, setReadiness] = useState<OptionsLiveReadiness | null>(null);
   const [livePhrase, setLivePhrase] = useState<Record<string, string>>({});
   const [liveCheck, setLiveCheck] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
     setError(null);
     try {
-      const [b, a] = await Promise.all([
+      const [b, a, rdy] = await Promise.all([
         apiFetch<OptionsSupportedBroker[]>("/api/options/brokers/supported"),
         apiFetch<OptionsBrokerageAccount[]>("/api/options/brokers"),
+        apiFetch<OptionsLiveReadiness>("/api/options/readiness").catch(() => null),
       ]);
       setBrokers(b);
       setAccounts(a);
+      if (rdy) setReadiness(rdy);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load brokerage settings.");
     }
@@ -136,6 +141,8 @@ export default function OptionsBrokeragePage() {
           {w}
         </div>
       ))}
+
+      <OptionsReadinessCard readiness={readiness} />
 
       <Card>
         <CardHeader>

@@ -463,7 +463,12 @@ class OptionsBrokerageService:
         confirmation_phrase: str,
         confirmed: bool,
         server_live_enabled: bool,
+        override_paper_soak: bool = False,
+        redis: Any = None,
     ) -> tuple[OptionsBrokerageAccount, str | None]:
+        from scalper.options.services.config import OptionsConfigService
+        from scalper.options.services.readiness import evaluate_options_live_readiness
+
         acct = await self._get(user, account_id)
         if not server_live_enabled:
             raise AppError(
@@ -491,6 +496,41 @@ class OptionsBrokerageService:
                 "broker_account_not_ready",
                 "Select and validate an active brokerage account number before enabling live mode.",
             )
+        if acct.environment is not OptionsEnvironment.PRODUCTION:
+            raise AppError(
+                409,
+                "sandbox_account_live_blocked",
+                "Sandbox brokerage accounts cannot be promoted to live real-money mode. "
+                "Connect and validate a production brokerage account.",
+            )
+
+        prof = await OptionsConfigService(self.db).get_default_profile(user)
+        readiness = await evaluate_options_live_readiness(
+            self.db,
+            user,
+            prof,
+            server_live_enabled=server_live_enabled,
+            redis=redis,
+        )
+        recon_gate = next((g for g in readiness.gates if g.name == "reconciliation_clean"), None)
+        if recon_gate is not None and not recon_gate.passed:
+            raise AppError(
+                409,
+                "reconciliation_not_clean",
+                f"Resolve UNKNOWN orders and position discrepancies before enabling live mode "
+                f"({recon_gate.current_value}).",
+            )
+        if not readiness.soak_ready and not override_paper_soak:
+            unmet = "; ".join(
+                f"{g.label} ({g.current_value}, need {g.required_value})"
+                for g in readiness.gates
+                if g.category == "paper_soak" and not g.passed
+            )
+            raise AppError(
+                409,
+                "paper_soak_incomplete",
+                f"RTH Paper Soak requirements not yet met: {unmet}.",
+            )
 
         now = datetime.now(UTC)
         acct.trading_mode = OptionsTradingMode.LIVE
@@ -504,6 +544,8 @@ class OptionsBrokerageService:
             broker=acct.broker,
             environment=acct.environment.value,
             account_number=acct.broker_account_number,
+            paper_soak_ready=readiness.soak_ready,
+            paper_soak_overridden=bool(override_paper_soak and not readiness.soak_ready),
         )
         await self.db.commit()
         await self.db.refresh(acct)

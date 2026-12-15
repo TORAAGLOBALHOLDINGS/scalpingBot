@@ -3,12 +3,17 @@
 import { OctagonAlert, RefreshCw } from "lucide-react";
 import Link from "next/link";
 import React, { useCallback, useEffect, useState } from "react";
+import { OptionsReadinessCard } from "@/components/options-readiness-card";
 import { ErrorBanner } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiClientError, apiFetch } from "@/lib/api";
-import type { OptionsKillSwitch, OptionsOverview } from "@/lib/options-types";
+import type {
+  OptionsKillSwitch,
+  OptionsLiveReadiness,
+  OptionsOverview,
+} from "@/lib/options-types";
 
 function money(v: string | null | undefined): string {
   if (v === null || v === undefined) return "—";
@@ -38,6 +43,7 @@ const MARKET_LABEL: Record<string, string> = {
 
 export default function OptionsOverviewPage() {
   const [ov, setOv] = useState<OptionsOverview | null>(null);
+  const [readiness, setReadiness] = useState<OptionsLiveReadiness | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [streamConnected, setStreamConnected] = useState(false);
@@ -45,7 +51,12 @@ export default function OptionsOverviewPage() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      setOv(await apiFetch<OptionsOverview>("/api/options/overview"));
+      const [ovRes, rdyRes] = await Promise.all([
+        apiFetch<OptionsOverview>("/api/options/overview"),
+        apiFetch<OptionsLiveReadiness>("/api/options/readiness").catch(() => null),
+      ]);
+      setOv(ovRes);
+      if (rdyRes) setReadiness(rdyRes);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "Failed to load options overview.");
     }
@@ -225,6 +236,8 @@ export default function OptionsOverviewPage() {
               </div>
             </CardContent>
           </Card>
+
+          <OptionsReadinessCard readiness={readiness} />
 
           <ul className="list-disc space-y-1 pl-5 text-[11px] text-slate-400">
             {ov.notes.map((n) => (

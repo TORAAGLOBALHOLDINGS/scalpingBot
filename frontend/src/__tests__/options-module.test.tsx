@@ -1279,4 +1279,101 @@ describe("Options Trading Module UI & Strict Separation", () => {
       expect(screen.getByText(/Orders checked:/i)).toBeInTheDocument();
     });
   });
+
+  it("renders 8-gate Micro-Live Readiness Scorecard on Options Overview", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/overview")) {
+          return new Response(
+            JSON.stringify({
+              trading_mode: "paper",
+              server_live_trading_enabled: false,
+              connected: true,
+              broker: "tastytrade",
+              environment: "sandbox",
+              broker_account_number: "5WP82027",
+              account_type: "cash",
+              brokerage_status: "active",
+              last_validated_at: "2026-12-15T14:00:00Z",
+              balances_as_of: "2026-12-15T14:01:00Z",
+              account_equity: "102.85",
+              cash_balance: "102.85",
+              settled_cash_estimate: "102.85",
+              derivative_buying_power: "102.85",
+              open_positions: 0,
+              realized_pnl_today: "2.85",
+              unrealized_pnl: "0",
+              fees_today: "1.15",
+              trades_today: 1,
+              win_rate: "100",
+              profit_factor: null,
+              max_drawdown_pct: "0",
+              daily_loss_limit: "7",
+              daily_risk_used: "0",
+              max_trades_per_day: 1,
+              market_status: "open",
+              data_connection_status: "dxlink_ready",
+              kill_switch_active: false,
+              kill_switch_reason: null,
+              starting_capital: "100",
+              notes: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/readiness")) {
+          return new Response(
+            JSON.stringify({
+              evaluated_at: "2026-12-15T14:02:00Z",
+              ready_for_live: false,
+              soak_ready: false,
+              passed_count: 4,
+              total_count: 8,
+              min_required_paper_trades: 20,
+              completed_paper_trades: 3,
+              paper_net_pnl: "8.55",
+              paper_net_expectancy: "2.85",
+              paper_profit_factor: "2.40",
+              paper_fee_drag_pct: "28.8",
+              worst_daily_paper_pnl: "2.85",
+              max_daily_loss_limit: "7.00",
+              gates: [
+                {
+                  name: "paper_trade_sample",
+                  label: "RTH Paper Trade Sample",
+                  category: "paper_soak",
+                  passed: false,
+                  current_value: "3 trades",
+                  required_value: ">= 20 trades",
+                  detail: "Completed 3 of 20 required closed paper options trades.",
+                },
+                {
+                  name: "empirical_weights_calibrated",
+                  label: "Empirical Contract-Scoring Weights",
+                  category: "paper_soak",
+                  passed: true,
+                  current_value: "empirically_validated",
+                  required_value: "empirically_validated",
+                  detail: "Calibrated.",
+                },
+              ],
+              blocking_reasons: ["paper_trade_sample: need >= 20 trades"],
+              summary_note: "4/8 readiness gates passed — complete the RTH Paper Soak.",
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsOverviewPage />);
+    const card = await screen.findByTestId("options-readiness-scorecard");
+    expect(card).toHaveTextContent("PAPER SOAK IN PROGRESS");
+    expect(card).toHaveTextContent("4/8 GATES PASSED");
+    expect(card).toHaveTextContent("Paper Soak: 3/20 trades (15%)");
+    expect(screen.getByTestId("readiness-gate-paper_trade_sample")).toHaveTextContent("3 trades");
+  });
 });

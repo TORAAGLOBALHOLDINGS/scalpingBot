@@ -513,5 +513,48 @@ async def test_m7_m8_m9_backtest_journal_performance_ml_genai_and_live_gate(
         )
         assert live_gate.status_code == 409
         assert "SCALPER_OPTIONS_LIVE_TRADING_ENABLED" in live_gate.text
+
+        # Verify 8-gate Micro-Live Readiness Scorecard & hard sandbox-live prohibition
+        rdy = await api.client.get("/api/options/readiness")
+        assert rdy.status_code == 200, rdy.text
+        rdy_json = rdy.json()
+        assert rdy_json["total_count"] == 8
+        assert rdy_json["ready_for_live"] is False
+        assert rdy_json["soak_ready"] is False
+        assert rdy_json["completed_paper_trades"] >= 1
+        gate_names = {g["name"] for g in rdy_json["gates"]}
+        assert gate_names == {
+            "paper_trade_sample",
+            "net_expectancy_after_fees",
+            "daily_loss_discipline",
+            "empirical_weights_calibrated",
+            "reconciliation_clean",
+            "mfa_enabled",
+            "production_broker_validated",
+            "server_live_flag",
+        }
+
+        from scalper.core.config import get_settings
+        from scalper.core.errors import AppError
+        from scalper.options.brokers.registry import build_broker_adapter
+        from scalper.options.services.brokerage import OptionsBrokerageService
+        from scalper.security.crypto import KeyRing
+
+        user_obj.mfa_enabled = True
+        await api.session.flush()
+        brok_svc = OptionsBrokerageService(
+            api.session,
+            KeyRing.from_settings(get_settings()),
+            build_broker_adapter,
+        )
+        with pytest.raises(AppError) as sandbox_exc:
+            await brok_svc.enable_live_trading(
+                user_obj,
+                _uuid.UUID(acct_id),
+                confirmation_phrase="I AUTHORIZE LIVE OPTIONS ORDERS",
+                confirmed=True,
+                server_live_enabled=True,
+            )
+        assert sandbox_exc.value.code == "sandbox_account_live_blocked"
     finally:
         api.app.dependency_overrides.pop(get_options_broker_factory, None)  # type: ignore[attr-defined]

@@ -74,6 +74,7 @@ from scalper.options.api.schemas import (
     MlModelOut,
     OptionsFillOut,
     OptionsHealthOut,
+    OptionsLiveReadinessOut,
     OptionsOrderEventOut,
     OptionsOrderOut,
     OptionsPerformanceOut,
@@ -97,6 +98,7 @@ from scalper.options.api.schemas import (
     PromoteTournamentVariantRequest,
     QuoteArchiveCoverageOut,
     RankedContractOut,
+    ReadinessGateOut,
     ReconciliationReportOut,
     RiskCheckOut,
     RiskProfileOut,
@@ -165,6 +167,7 @@ from scalper.options.services.overview import (
     clear_kill_switch,
     us_equity_options_session,
 )
+from scalper.options.services.readiness import evaluate_options_live_readiness
 from scalper.options.strategies.service import OptionsStrategyService, StrategyView
 
 router = APIRouter(prefix="/api/options", tags=["options"])
@@ -2200,6 +2203,53 @@ async def query_options_genai(
 # --------------------------------------------------- M9 Live Execution Gate & Health
 
 
+@router.get("/readiness", response_model=OptionsLiveReadinessOut)
+async def get_options_live_readiness(
+    user: VerifiedUser,
+    db: DbSession,
+    cfg: Config,
+    settings: SettingsDep,
+    redis: OptionsRedisDep,
+) -> OptionsLiveReadinessOut:
+    prof = await cfg.get_default_profile(user)
+    rep = await evaluate_options_live_readiness(
+        db,
+        user,
+        prof,
+        server_live_enabled=settings.options_live_trading_enabled,
+        redis=redis,
+    )
+    return OptionsLiveReadinessOut(
+        evaluated_at=rep.evaluated_at,
+        ready_for_live=rep.ready_for_live,
+        soak_ready=rep.soak_ready,
+        passed_count=rep.passed_count,
+        total_count=rep.total_count,
+        min_required_paper_trades=rep.min_required_paper_trades,
+        completed_paper_trades=rep.completed_paper_trades,
+        paper_net_pnl=rep.paper_net_pnl,
+        paper_net_expectancy=rep.paper_net_expectancy,
+        paper_profit_factor=rep.paper_profit_factor,
+        paper_fee_drag_pct=rep.paper_fee_drag_pct,
+        worst_daily_paper_pnl=rep.worst_daily_paper_pnl,
+        max_daily_loss_limit=rep.max_daily_loss_limit,
+        gates=[
+            ReadinessGateOut(
+                name=g.name,
+                label=g.label,
+                category=g.category,
+                passed=g.passed,
+                current_value=g.current_value,
+                required_value=g.required_value,
+                detail=g.detail,
+            )
+            for g in rep.gates
+        ],
+        blocking_reasons=list(rep.blocking_reasons),
+        summary_note=rep.summary_note,
+    )
+
+
 @router.post("/brokers/{account_id}/enable-live", response_model=BrokerageAccountOut)
 async def enable_live_options_account(
     account_id: uuid.UUID,
@@ -2207,6 +2257,7 @@ async def enable_live_options_account(
     user: VerifiedUser,
     brokerage: Brokerage,
     settings: SettingsDep,
+    redis: OptionsRedisDep,
     limiter: Limiter,
 ) -> BrokerageAccountOut:
     await enforce_limit(limiter, OPTIONS_BROKER_CONNECT_USER, str(user.id))
@@ -2216,6 +2267,8 @@ async def enable_live_options_account(
         confirmation_phrase=body.confirmation_phrase,
         confirmed=body.confirmed,
         server_live_enabled=settings.options_live_trading_enabled,
+        override_paper_soak=body.override_paper_soak,
+        redis=redis,
     )
     return _acct_out(acct, hint)
 

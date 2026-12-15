@@ -1249,6 +1249,36 @@ class EnableLiveOptionsRequest(BaseModel):
         str, StringConstraints(strip_whitespace=True, min_length=5, max_length=80)
     ]
     confirmed: bool
+    override_paper_soak: bool = False
+
+
+class ReadinessGateOut(BaseModel):
+    name: str
+    label: str
+    category: str
+    passed: bool
+    current_value: str
+    required_value: str
+    detail: str
+
+
+class OptionsLiveReadinessOut(BaseModel):
+    evaluated_at: datetime
+    ready_for_live: bool
+    soak_ready: bool
+    passed_count: int
+    total_count: int
+    min_required_paper_trades: int
+    completed_paper_trades: int
+    paper_net_pnl: DecimalStr
+    paper_net_expectancy: DecimalStr | None
+    paper_profit_factor: DecimalStr | None
+    paper_fee_drag_pct: DecimalStr | None
+    worst_daily_paper_pnl: DecimalStr
+    max_daily_loss_limit: DecimalStr
+    gates: list[ReadinessGateOut]
+    blocking_reasons: list[str]
+    summary_note: str
 
 
 class OptionsHealthOut(BaseModel):

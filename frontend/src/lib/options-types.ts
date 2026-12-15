@@ -796,3 +796,32 @@ export interface OptionsWalkForwardTournament {
   persisted_winner_run_id: string | null;
   entries: OptionsTournamentEntry[];
 }
+
+export interface OptionsReadinessGate {
+  name: string;
+  label: string;
+  category: string;
+  passed: boolean;
+  current_value: string;
+  required_value: string;
+  detail: string;
+}
+
+export interface OptionsLiveReadiness {
+  evaluated_at: string;
+  ready_for_live: boolean;
+  soak_ready: boolean;
+  passed_count: number;
+  total_count: number;
+  min_required_paper_trades: number;
+  completed_paper_trades: number;
+  paper_net_pnl: string;
+  paper_net_expectancy: string | null;
+  paper_profit_factor: string | null;
+  paper_fee_drag_pct: string | null;
+  worst_daily_paper_pnl: string;
+  max_daily_loss_limit: string;
+  gates: OptionsReadinessGate[];
+  blocking_reasons: string[];
+  summary_note: string;
+}

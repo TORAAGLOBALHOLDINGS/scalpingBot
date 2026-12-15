@@ -63,10 +63,10 @@ Services relating to Options Trading:
 3. `OptionsReconciler` queries tastytrade orders, matches `broker_order_id` or `source` (`client_order_id`), transitions the order to its authoritative broker status, and reports any position discrepancies.
 
 ### C. Enabling or Disabling Live Options Execution
-Live execution requires all three gates simultaneously:
-1. Server environment `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=true` (and `SCALPER_APP_ENV=production`).
-2. User account TOTP MFA enabled (`mfa_enabled = true`).
-3. Explicit authorization ceremony on **Options Trading → Brokerage Settings** typing `I AUTHORIZE LIVE OPTIONS ORDERS`.
+Live execution requires passing the **8-Gate Micro-Live Readiness Scorecard** (`GET /api/options/readiness`, displayed on **Options Overview** and **Brokerage Settings**):
+1. **RTH Paper Soak Gates**: `>= 20` completed paper options trades, positive post-fee net expectancy with profit factor `>= 1.15`, worst daily paper loss within `-max_daily_loss` (default `-$7.00`) with `0` active Options Kill Switches, and `empirically_validated` 6-factor contract scoring weights.
+2. **Operational & Security Gates**: `0` unresolved `UNKNOWN` orders and `0` position discrepancies, TOTP MFA enabled (`mfa_enabled = true`), a validated **`production`** brokerage account (sandbox accounts are hard-blocked from live real-money mode) with settled cash `>= max_premium_per_trade`, and server environment `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=true`.
+3. **Explicit Ceremony**: Typing `I AUTHORIZE LIVE OPTIONS ORDERS` and confirming on **Options Trading → Brokerage Settings**.
 To immediately disarm live mode at any time, click **Revert to PAPER Mode** (`POST /api/options/brokers/{id}/disable-live`), which also disables any live-enabled options strategies.
 
 ---
