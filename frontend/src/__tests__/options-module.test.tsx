@@ -1577,6 +1577,77 @@ describe("Options Trading Module UI & Strict Separation", () => {
     });
   });
 
+  it("runs Champion/Challenger Pure-RTH ML Retrain and renders PAPER auto-promotion summary in Research UI", async () => {
+    const user = userEvent.setup();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith("/api/options/research/features")) {
+          return new Response(
+            JSON.stringify(["vwap_distance_pct", "ema_9_20_spread_pct", "atr_pct", "relative_volume"]),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/options/research/experiments")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/research/models")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/research/deployments")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.includes("/api/options/research/monitoring")) {
+          return new Response("[]", { status: 200 });
+        }
+        if (url.endsWith("/api/options/research/retrain-challenger") && init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              evaluated_at: "2026-12-15T22:00:00Z",
+              task_type: "breakout_probability",
+              underlyings: ["SPY", "QQQ", "IWM", "F"],
+              sample_count: 540,
+              champion_model_id: "mod-1",
+              champion_model_name: "Options Breakout Classifier v3",
+              champion_oos_brier: 0.1983,
+              champion_fallback_active: false,
+              winner_algorithm: "lightgbm",
+              winner_model_id: "mod-2",
+              winner_model_name: "Options Breakout Classifier",
+              winner_model_version: 4,
+              winner_oos_brier: 0.1812,
+              winner_oos_accuracy: 0.642,
+              winner_validated: true,
+              promoted_to_paper: true,
+              promotion_reason: "promoted_oos_brier_improved(0.1812<=0.1983-0.0020)",
+              candidates: [
+                {
+                  algorithm: "lightgbm",
+                  experiment_id: "exp-1",
+                  oos_accuracy: 0.642,
+                  oos_brier: 0.1812,
+                  validated: true,
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("{}", { status: 404 });
+      })
+    );
+
+    render(<OptionsResearchPage />);
+    const btn = await screen.findByTestId("options-run-challenger-btn");
+    await user.click(btn);
+    const card = await screen.findByTestId("options-challenger-result");
+    expect(card).toHaveTextContent("PROMOTED TO PAPER");
+    expect(card).toHaveTextContent("lightgbm");
+    expect(card).toHaveTextContent("0.1812");
+  });
+
   it("renders Signal-to-Order Execution Funnel & Rejection Attribution on Options Strategies UI", async () => {
     vi.stubGlobal(
       "fetch",

@@ -51,6 +51,9 @@ from scalper.options.api.schemas import (
     CalibrateWeightsRequest,
     ChainExpirationSummaryOut,
     ChainSummaryOut,
+    ChampionChallengerCandidateOut,
+    ChampionChallengerRetrainOut,
+    ChampionChallengerRetrainRequest,
     ConnectBrokerRequest,
     ConnectBrokerResponse,
     ContractRankRequest,
@@ -2244,6 +2247,63 @@ async def list_options_ml_monitoring(
         )
         for r in reports
     ]
+
+
+@router.post("/research/retrain-challenger", response_model=ChampionChallengerRetrainOut)
+async def run_options_champion_challenger_retrain(
+    body: ChampionChallengerRetrainRequest,
+    user: VerifiedUser,
+    svc: ResearchSvc,
+    mr: MarketRisk,
+    redis: OptionsRedisDep,
+    limiter: Limiter,
+) -> ChampionChallengerRetrainOut:
+    await enforce_limit(limiter, OPTIONS_CONFIG_WRITE_USER, str(user.id))
+    if body.refresh_live_bars:
+        await mr.scan_watchlist(user, refresh_live=True, collect_timeout_s=1.8)
+    else:
+        await hydrate_options_cache_from_redis(redis, svc.cache, include_bars=True)
+    res = await svc.run_champion_challenger_retrain(
+        user,
+        name=body.name,
+        task_type=body.task_type,
+        algorithms=body.algorithms,
+        underlyings=body.underlyings,
+        features=body.features,
+        cv_splits=body.cv_splits,
+        purge_bars=body.purge_bars,
+        min_brier_improvement=body.min_brier_improvement,
+        auto_deploy_paper=body.auto_deploy_paper,
+    )
+    return ChampionChallengerRetrainOut(
+        evaluated_at=res.evaluated_at,
+        task_type=res.task_type,
+        underlyings=res.underlyings,
+        sample_count=res.sample_count,
+        champion_model_id=uuid.UUID(res.champion_model_id) if res.champion_model_id else None,
+        champion_model_name=res.champion_model_name,
+        champion_oos_brier=res.champion_oos_brier,
+        champion_fallback_active=res.champion_fallback_active,
+        winner_algorithm=res.winner_algorithm,
+        winner_model_id=uuid.UUID(res.winner_model_id),
+        winner_model_name=res.winner_model_name,
+        winner_model_version=res.winner_model_version,
+        winner_oos_brier=res.winner_oos_brier,
+        winner_oos_accuracy=res.winner_oos_accuracy,
+        winner_validated=res.winner_validated,
+        promoted_to_paper=res.promoted_to_paper,
+        promotion_reason=res.promotion_reason,
+        candidates=[
+            ChampionChallengerCandidateOut(
+                algorithm=c.algorithm,
+                experiment_id=uuid.UUID(c.experiment_id),
+                oos_accuracy=c.oos_accuracy,
+                oos_brier=c.oos_brier,
+                validated=c.validated,
+            )
+            for c in res.candidates
+        ],
+    )
 
 
 @router.post("/genai/query", response_model=GenAiQueryOut)

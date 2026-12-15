@@ -108,6 +108,34 @@ class OptionsPaperBroker:
         return acct
 
     @staticmethod
+    async def sync_starting_capital(
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        new_starting_capital: Decimal,
+        *,
+        timezone: str = "America/New_York",
+        now: datetime | None = None,
+    ) -> OptionsPaperAccount | None:
+        """Non-destructively apply `starting_capital` delta to an existing paper account,
+        preserving closed trade history, realized P&L, fees paid, and unsettled T+1 proceeds."""
+        acct = (
+            await db.execute(
+                select(OptionsPaperAccount).where(OptionsPaperAccount.user_id == user_id)
+            )
+        ).scalar_one_or_none()
+        if acct is None:
+            return None
+        ts = now or datetime.now(UTC)
+        OptionsPaperBroker.roll_settlement_if_due(acct, now=ts, timezone=timezone)
+        target_cap = _q_cent(Decimal(str(new_starting_capital)))
+        delta = _q_cent(target_cap - _q_cent(Decimal(str(acct.starting_capital))))
+        if delta != Decimal(0):
+            acct.starting_capital = target_cap
+            acct.cash_balance = max(Decimal(0), _q_cent(Decimal(str(acct.cash_balance)) + delta))
+            acct.settled_cash = max(Decimal(0), _q_cent(Decimal(str(acct.settled_cash)) + delta))
+        return acct
+
+    @staticmethod
     def roll_settlement_if_due(
         acct: OptionsPaperAccount, *, now: datetime, timezone: str = "America/New_York"
     ) -> bool:

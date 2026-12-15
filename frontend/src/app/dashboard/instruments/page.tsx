@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiClientError, apiFetch } from "@/lib/api";
 import { FALLBACK_PHASE1_INSTRUMENTS } from "@/lib/instruments-fallback";
+import type { OptionsScannerResponse } from "@/lib/options-types";
 import type { InstrumentInfo, InstrumentPerformanceRow, TradingMode } from "@/lib/types";
 import { fmtBps, fmtPct, fmtSignedUsd, fmtUsd, pnlColorClass } from "@/lib/utils";
 
@@ -28,6 +29,7 @@ export default function InstrumentsPage() {
   const [instruments, setInstruments] = useState<InstrumentInfo[]>(FALLBACK_PHASE1_INSTRUMENTS);
   const [selectedId, setSelectedId] = useState<string>("coinbase:BTC/USD");
   const [comparison, setComparison] = useState<InstrumentPerformanceRow[]>([]);
+  const [optionsScan, setOptionsScan] = useState<OptionsScannerResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -36,14 +38,20 @@ export default function InstrumentsPage() {
     setLoading(true);
     try {
       const qs = assetFilter ? `?asset_class=${encodeURIComponent(assetFilter)}` : "";
-      const [instRows, perfRows] = await Promise.all([
+      const [instRows, perfRows, optScan] = await Promise.all([
         apiFetch<InstrumentInfo[]>(`/api/instruments${qs}`),
         apiFetch<InstrumentPerformanceRow[]>(
           `/api/performance/by-instrument?mode=${perfMode}`
         ).catch(() => []),
+        apiFetch<OptionsScannerResponse>("/api/options/scanner?refresh_live=false").catch(
+          () => null
+        ),
       ]);
       setInstruments(instRows);
       setComparison(perfRows);
+      if (optScan && Array.isArray(optScan.items)) {
+        setOptionsScan(optScan);
+      }
       if (instRows.length > 0 && !instRows.some((i) => i.instrument_id === selectedId)) {
         setSelectedId(instRows[0].instrument_id);
       }
@@ -391,6 +399,62 @@ export default function InstrumentsPage() {
           )}
         </CardContent>
       </Card>
+
+      {optionsScan && optionsScan.items.length > 0 && (
+        <Card data-testid="market-intel-options-scanner-card">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-sm">
+                Options Underlying Regime &amp; Intraday Breakout Intelligence
+              </CardTitle>
+              <p className="text-[11px] text-slate-400">
+                Read-only market regime summary from the isolated Options Scanner (
+                {optionsScan.data_status}).
+              </p>
+            </div>
+            <Link
+              href="/dashboard/options/scanner"
+              className="inline-flex items-center gap-1 text-xs text-sky-300 hover:underline"
+            >
+              Open Options Scanner <ArrowUpRight className="h-3.5 w-3.5" />
+            </Link>
+          </CardHeader>
+          <CardContent>
+            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4 font-mono text-xs">
+              {optionsScan.items.map((it) => (
+                <div
+                  key={it.symbol}
+                  className="rounded-lg border border-border bg-elevated/40 p-2.5 space-y-1"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-white">{it.symbol}</span>
+                    <Badge
+                      variant={
+                        it.market_direction === "bullish"
+                          ? "emerald"
+                          : it.market_direction === "bearish"
+                            ? "rose"
+                            : "neutral"
+                      }
+                    >
+                      {it.market_direction}
+                    </Badge>
+                  </div>
+                  <div className="text-slate-200">
+                    Spot: {it.underlying_price ? `$${Number(it.underlying_price).toFixed(2)}` : "—"}{" "}
+                    ({it.daily_change_pct ? `${Number(it.daily_change_pct).toFixed(2)}%` : "—"})
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Regime: {it.market_regime} · RVOL:{" "}
+                    {it.relative_volume ? Number(it.relative_volume).toFixed(2) : "—"}
+                  </div>
+                  <div className="text-[11px] text-sky-200/90">Signal: {it.breakout_signal}</div>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

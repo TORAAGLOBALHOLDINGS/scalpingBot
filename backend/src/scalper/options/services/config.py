@@ -21,6 +21,7 @@ from scalper.core.errors import AppError
 from scalper.db.models.identity import User
 from scalper.options.defaults import DEFAULT_RISK_PROFILE, DEFAULT_WATCHLIST
 from scalper.options.domain.enums import OptionsAccountType
+from scalper.options.paper.broker import OptionsPaperBroker
 from scalper.options.persistence.models import OptionsRiskProfile, OptionsWatchlistItem
 
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -197,6 +198,13 @@ class OptionsConfigService:
                 user.preferences = prefs
                 flag_modified(user, "preferences")
                 changed.append("max_paper_trades_per_day")
+
+        await OptionsPaperBroker.sync_starting_capital(
+            self.db,
+            user.id,
+            Decimal(str(merged["starting_capital"])),
+            timezone=str(merged["timezone"]),
+        )
 
         if changed:
             prof.version = prof.version + 1

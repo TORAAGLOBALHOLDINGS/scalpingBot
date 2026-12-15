@@ -71,6 +71,38 @@ describe("Multi-Instrument Dashboard Browser, Strategy Selector & Cross-Asset Co
             { status: 200 }
           );
         }
+        if (url.includes("/api/options/scanner")) {
+          return new Response(
+            JSON.stringify({
+              data_status: "dxlink_persistent_redis",
+              scanned_at: "2026-12-15T21:00:00Z",
+              items: [
+                {
+                  symbol: "IWM",
+                  underlying_price: "238.40",
+                  bid: "238.39",
+                  ask: "238.41",
+                  daily_change_pct: "0.85",
+                  vwap: "237.60",
+                  ema_9: "238.20",
+                  ema_20: "237.90",
+                  relative_volume: "1.42",
+                  atr_14: "0.95",
+                  support_level: "236.80",
+                  resistance_level: "238.25",
+                  market_direction: "bullish",
+                  trend_strength: 78,
+                  breakout_signal: "resistance_breakout",
+                  market_regime: "trending_up",
+                  bars_count: 78,
+                  as_of: "2026-12-15T21:00:00Z",
+                  data_source: "dxlink",
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
         return new Response(JSON.stringify([]), { status: 200 });
       })
     );
@@ -81,6 +113,10 @@ describe("Multi-Instrument Dashboard Browser, Strategy Selector & Cross-Asset Co
     expect(table).toHaveTextContent("BTC/USD");
     expect(table).toHaveTextContent("ETH/USD");
     expect(table).toHaveTextContent("SOL/USD");
+
+    const optCard = await screen.findByTestId("market-intel-options-scanner-card");
+    expect(optCard).toHaveTextContent("IWM");
+    expect(optCard).toHaveTextContent("resistance_breakout");
 
     // Click SOL/USD row -> contract inspector shows 0.001 SOL lot size and 3 dp precision
     await user.click(screen.getByText("Solana / US Dollar"));

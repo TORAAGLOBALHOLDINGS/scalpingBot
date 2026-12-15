@@ -176,7 +176,7 @@ async def run_options_post_close_digest(
         apply_if_validated=True,
     )
 
-    # 3. Deployed Options ML drift & Brier calibration check
+    # 3. Deployed Options ML drift & Brier calibration check (+ guarded PAPER self-heal on drift)
     res_svc = OptionsResearchService(
         db,
         cfg,
@@ -185,6 +185,19 @@ async def run_options_post_close_digest(
     )
     ml_reports = await res_svc.evaluate_models_health(user, now=ts)
     top_ml = ml_reports[0] if ml_reports else None
+    if top_ml is not None and top_ml.fallback_to_rules_only:
+        try:
+            retrain_res = await res_svc.run_champion_challenger_retrain(
+                user,
+                underlyings=watchlist,
+                auto_deploy_paper=True,
+                now=ts,
+            )
+            if retrain_res.promoted_to_paper:
+                ml_reports = await res_svc.evaluate_models_health(user, now=ts)
+                top_ml = ml_reports[0] if ml_reports else top_ml
+        except (AppError, ValueError) as exc:
+            log.info("options_digest_ml_self_heal_skipped", reason=str(exc)[:160])
 
     # 4. Qualified 4-strategy walk-forward tournament on covered RTH chain archives
     bt_svc = OptionsBacktestService(db, cfg, mr, quote_cache=qcache)

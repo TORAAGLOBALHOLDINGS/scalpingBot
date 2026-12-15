@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiClientError, apiFetch } from "@/lib/api";
 import type {
+  OptionsChampionChallengerResult,
   OptionsGenAiResponse,
   OptionsMlExperiment,
   OptionsMlModel,
@@ -22,6 +23,7 @@ export default function OptionsResearchPage() {
   const [models, setModels] = useState<OptionsMlModel[]>([]);
   const [deployments, setDeployments] = useState<OptionsModelDeployment[]>([]);
   const [monitoring, setMonitoring] = useState<OptionsMlModelHealth[]>([]);
+  const [challengerRes, setChallengerRes] = useState<OptionsChampionChallengerResult | null>(null);
 
   const [expName, setExpName] = useState("Options Breakout Classifier");
   const [taskType, setTaskType] = useState("breakout_probability");
@@ -158,6 +160,47 @@ export default function OptionsResearchPage() {
     }
   };
 
+  const runChampionChallenger = async () => {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const syms = underlyingsCsv
+        .split(",")
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const res = await apiFetch<OptionsChampionChallengerResult>(
+        "/api/options/research/retrain-challenger",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: expName,
+            task_type: taskType,
+            underlyings: syms,
+            features: selectedFeatures,
+            cv_splits: Number(cvSplits),
+            purge_bars: Number(purgeBars),
+            auto_deploy_paper: true,
+            refresh_live_bars: refreshBars,
+          }),
+        }
+      );
+      setChallengerRes(res);
+      setNotice(
+        res.promoted_to_paper
+          ? `Promoted Challenger '${res.winner_model_name} v${res.winner_model_version}' (${res.winner_algorithm}, OOS Brier ${res.winner_oos_brier}) to PAPER mode.`
+          : `Evaluated ${res.candidates.length} challengers — retained incumbent PAPER champion (${res.promotion_reason}).`
+      );
+      await load();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError ? err.message : "Champion/Challenger retraining failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div>
@@ -271,22 +314,7 @@ export default function OptionsResearchPage() {
                 <div className="flex flex-wrap gap-1.5">
                   {features.map((f) => {
                     const active = selectedFeatures.includes(f);
-                    const refreshDriftMonitoring = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const mon = await apiFetch<OptionsMlModelHealth[]>(
-        "/api/options/research/monitoring?refresh_live_bars=true"
-      );
-      setMonitoring(Array.isArray(mon) ? mon : []);
-    } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "Drift monitoring evaluation failed.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
+                    return (
                       <button
                         type="button"
                         key={f}
@@ -313,9 +341,43 @@ export default function OptionsResearchPage() {
                 Stream latest DXLink 5m history before training
               </label>
 
-              <Button type="submit" size="sm" disabled={busy}>
-                <BrainCircuit className="h-3.5 w-3.5" /> Train &amp; Register Model
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                <Button type="submit" size="sm" disabled={busy}>
+                  <BrainCircuit className="h-3.5 w-3.5" /> Train &amp; Register Model
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  data-testid="options-run-challenger-btn"
+                  onClick={() => void runChampionChallenger()}
+                >
+                  <Rocket className="h-3.5 w-3.5" /> Run Champion/Challenger Retrain
+                </Button>
+              </div>
+              {challengerRes && (
+                <div
+                  data-testid="options-challenger-result"
+                  className="rounded-lg border border-violet-500/35 bg-violet-500/10 p-2.5 font-mono text-[11px] text-violet-100"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-semibold">
+                      Winner: {challengerRes.winner_model_name} v{challengerRes.winner_model_version} (
+                      {challengerRes.winner_algorithm})
+                    </span>
+                    <Badge variant={challengerRes.promoted_to_paper ? "emerald" : "neutral"}>
+                      {challengerRes.promoted_to_paper ? "PROMOTED TO PAPER" : "INCUMBENT RETAINED"}
+                    </Badge>
+                  </div>
+                  <div className="mt-1 text-slate-300">
+                    Samples: {challengerRes.sample_count} | OOS Brier:{" "}
+                    {challengerRes.winner_oos_brier} | OOS Acc:{" "}
+                    {(challengerRes.winner_oos_accuracy * 100).toFixed(1)}% | Reason:{" "}
+                    {challengerRes.promotion_reason}
+                  </div>
+                </div>
+              )}
             </form>
           </CardContent>
         </Card>

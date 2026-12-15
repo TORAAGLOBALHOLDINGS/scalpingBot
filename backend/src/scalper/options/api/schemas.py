@@ -1252,6 +1252,54 @@ class MlModelHealthOut(BaseModel):
     reasons: list[str]
 
 
+class ChampionChallengerCandidateOut(BaseModel):
+    algorithm: str
+    experiment_id: uuid.UUID
+    oos_accuracy: float
+    oos_brier: float
+    validated: bool
+
+
+class ChampionChallengerRetrainRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)] = (
+        "RTH Multi-Symbol Breakout Scorer"
+    )
+    task_type: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=3, max_length=48)
+    ] = "breakout_probability"
+    algorithms: list[str] | None = None
+    underlyings: list[str] | None = None
+    features: list[str] | None = None
+    cv_splits: int = Field(default=4, ge=2, le=10)
+    purge_bars: int = Field(default=3, ge=1, le=20)
+    min_brier_improvement: float = Field(default=0.002, ge=0.0, le=0.25)
+    auto_deploy_paper: bool = True
+    refresh_live_bars: bool = False
+
+
+class ChampionChallengerRetrainOut(BaseModel):
+    evaluated_at: datetime
+    task_type: str
+    underlyings: list[str]
+    sample_count: int
+    champion_model_id: uuid.UUID | None
+    champion_model_name: str | None
+    champion_oos_brier: float | None
+    champion_fallback_active: bool
+    winner_algorithm: str
+    winner_model_id: uuid.UUID
+    winner_model_name: str
+    winner_model_version: int
+    winner_oos_brier: float
+    winner_oos_accuracy: float
+    winner_validated: bool
+    promoted_to_paper: bool
+    promotion_reason: str
+    candidates: list[ChampionChallengerCandidateOut]
+
+
 class GenAiQueryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

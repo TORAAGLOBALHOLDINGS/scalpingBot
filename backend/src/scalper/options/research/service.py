@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -50,6 +51,37 @@ from scalper.options.research.monitoring import (
     evaluate_options_model_health,
 )
 from scalper.options.services.config import OptionsConfigService, normalize_symbols
+
+
+@dataclass(frozen=True, slots=True)
+class ChallengerCandidateSummary:
+    algorithm: str
+    experiment_id: str
+    oos_accuracy: float
+    oos_brier: float
+    validated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ChampionChallengerRetrainResult:
+    evaluated_at: datetime
+    task_type: str
+    underlyings: list[str]
+    sample_count: int
+    champion_model_id: str | None
+    champion_model_name: str | None
+    champion_oos_brier: float | None
+    champion_fallback_active: bool
+    winner_algorithm: str
+    winner_model_id: str
+    winner_model_name: str
+    winner_model_version: int
+    winner_oos_brier: float
+    winner_oos_accuracy: float
+    winner_validated: bool
+    promoted_to_paper: bool
+    promotion_reason: str
+    candidates: list[ChallengerCandidateSummary]
 
 
 class OptionsResearchService:
@@ -212,6 +244,263 @@ class OptionsResearchService:
         if model_row is not None:
             await self.db.refresh(model_row)
         return exp, model_row
+
+    async def run_champion_challenger_retrain(
+        self,
+        user: User,
+        *,
+        name: str = "RTH Multi-Symbol Breakout Scorer",
+        task_type: str = "breakout_probability",
+        algorithms: list[str] | None = None,
+        underlyings: list[str] | None = None,
+        features: list[str] | None = None,
+        cv_splits: int = 4,
+        purge_bars: int = 3,
+        horizon_bars: int = 3,
+        min_brier_improvement: float = 0.002,
+        auto_deploy_paper: bool = True,
+        override_bars: dict[str, Sequence[UnderlyingBar]] | None = None,
+        now: datetime | None = None,
+    ) -> ChampionChallengerRetrainResult:
+        """Evaluate multiple ML challengers on pure-RTH 5m bars using purged walk-forward CV and
+        promote strictly validated OOS winners (or drift-recovery models) to PAPER mode ONLY."""
+        if task_type not in SUPPORTED_TASKS:
+            raise AppError(
+                422,
+                "invalid_task_type",
+                f"Unsupported task_type '{task_type}'. Supported: {sorted(SUPPORTED_TASKS)}",
+            )
+        cand_algos = [
+            a
+            for a in (algorithms or ["logistic_regression", "random_forest", "lightgbm"])
+            if a in SUPPORTED_ALGORITHMS
+        ]
+        if not cand_algos:
+            raise AppError(
+                422,
+                "invalid_algorithm",
+                f"Provide at least one supported algorithm from {sorted(SUPPORTED_ALGORITHMS)}.",
+            )
+
+        ts = now or datetime.now(UTC)
+        prof = await self.config.get_default_profile(user)
+        watchlist = await self.config.get_watchlist(user)
+        default_syms = list(watchlist) if watchlist else list(prof.allowed_underlyings)[:4]
+        syms = normalize_symbols(underlyings or default_syms)
+        req_feats = [
+            f
+            for f in (features or list(AVAILABLE_OPTIONS_FEATURES))
+            if f in AVAILABLE_OPTIONS_FEATURES
+        ]
+        if len(req_feats) < 2:
+            raise AppError(
+                422, "insufficient_features", "Select at least 2 valid options features."
+            )
+
+        bars_map: dict[str, Sequence[UnderlyingBar]] = {}
+        if override_bars is not None:
+            bars_map = dict(override_bars)
+        else:
+            persisted = await load_underlying_bars(
+                self.db,
+                syms,
+                timeframe="5m",
+                start_dt=ts - timedelta(days=21),
+            )
+            for s in syms:
+                bars_map[s] = merge_bar_series(persisted.get(s, ()), self.cache.get_bars(s, "5m"))
+
+        x, y, used_feats = build_options_feature_dataset(
+            bars_map,
+            req_feats,
+            task_type=task_type,
+            horizon_bars=horizon_bars,
+        )
+        min_samples = max(30, (cv_splits + 1) * 6)
+        if len(x) < min_samples:
+            raise AppError(
+                409,
+                "insufficient_historical_bars",
+                f"Need at least {min_samples} intraday 5m samples across {syms} (found {len(x)}).",
+            )
+
+        # Inspect active PAPER incumbent champion & its live PSI/Brier drift status
+        active_paper_row = (
+            await self.db.execute(
+                select(OptionsModelDeployment, OptionsMlModel)
+                .join(OptionsMlModel, OptionsModelDeployment.model_id == OptionsMlModel.id)
+                .where(
+                    OptionsModelDeployment.user_id == user.id,
+                    OptionsModelDeployment.target_environment == OptionsTradingMode.PAPER.value,
+                    OptionsModelDeployment.active.is_(True),
+                )
+                .order_by(OptionsModelDeployment.deployed_at.desc())
+                .limit(1)
+            )
+        ).first()
+        champ_model: OptionsMlModel | None = active_paper_row[1] if active_paper_row else None
+        champ_fallback = False
+        if champ_model is not None:
+            health_reps = await self.evaluate_models_health(user, override_bars=bars_map, now=ts)
+            for hr in health_reps:
+                if hr.model_id == str(champ_model.id):
+                    champ_fallback = bool(hr.fallback_to_rules_only)
+                    break
+
+        eff_purge = max(purge_bars, horizon_bars)
+        clean_name = name.strip()[:120] or "RTH Multi-Symbol Breakout Scorer"
+        evaluated: list[tuple[str, OptionsMlExperiment, Any]] = []
+        cand_summaries: list[ChallengerCandidateSummary] = []
+
+        for algo in cand_algos:
+            trained = train_and_evaluate_options_experiment(
+                x,
+                y,
+                used_feats,
+                algorithm=algo,
+                hyperparameters={},
+                cv_splits=cv_splits,
+                purge_bars=eff_purge,
+            )
+            exp = OptionsMlExperiment(
+                user_id=user.id,
+                name=f"{clean_name} [{algo}]"[:120],
+                task_type=task_type,
+                algorithm=algo,
+                underlyings=syms,
+                features=used_feats,
+                hyperparameters={},
+                cv_splits=cv_splits,
+                purge_bars=eff_purge,
+                status="completed",
+                metrics_in_sample=trained.in_sample_metrics,
+                metrics_out_of_sample=trained.out_of_sample_metrics,
+                notes=MODEL_DISCLAIMER,
+            )
+            self.db.add(exp)
+            await self.db.flush()
+            evaluated.append((algo, exp, trained))
+            cand_summaries.append(
+                ChallengerCandidateSummary(
+                    algorithm=algo,
+                    experiment_id=str(exp.id),
+                    oos_accuracy=round(float(trained.oos_accuracy), 4),
+                    oos_brier=round(float(trained.oos_brier), 4),
+                    validated=bool(trained.validated),
+                )
+            )
+
+        evaluated.sort(
+            key=lambda item: (
+                not bool(item[2].validated),
+                float(item[2].oos_brier),
+                -float(item[2].oos_accuracy),
+            )
+        )
+        win_algo, win_exp, win_trained = evaluated[0]
+
+        existing_v = (
+            await self.db.execute(
+                select(func.coalesce(func.max(OptionsMlModel.version), 0)).where(
+                    OptionsMlModel.user_id == user.id,
+                    OptionsMlModel.name == clean_name,
+                )
+            )
+        ).scalar_one()
+        winner_model = OptionsMlModel(
+            user_id=user.id,
+            experiment_id=win_exp.id,
+            name=clean_name,
+            version=int(existing_v) + 1,
+            task_type=task_type,
+            algorithm=win_algo,
+            features=used_feats,
+            artifact_json=win_trained.artifact_json,
+            oos_accuracy=win_trained.oos_accuracy,
+            oos_brier=win_trained.oos_brier,
+            validated=win_trained.validated,
+            disclaimer=MODEL_DISCLAIMER,
+        )
+        self.db.add(winner_model)
+        await self.db.flush()
+
+        win_brier = float(win_trained.oos_brier)
+        champ_brier = float(champ_model.oos_brier) if champ_model is not None else None
+        promoted = False
+        reason = "auto_deploy_disabled"
+        if not win_trained.validated:
+            reason = "challenger_failed_oos_validation_gate"
+        elif auto_deploy_paper:
+            if champ_model is None:
+                promoted = True
+                reason = "promoted_initial_paper_champion"
+            elif champ_fallback:
+                promoted = True
+                reason = "promoted_drift_self_heal_paper"
+            elif champ_brier is not None and win_brier <= (champ_brier - min_brier_improvement):
+                promoted = True
+                reason = (
+                    f"promoted_oos_brier_improved({win_brier:.4f}"
+                    f"<={champ_brier:.4f}-{min_brier_improvement:.4f})"
+                )
+            else:
+                reason = (
+                    f"retained_incumbent_champion(challenger_brier={win_brier:.4f}"
+                    f">={champ_brier:.4f}-{min_brier_improvement:.4f})"
+                )
+
+        record_audit(
+            self.db,
+            action="options.ml.champion_challenger_retrain",
+            user_id=user.id,
+            entity_type="options_ml_model",
+            entity_id=winner_model.id,
+            ip_address=self.ip,
+            request_id=self.request_id,
+            details={
+                "winner_algorithm": win_algo,
+                "winner_version": winner_model.version,
+                "winner_oos_brier": round(win_brier, 4),
+                "champion_oos_brier": round(champ_brier, 4) if champ_brier is not None else None,
+                "promoted_to_paper": promoted,
+                "promotion_reason": reason,
+            },
+        )
+        await self.db.commit()
+        await self.db.refresh(winner_model)
+
+        if promoted:
+            # Strictly PAPER mode ONLY — LIVE promotion requires explicit manual approval (§10)
+            await self.deploy_model(
+                user,
+                winner_model.id,
+                target_environment=OptionsTradingMode.PAPER,
+                approval_note=f"Auto-promoted to PAPER via Champion/Challenger ({reason})"[:250],
+            )
+
+        cand_summaries.sort(key=lambda c: (not c.validated, c.oos_brier, -c.oos_accuracy))
+        return ChampionChallengerRetrainResult(
+            evaluated_at=ts,
+            task_type=task_type,
+            underlyings=syms,
+            sample_count=len(x),
+            champion_model_id=str(champ_model.id) if champ_model is not None else None,
+            champion_model_name=(
+                f"{champ_model.name} v{champ_model.version}" if champ_model is not None else None
+            ),
+            champion_oos_brier=round(champ_brier, 4) if champ_brier is not None else None,
+            champion_fallback_active=champ_fallback,
+            winner_algorithm=win_algo,
+            winner_model_id=str(winner_model.id),
+            winner_model_name=winner_model.name,
+            winner_model_version=winner_model.version,
+            winner_oos_brier=round(win_brier, 4),
+            winner_oos_accuracy=round(float(winner_model.oos_accuracy), 4),
+            winner_validated=bool(winner_model.validated),
+            promoted_to_paper=promoted,
+            promotion_reason=reason,
+            candidates=cand_summaries,
+        )
 
     async def list_experiments(self, user: User, *, limit: int = 50) -> list[OptionsMlExperiment]:
         return list(

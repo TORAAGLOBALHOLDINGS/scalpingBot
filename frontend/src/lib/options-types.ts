@@ -763,6 +763,35 @@ export interface OptionsMlModelHealth {
   reasons: string[];
 }
 
+export interface OptionsChampionChallengerCandidate {
+  algorithm: string;
+  experiment_id: string;
+  oos_accuracy: number;
+  oos_brier: number;
+  validated: boolean;
+}
+
+export interface OptionsChampionChallengerResult {
+  evaluated_at: string;
+  task_type: string;
+  underlyings: string[];
+  sample_count: number;
+  champion_model_id: string | null;
+  champion_model_name: string | null;
+  champion_oos_brier: number | null;
+  champion_fallback_active: boolean;
+  winner_algorithm: string;
+  winner_model_id: string;
+  winner_model_name: string;
+  winner_model_version: number;
+  winner_oos_brier: number;
+  winner_oos_accuracy: number;
+  winner_validated: boolean;
+  promoted_to_paper: boolean;
+  promotion_reason: string;
+  candidates: OptionsChampionChallengerCandidate[];
+}
+
 export interface OptionsGenAiResponse {
   report_type: string;
   answer: string;
