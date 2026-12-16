@@ -31,6 +31,7 @@ from scalper.db.models import (
     ExchangeAccount,
     PaperSession,
     Strategy,
+    StudioDataset,
     StudioDeployment,
     StudioMonitoringAlertConfig,
     StudioRegisteredModel,
@@ -63,6 +64,32 @@ def _recommended_model_confidence(model: StudioRegisteredModel) -> Decimal | Non
     if isinstance(rec, (int, float)) and 0.10 <= float(rec) <= 0.95:
         return Decimal(str(round(min(0.95, max(0.15, float(rec))), 4)))
     return None
+
+
+async def _resolve_model_candle_interval(
+    db: AsyncSession, model: StudioRegisteredModel
+) -> str | None:
+    """Resolve the model's training candle interval ('1m' or '5m') to prevent train-serve skew."""
+    if model.dataset_id is not None:
+        ds = await db.get(StudioDataset, model.dataset_id)
+        if ds is not None and ds.candle_interval in {"1m", "5m"}:
+            return ds.candle_interval
+    label = (model.dataset_version_label or "").lower()
+    if "_5m_" in label or label.startswith("5m_") or ":5m" in label:
+        return "5m"
+    if "_1m_" in label or label.startswith("1m_") or ":1m" in label:
+        return "1m"
+    return None
+
+
+def _default_monitoring_confidence_floor(model: StudioRegisteredModel) -> Decimal:
+    hp_dict = ((model.training_params or {}).get("hyperparams")) or {}
+    mon_base = hp_dict.get("monitoring_baseline") or {}
+    val_conf_raw = mon_base.get("val_confidence_mean")
+    if isinstance(val_conf_raw, (int, float)) and float(val_conf_raw) > 0:
+        cal_floor = min(0.45, max(0.15, round(float(val_conf_raw) * 0.70, 4)))
+        return Decimal(str(cal_floor))
+    return Decimal("0.20")
 
 
 async def evaluate_predeployment_checks(
@@ -405,10 +432,14 @@ async def create_studio_deployment(
     else:
         min_conf = _recommended_model_confidence(model) or Decimal("0.55")
 
+    model_interval = await _resolve_model_candle_interval(db, model)
+    req_interval = inference_frequency if inference_frequency in {"1m", "5m"} else "1m"
+    eff_interval = model_interval or req_interval
+
     cfg = BotConfig(
         bot_id=bot.id,
         version=1,
-        candle_interval=inference_frequency if inference_frequency in {"1m", "5m"} else "1m",
+        candle_interval=eff_interval,
         capital_per_trade_pct=cap_pct,
         max_position_quote=capital_allocation_quote,
         take_profit_pct=tp_dec,
@@ -422,7 +453,7 @@ async def create_studio_deployment(
         strategy_params={
             "studio_registered_model_id": str(model.id),
             "studio_strategy_id": str(studio_strat.id) if studio_strat else None,
-            "inference_frequency": inference_frequency,
+            "inference_frequency": eff_interval,
         },
     )
     db.add(cfg)
@@ -462,7 +493,7 @@ async def create_studio_deployment(
         symbol=symbol,
         mode=mode,
         status=DeploymentStatus.ACTIVE,
-        inference_frequency=inference_frequency,
+        inference_frequency=eff_interval,
         capital_allocation_quote=capital_allocation_quote,
         risk_parameters={
             "stop_loss_pct": plain(sl_dec),
@@ -482,23 +513,25 @@ async def create_studio_deployment(
                 f"[{_now_iso()}] Pre-deployment validation passed "
                 f"({len(checks)}/{len(checks)} checks)."
             ),
+            *(
+                [
+                    f"[{_now_iso()}] Auto-aligned inference_frequency from "
+                    f"'{inference_frequency}' to '{eff_interval}' matching model training dataset."
+                ]
+                if inference_frequency != eff_interval
+                else []
+            ),
             (
                 f"[{_now_iso()}] Deployed model {model.name} v{model.version} "
-                f"({model.model_type}) to {mode.value.upper()} on {exchange}:{symbol}."
+                f"({model.model_type}) to {mode.value.upper()} on {exchange}:{symbol} "
+                f"({eff_interval})."
             ),
         ],
     )
     db.add(dep)
     await db.flush()
 
-    hp_dict = ((model.training_params or {}).get("hyperparams")) or {}
-    mon_base = hp_dict.get("monitoring_baseline") or {}
-    val_conf_raw = mon_base.get("val_confidence_mean")
-    if isinstance(val_conf_raw, (int, float)) and float(val_conf_raw) > 0:
-        cal_floor = min(0.45, max(0.20, round(float(val_conf_raw) * 0.75, 4)))
-        default_min_conf = Decimal(str(cal_floor))
-    else:
-        default_min_conf = Decimal("0.25")
+    default_min_conf = _default_monitoring_confidence_floor(model)
 
     alert_cfg = StudioMonitoringAlertConfig(
         user_id=user_id,
@@ -688,9 +721,12 @@ async def rollback_studio_deployment(
     outgoing_label = (
         f"{current_model.name}:v{current_model.version}" if current_model else str(outgoing_id)
     )
+    target_interval = await _resolve_model_candle_interval(db, target)
     dep.previous_registered_model_id = outgoing_id
     dep.registered_model_id = target.id
     dep.status = DeploymentStatus.ACTIVE
+    if target_interval is not None:
+        dep.inference_frequency = target_interval
 
     if dep.bot_id:
         bot = await db.get(Bot, dep.bot_id)
@@ -704,11 +740,13 @@ async def rollback_studio_deployment(
                 await db.get(BotConfig, bot.active_config_id) if bot.active_config_id else None
             )
             if prev_cfg is not None:
+                eff_interval = target_interval or prev_cfg.candle_interval
+                dep.inference_frequency = eff_interval
                 target_conf = _recommended_model_confidence(target) or prev_cfg.min_ai_confidence
                 new_cfg = BotConfig(
                     bot_id=bot.id,
                     version=int(max_cfg_v or 1) + 1,
-                    candle_interval=prev_cfg.candle_interval,
+                    candle_interval=eff_interval,
                     capital_per_trade_pct=prev_cfg.capital_per_trade_pct,
                     max_position_quote=prev_cfg.max_position_quote,
                     take_profit_pct=prev_cfg.take_profit_pct,
@@ -722,6 +760,7 @@ async def rollback_studio_deployment(
                     strategy_params={
                         **dict(prev_cfg.strategy_params or {}),
                         "studio_registered_model_id": str(target.id),
+                        "inference_frequency": eff_interval,
                     },
                 )
                 db.add(new_cfg)
@@ -731,6 +770,17 @@ async def rollback_studio_deployment(
                     **dict(dep.risk_parameters or {}),
                     "min_ai_confidence": plain(target_conf),
                 }
+
+    alert_cfg = (
+        await db.execute(
+            select(StudioMonitoringAlertConfig).where(
+                StudioMonitoringAlertConfig.deployment_id == dep.id
+            )
+        )
+    ).scalar_one_or_none()
+    if alert_cfg is not None:
+        alert_cfg.min_confidence_mean = _default_monitoring_confidence_floor(target)
+        alert_cfg.active_breaches = []
 
     dep.logs = [
         *list(dep.logs),

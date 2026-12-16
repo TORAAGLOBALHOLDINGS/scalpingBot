@@ -614,3 +614,32 @@ def test_optimize_validation_probability_threshold_recovers_low_base_rate_alpha(
     )
     assert calibrated_oos["trade_count"] >= 5
     assert Decimal(calibrated_oos["net_pnl_after_costs"]) > Decimal("0")
+
+
+@pytest.mark.asyncio
+async def test_resolve_model_candle_interval_and_monitoring_floor() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from scalper.studio.deployments import (
+        _default_monitoring_confidence_floor,
+        _resolve_model_candle_interval,
+    )
+
+    fake_db = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(candle_interval="5m")))
+    model_with_ds = SimpleNamespace(
+        dataset_id="00000000-0000-0000-0000-000000000001",
+        dataset_version_label="btc_5m_60d_multiregime:v2",
+        training_params={"hyperparams": {"monitoring_baseline": {"val_confidence_mean": 0.24}}},
+    )
+    assert await _resolve_model_candle_interval(fake_db, model_with_ds) == "5m"  # type: ignore[arg-type]
+    assert _default_monitoring_confidence_floor(model_with_ds) == Decimal("0.168")  # type: ignore[arg-type]
+
+    fake_db_none = SimpleNamespace(get=AsyncMock(return_value=None))
+    model_label_only = SimpleNamespace(
+        dataset_id=None,
+        dataset_version_label="sol_5m_60d_multiregime:v1",
+        training_params={},
+    )
+    assert await _resolve_model_candle_interval(fake_db_none, model_label_only) == "5m"  # type: ignore[arg-type]
+    assert _default_monitoring_confidence_floor(model_label_only) == Decimal("0.20")  # type: ignore[arg-type]

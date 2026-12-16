@@ -39,6 +39,7 @@ from scalper.db.models import (
     AIPrediction,
     Bot,
     RiskEvent,
+    StudioDataset,
     StudioDeployment,
     StudioFeatureSet,
     StudioMonitoringAlertConfig,
@@ -149,7 +150,11 @@ async def evaluate_deployment_monitoring(
     builtin_f = [str(x) for x in fs.builtin_features] if fs is not None else f_names
     custom_t = list(fs.custom_transforms) if fs is not None else []
 
-    mon_interval = dep.inference_frequency if dep.inference_frequency in {"1m", "5m"} else "1m"
+    ds = await db.get(StudioDataset, model.dataset_id) if model.dataset_id else None
+    if ds is not None and ds.candle_interval in {"1m", "5m"}:
+        mon_interval = ds.candle_interval
+    else:
+        mon_interval = dep.inference_frequency if dep.inference_frequency in {"1m", "5m"} else "1m"
     # Sample a full 24h diurnal window (+ 40-bar warmup) so cyclical features (hour_sin/cos)
     # do not trigger false-positive short-window PSI spikes.
     mon_limit = 328 if mon_interval == "5m" else 1480
