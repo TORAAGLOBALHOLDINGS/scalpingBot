@@ -426,3 +426,74 @@ export interface StrategyComparisonReport {
   best_variant_by_net_after_costs: string;
   variants: StrategyComparisonVariant[];
 }
+
+export interface ScheduledSweepSummary {
+  evaluated_agents: number;
+  decisions_created: number;
+  reviews_created: number;
+  skipped_deduplicated_or_cooldown: number;
+  skipped_missing_data_or_credentials: number;
+  errors: number;
+  events: Array<Record<string, unknown>>;
+}
+
+export interface AICommandOverviewResponse {
+  as_of: string;
+  active_operating_mode: AgentOperatingMode;
+  server_gates: {
+    scalping_live_enabled: boolean;
+    options_live_enabled: boolean;
+    ai_agent_scheduler_enabled: boolean;
+  };
+  kill_switches: {
+    scalping_trading_blocked: boolean;
+    options_trading_blocked: boolean;
+  };
+  ai_providers: {
+    configured: Array<{
+      provider: string;
+      status: string;
+      selected_model: string | null;
+      key_hint: string;
+    }>;
+    spend_today_usd: string;
+    daily_budget_usd: string;
+    daily_budget_utilization_pct: string;
+    spend_month_usd: string;
+    monthly_budget_usd: string;
+  };
+  connected_brokers: Array<{
+    domain: string;
+    venue: string;
+    environment: string;
+    status: string;
+  }>;
+  agents_summary: {
+    total: number;
+    enabled: number;
+    by_mode: {
+      analysis_only: number;
+      paper: number;
+      live: number;
+    };
+  };
+  gold_snapshot: {
+    data_available: boolean;
+    spot_price: string | null;
+    spread_bps: string | null;
+    session: string;
+    market_regime: string;
+  };
+  options_watchlist: string[];
+  portfolio_and_activity: {
+    open_spot_positions: number;
+    open_options_positions: number;
+    pending_approvals: number;
+    daily_realized_pnl_usd: string;
+    max_daily_loss_limit_usd: string;
+    daily_risk_utilization_pct: string;
+    total_journaled_trades: number;
+    win_rate: string;
+  };
+  latest_decisions: AITradeDecision[];
+}

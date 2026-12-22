@@ -1,6 +1,20 @@
-# Release Changelog (`v0.1.0` – `v0.7.8`)
+# Release Changelog (`v0.1.0` – `v0.8.0`)
 
 All notable architectural milestones, risk-engine enhancements, brokerage integrations, and MLOps upgrades across the Scalper platform.
+
+---
+
+## `v0.8.0` — Modular AI Trading Agents, Spot Gold (`XAU/USD`) + MT5 Bridge, Encrypted OpenAI/Gemini Vault & Cross-Domain Trade Journal *(2026-12-22)*
+- **Encrypted Multi-Provider LLM Vault & Spend Governance (`scalper.ai_providers`, Migration `0019`)**:
+  - Added per-user `KeyRing` (`AES-256-GCM`) encrypted credential lifecycle for **OpenAI** and **Google Gemini** (`ai_provider_credentials`, `ai_provider_settings`, `ai_usage_records`) with GDPR crypto-shredding, dynamic `/models` discovery, strict Pydantic structured JSON output schemas, RPM limits, daily/monthly USD spend caps, explicit opt-in fallback, and Prometheus token/cost/latency metrics (`scalper_ai_provider_*` + `AIProviderHighFailureRate`).
+- **Spot Gold (`XAU/USD`), Smart Money Concepts & SSRF-Hardened MT5 HTTPS Bridge (`Migration 0020`)**:
+  - Registered `mt5:XAU/USD` (`24/5` schedule), extended candle intervals to `1m/3m/5m/15m/30m/1h/4h/1d`, added `ADX(14)`, `Stochastic(%K/%D)`, full Bollinger Bands, MACD trio, programmatic Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, supply/demand zones, 10-state market regime), 8-setup `gold_intraday` strategy, and `scalper.exchanges.mt5` HTTPS Bridge adapter.
+- **Versioned 5-Agent Orchestrator, Candle-Close Scheduler & 3-Mode Trade Approval Gateway (`scalper.agents`)**:
+  - Implemented `gold_day_trading`, `options_trading`, `market_intelligence`, `strategy_evaluation`, and `trade_review` agents, candle-deduplicated scheduled sweeps (`scalper.agents.scheduler`), independent deterministic `AgentTradeRiskValidator`, and 3-Mode `TradeApprovalGateway` (`analysis_only`, `paper`, `live`) with pre-execution quote & risk revalidation.
+  - Bridged `OptionsTradingAgent` to the isolated `scalper.options` `ContractSelector` 6-factor whitelist and 13-check `OptionsRiskEngine` (enforcing zero-LLM-cost `NO_TRADE` when `$100` small-account rules yield zero eligible contracts).
+- **Automatic Cross-Domain Trade Journal (`Migration 0021`), Advisory `TradeReviewAgent` & Net-of-AI-Cost Strategy Comparison**:
+  - Added `TradeJournalService` synchronizing closed Spot, Gold, and Options trades with stored-data-only MFE/MAE excursions, entry slippage (bps), trader notes, and read-only advisory `TradeReviewAgent` critiques.
+  - Added `AIStrategyComparisonService` comparing Without-AI vs. Causal AI Regime Gate vs. OpenAI/Gemini Agent variants net of trading fees and metered AI API spend (with prominent Historical LLM Pretraining Look-Ahead Disclosure), plus `/dashboard/ai-overview`, `/dashboard/gold`, `/dashboard/agents`, `/dashboard/journal`, `/dashboard/ai-providers`, and `/dashboard/options/ai-agent`.
 
 ---
 

@@ -20,6 +20,7 @@ import {
   Sun,
 } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
+import { AICommandOverviewPanel } from "@/components/studio/ai-command-overview-panel";
 import { AIProviderSettingsPanel } from "@/components/studio/ai-provider-settings-panel";
 import { DataFeaturesPanel } from "@/components/studio/data-features-panel";
 import {
@@ -56,6 +57,7 @@ const STUDIO_NAV: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: "overview", label: "Overview", icon: LayoutGrid },
+  { id: "ai-overview", label: "AI Command Center", icon: Activity },
   { id: "gold-trading", label: "Gold Trading", icon: Coins },
   { id: "ai-agents", label: "AI Agents", icon: Bot },
   { id: "trade-journal", label: "Trade Journal & Reviews", icon: BookOpen },
@@ -435,6 +437,7 @@ export default function AITradingStudioPage() {
       )}
 
       {/* GOLD TRADING & AI AGENTS / APPROVAL GATEWAY */}
+      {activeTab === "ai-overview" && <AICommandOverviewPanel isLight={isLight} />}
       {activeTab === "gold-trading" && <GoldTradingPanel isLight={isLight} />}
       {activeTab === "ai-agents" && <AIAgentsApprovalPanel isLight={isLight} />}
       {activeTab === "trade-journal" && <TradeJournalAndReviewPanel isLight={isLight} />}

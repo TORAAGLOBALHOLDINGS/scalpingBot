@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.orm.attributes import flag_modified
 
 from scalper.agents.approval_gateway import ApprovalGatewayError, TradeApprovalGateway
@@ -33,6 +33,7 @@ from scalper.agents.orchestrator import (
     AgentThrottledError,
 )
 from scalper.agents.risk_validator import AgentRiskAssessment, GoldAgentRiskProfile
+from scalper.agents.scheduler import run_user_scheduled_agents_sweep
 from scalper.ai_providers.base import (
     AIProviderAuthError,
     AIProviderBudgetExceededError,
@@ -55,24 +56,34 @@ from scalper.api.errors import ApiError
 from scalper.api.schemas.common import DecimalStr
 from scalper.core import ratelimit as rl
 from scalper.core.audit import record_audit
-from scalper.db.models import Bot, ExchangeAccount, Position, Trade
+from scalper.db.models import Bot, ExchangeAccount, KillSwitch, Position, Trade
 from scalper.db.models.ai_agents import (
     AIAgent,
     AIAgentRun,
+    AIProviderCredential,
+    AIProviderSetting,
     AITradeDecision,
     AITradeReview,
+    AIUsageRecord,
     TradeJournalEntry,
 )
 from scalper.db.models.identity import User
-from scalper.domain.enums import ExchangeAccountStatus, PositionStatus
+from scalper.domain.enums import ExchangeAccountStatus, KillSwitchScope, PositionStatus
 from scalper.indicators.market_structure import (
     SUPPORTED_GOLD_TIMEFRAMES,
     classify_gold_session,
 )
 from scalper.options.api.router import get_options_broker_factory
 from scalper.options.brokers.base import BrokerAdapterFactory
-from scalper.options.domain.enums import OptionRight
+from scalper.options.domain.enums import OptionRight, OptionsPositionStatus
 from scalper.options.oms.order_manager import OptionsOrderManager, derive_preview_secret
+from scalper.options.persistence.models import (
+    OptionsBrokerageAccount,
+    OptionsKillSwitch,
+    OptionsPosition,
+    OptionsTrade,
+    OptionsWatchlistItem,
+)
 from scalper.options.services.brokerage import OptionsBrokerageService
 from scalper.options.services.config import OptionsConfigService
 from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
@@ -1512,4 +1523,310 @@ async def compare_ai_strategies(
         "historical_llm_lookahead_disclosure": report.historical_llm_lookahead_disclosure,
         "best_variant_by_net_after_costs": report.best_variant_by_net_after_costs,
         "variants": [v.to_json() for v in report.variants],
+    }
+
+
+@router.post("/api/ai/agents/sweep")
+async def trigger_scheduled_agents_sweep(
+    user: VerifiedUser,
+    db: DbSession,
+    orch: OrchestratorDep,
+    opt_svcs: OptionsSvcsDep,
+    limiter: Limiter,
+) -> dict[str, Any]:
+    """Run one candle-deduplicated scheduled sweep across the user's enabled AI agents."""
+    await enforce_limit(limiter, rl.AI_AGENT_ANALYZE_USER, str(user.id))
+    orch.options_context_provider = opt_svcs.bridge().build
+    summary = await run_user_scheduled_agents_sweep(db, orch, user)
+    await db.commit()
+    return summary.to_json()
+
+
+@router.get("/api/ai/overview")
+async def get_ai_trading_command_overview(
+    user: CurrentUser,
+    db: DbSession,
+    orch: OrchestratorDep,
+    gateway: GatewayDep,
+    settings: SettingsDep,
+) -> dict[str, Any]:
+    """Unified Section 13.1 AI Trading Studio Command Overview across Gold, Spot, Options & AI."""
+    now = datetime.now(UTC)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    month_start = day_start.replace(day=1)
+
+    agents = await orch.list_agents(user)
+    by_mode = {"analysis_only": 0, "paper": 0, "live": 0}
+    for ag in agents:
+        if ag.operating_mode in by_mode:
+            by_mode[ag.operating_mode] += 1
+
+    ai_creds = list(
+        (
+            await db.execute(
+                select(AIProviderCredential).where(
+                    AIProviderCredential.user_id == user.id,
+                    AIProviderCredential.revoked_at.is_(None),
+                )
+            )
+        ).scalars()
+    )
+    ai_setting = (
+        await db.execute(select(AIProviderSetting).where(AIProviderSetting.user_id == user.id))
+    ).scalar_one_or_none()
+    daily_budget = ai_setting.daily_budget_usd if ai_setting is not None else Decimal("5.00")
+    monthly_budget = ai_setting.monthly_budget_usd if ai_setting is not None else Decimal("50.00")
+    spend_today = Decimal(
+        str(
+            (
+                await db.execute(
+                    select(
+                        func.coalesce(func.sum(AIUsageRecord.estimated_cost_usd), Decimal(0))
+                    ).where(
+                        AIUsageRecord.user_id == user.id,
+                        AIUsageRecord.created_at >= day_start,
+                    )
+                )
+            ).scalar_one()
+        )
+    )
+    spend_month = Decimal(
+        str(
+            (
+                await db.execute(
+                    select(
+                        func.coalesce(func.sum(AIUsageRecord.estimated_cost_usd), Decimal(0))
+                    ).where(
+                        AIUsageRecord.user_id == user.id,
+                        AIUsageRecord.created_at >= month_start,
+                    )
+                )
+            ).scalar_one()
+        )
+    )
+    ai_budget_util_pct = (
+        (spend_today / daily_budget * Decimal(100)).quantize(Decimal("0.01"))
+        if daily_budget > Decimal(0)
+        else Decimal(0)
+    )
+
+    exch_accts = list(
+        (
+            await db.execute(select(ExchangeAccount).where(ExchangeAccount.user_id == user.id))
+        ).scalars()
+    )
+    opt_accts = list(
+        (
+            await db.execute(
+                select(OptionsBrokerageAccount).where(OptionsBrokerageAccount.user_id == user.id)
+            )
+        ).scalars()
+    )
+    connected_brokers = [
+        {
+            "domain": "gold" if ea.exchange == "mt5" else "scalping",
+            "venue": ea.exchange,
+            "environment": ea.environment.value,
+            "status": ea.status.value,
+        }
+        for ea in exch_accts
+    ] + [
+        {
+            "domain": "options",
+            "venue": oa.broker,
+            "environment": oa.environment.value,
+            "status": oa.status.value,
+        }
+        for oa in opt_accts
+    ]
+
+    scalp_ks = (
+        (
+            await db.execute(
+                select(KillSwitch).where(
+                    KillSwitch.cleared_at.is_(None),
+                    or_(
+                        KillSwitch.scope == KillSwitchScope.GLOBAL,
+                        (KillSwitch.scope == KillSwitchScope.USER)
+                        & (KillSwitch.scope_id == user.id),
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+    opt_ks = (
+        (
+            await db.execute(
+                select(OptionsKillSwitch).where(
+                    OptionsKillSwitch.user_id == user.id,
+                    OptionsKillSwitch.cleared_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+    open_spot_cnt = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(Position)
+                .join(Bot, Bot.id == Position.bot_id)
+                .where(Bot.user_id == user.id, Position.status != PositionStatus.CLOSED)
+            )
+        ).scalar_one()
+    )
+    open_opt_cnt = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(OptionsPosition)
+                .where(
+                    OptionsPosition.user_id == user.id,
+                    OptionsPosition.status == OptionsPositionStatus.OPEN,
+                )
+            )
+        ).scalar_one()
+    )
+
+    spot_pnl_today = Decimal(
+        str(
+            (
+                await db.execute(
+                    select(func.coalesce(func.sum(Trade.net_pnl), Decimal(0)))
+                    .join(Bot, Bot.id == Trade.bot_id)
+                    .where(Bot.user_id == user.id, Trade.exit_time >= day_start)
+                )
+            ).scalar_one()
+        )
+    )
+    opt_pnl_today = Decimal(
+        str(
+            (
+                await db.execute(
+                    select(func.coalesce(func.sum(OptionsTrade.net_pnl), Decimal(0))).where(
+                        OptionsTrade.user_id == user.id,
+                        OptionsTrade.closed_at >= day_start,
+                    )
+                )
+            ).scalar_one()
+        )
+    )
+    daily_pnl = (spot_pnl_today + opt_pnl_today).quantize(Decimal("0.01"))
+
+    profile = orch.risk_validator.build_effective_profile(user, {})
+    daily_loss_used = max(Decimal(0), -daily_pnl)
+    risk_util_pct = (
+        (daily_loss_used / profile.max_daily_loss_usd * Decimal(100)).quantize(Decimal("0.01"))
+        if profile.max_daily_loss_usd > Decimal(0)
+        else Decimal(0)
+    )
+
+    journal_svc = TradeJournalService(db)
+    perf = await journal_svc.compute_agent_performance(user)
+    await db.commit()
+    total_wins = perf.non_ai_baseline.wins + sum(a.wins for a in perf.agents)
+    overall_win_rate = (
+        (Decimal(total_wins) / Decimal(perf.total_journaled_trades)).quantize(Decimal("0.0001"))
+        if perf.total_journaled_trades > 0
+        else Decimal(0)
+    )
+
+    watchlist_rows = list(
+        (
+            await db.execute(
+                select(OptionsWatchlistItem.symbol)
+                .where(OptionsWatchlistItem.user_id == user.id)
+                .order_by(OptionsWatchlistItem.sort_order.asc())
+            )
+        ).scalars()
+    )
+    watchlist = (
+        [str(s) for s in watchlist_rows] if watchlist_rows else ["SPY", "QQQ", "IWM", "GLD", "SLV"]
+    )
+
+    gold_snap: dict[str, Any]
+    try:
+        g_ctx = await MarketContextBuilder(db).build_market_context(
+            symbol="XAU/USD", timeframe="5m", now=now
+        )
+        gold_snap = {
+            "data_available": True,
+            "spot_price": str(g_ctx.spot_price),
+            "spread_bps": str(g_ctx.spread_bps),
+            "session": g_ctx.session,
+            "market_regime": str(g_ctx.market_structure.get("market_regime") or "unknown"),
+        }
+    except MarketDataUnavailableError:
+        gold_snap = {
+            "data_available": False,
+            "spot_price": None,
+            "spread_bps": None,
+            "session": classify_gold_session(now),
+            "market_regime": "awaiting_market_data",
+        }
+
+    recent_decisions = await gateway.list_decisions(user, limit=8)
+    pending_cnt = sum(
+        1
+        for d in recent_decisions
+        if d.approval_status == "pending" and not _decision_out(d, now=now).is_expired
+    )
+
+    active_mode = (
+        "live"
+        if by_mode["live"] > 0 and settings.live_trading_enabled
+        else ("paper" if by_mode["paper"] > 0 else "analysis_only")
+    )
+
+    return {
+        "as_of": now.isoformat(),
+        "active_operating_mode": active_mode,
+        "server_gates": {
+            "scalping_live_enabled": settings.live_trading_enabled,
+            "options_live_enabled": settings.options_live_trading_enabled,
+            "ai_agent_scheduler_enabled": settings.ai_agent_scheduler_enabled,
+        },
+        "kill_switches": {
+            "scalping_trading_blocked": scalp_ks is not None,
+            "options_trading_blocked": opt_ks is not None,
+        },
+        "ai_providers": {
+            "configured": [
+                {
+                    "provider": c.provider,
+                    "status": c.status,
+                    "selected_model": c.selected_model,
+                    "key_hint": c.key_hint,
+                }
+                for c in ai_creds
+            ],
+            "spend_today_usd": str(spend_today.quantize(Decimal("0.0001"))),
+            "daily_budget_usd": str(daily_budget.quantize(Decimal("0.01"))),
+            "daily_budget_utilization_pct": str(ai_budget_util_pct),
+            "spend_month_usd": str(spend_month.quantize(Decimal("0.0001"))),
+            "monthly_budget_usd": str(monthly_budget.quantize(Decimal("0.01"))),
+        },
+        "connected_brokers": connected_brokers,
+        "agents_summary": {
+            "total": len(agents),
+            "enabled": sum(1 for a in agents if a.enabled),
+            "by_mode": by_mode,
+        },
+        "gold_snapshot": gold_snap,
+        "options_watchlist": watchlist,
+        "portfolio_and_activity": {
+            "open_spot_positions": open_spot_cnt,
+            "open_options_positions": open_opt_cnt,
+            "pending_approvals": pending_cnt,
+            "daily_realized_pnl_usd": str(daily_pnl),
+            "max_daily_loss_limit_usd": str(profile.max_daily_loss_usd.quantize(Decimal("0.01"))),
+            "daily_risk_utilization_pct": str(risk_util_pct),
+            "total_journaled_trades": perf.total_journaled_trades,
+            "win_rate": str(overall_win_rate),
+        },
+        "latest_decisions": [_decision_out(d, now=now) for d in recent_decisions],
     }

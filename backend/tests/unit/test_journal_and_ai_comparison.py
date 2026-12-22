@@ -227,3 +227,25 @@ def test_grafana_dashboard_and_prometheus_ai_provider_alerts_valid() -> None:
     assert "AIProviderHighFailureRate" in alert_names
     assert "ScalperEngineDown" in alert_names
     assert "OptionsEngineDown" in alert_names
+
+
+def test_scheduler_settings_defaults_and_env_templates_contain_no_secrets() -> None:
+    from scalper.agents.scheduler import ScheduledSweepSummary
+    from scalper.core.config import Settings
+
+    s = Settings()
+    assert s.ai_agent_scheduler_enabled is False
+    assert s.live_trading_enabled is False
+    assert s.options_live_trading_enabled is False
+    assert s.ai_agent_sweep_interval_s == 60.0
+    assert s.ai_agent_max_concurrency == 2
+
+    summary = ScheduledSweepSummary(evaluated_agents=1, decisions_created=1)
+    assert summary.to_json()["evaluated_agents"] == 1
+
+    prod_tpl = (REPO_ROOT / "env" / "production.env.example").read_text(encoding="utf-8")
+    assert "SCALPER_LIVE_TRADING_ENABLED=false" in prod_tpl
+    assert "SCALPER_OPTIONS_LIVE_TRADING_ENABLED=false" in prod_tpl
+    assert "SCALPER_AI_AGENT_SCHEDULER_ENABLED=false" in prod_tpl
+    assert "sk-" not in prod_tpl
+    assert "AIza" not in prod_tpl

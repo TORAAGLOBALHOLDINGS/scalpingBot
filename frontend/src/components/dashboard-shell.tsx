@@ -52,6 +52,7 @@ export const NAV_SECTIONS: NavSection[] = [
     id: "research",
     title: "AI/ML Research Lab",
     items: [
+      { href: "/dashboard/ai-overview", label: "AI Command Center", icon: Activity },
       { href: "/dashboard/studio", label: "AI Trading Studio", icon: Sparkles },
       { href: "/dashboard/agents", label: "AI Agents & Approvals", icon: BotIcon },
       { href: "/dashboard/journal", label: "Trade Journal & Reviews", icon: History },
