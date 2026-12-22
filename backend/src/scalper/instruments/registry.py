@@ -202,6 +202,44 @@ def _builtin_phase2_equity_instruments() -> tuple[Instrument, ...]:
     )
 
 
+def _builtin_phase3_gold_instruments() -> tuple[Instrument, ...]:
+    """Phase 3 Spot Gold (``XAU/USD``) on MT5 Bridge (24/5 FX/metals schedule)."""
+    gold_margin = MarginSpec(
+        initial_margin_rate=Decimal("0.05"),
+        maintenance_margin_rate=Decimal("0.025"),
+        max_leverage=Decimal("20.0"),
+    )
+    return (
+        Instrument(
+            instrument_id="mt5:XAU/USD",
+            symbol="XAU/USD",
+            exchange_symbol="XAUUSD",
+            display_name="Spot Gold / US Dollar (Troy Ounce)",
+            asset_class=AssetClass.COMMODITY,
+            instrument_type=InstrumentType.COMMODITY_SPOT,
+            exchange="mt5",
+            base_currency="XAU",
+            quote_currency="USD",
+            contract_multiplier=Decimal("1"),
+            min_order_size=Decimal("0.01"),
+            max_order_size=Decimal("1000"),
+            min_notional=Decimal("10"),
+            max_notional=Decimal("10000000"),
+            quantity_precision=2,
+            price_precision=2,
+            tick_size=Decimal("0.01"),
+            lot_size=Decimal("0.01"),
+            trading_hours=TradingHoursSpec.forex_24_5(),
+            supported_order_types=SPOT_ORDER_TYPES,
+            trading_status=InstrumentTradingStatus.ONLINE,
+            margin_requirement=gold_margin,
+            allow_overnight_exposure=False,
+            live_trading_approved=False,
+            rollout_phase=3,
+        ),
+    )
+
+
 class InstrumentRegistry:
     """Centralized registry of tradable instruments across exchanges and brokers."""
 
@@ -418,7 +456,11 @@ def get_instrument_registry() -> InstrumentRegistry:
         with _REG_INIT_LOCK:
             if _DEFAULT_REGISTRY is None:
                 reg = InstrumentRegistry(
-                    (*_builtin_phase1_instruments(), *_builtin_phase2_equity_instruments())
+                    (
+                        *_builtin_phase1_instruments(),
+                        *_builtin_phase2_equity_instruments(),
+                        *_builtin_phase3_gold_instruments(),
+                    )
                 )
                 from scalper.core.config import get_settings
 

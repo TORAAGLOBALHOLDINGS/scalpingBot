@@ -436,13 +436,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_ai_trade_reviews_user_created", table_name="ai_trade_reviews")
     op.drop_table("ai_trade_reviews")
-    op.drop_index(
-        "ix_ai_trade_decisions_user_status_created", table_name="ai_trade_decisions"
-    )
+    op.drop_index("ix_ai_trade_decisions_user_status_created", table_name="ai_trade_decisions")
     op.drop_table("ai_trade_decisions")
-    op.drop_index(
-        "ix_ai_usage_records_user_provider_created", table_name="ai_usage_records"
-    )
+    op.drop_index("ix_ai_usage_records_user_provider_created", table_name="ai_usage_records")
     op.drop_index("ix_ai_usage_records_user_created", table_name="ai_usage_records")
     op.drop_table("ai_usage_records")
     op.drop_index("ix_ai_agent_runs_user_created", table_name="ai_agent_runs")

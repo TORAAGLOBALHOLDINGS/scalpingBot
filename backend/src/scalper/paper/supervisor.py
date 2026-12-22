@@ -30,6 +30,9 @@ from scalper.exchanges.coinbase.adapter import CoinbaseAccountAdapter, to_exchan
 from scalper.exchanges.coinbase.auth import load_signer
 from scalper.exchanges.coinbase.execution import CoinbaseExecutionAdapter, OrderPreviewer
 from scalper.exchanges.coinbase.ws_user import CoinbaseUserStream
+from scalper.exchanges.mt5.adapter import Mt5AccountAdapter
+from scalper.exchanges.mt5.client import load_mt5_credentials
+from scalper.exchanges.mt5.execution import Mt5ExecutionAdapter
 from scalper.exchanges.rules import default_product_rules
 from scalper.execution.live_runner import LiveBotRunner
 from scalper.execution.order_manager import OrderResult
@@ -383,6 +386,86 @@ class BotSupervisor:
             )
             await l_runner.recover(db, warmup_candles=warmup)
             managed = _ManagedBot(runner=l_runner, closers=[alpaca_exec, alpaca_acct])
+            managed.tasks.extend(
+                [
+                    asyncio.create_task(
+                        self._bot_event_worker(bot.id, managed),
+                        name=f"bot-loop-{bot.id}",
+                    ),
+                    asyncio.create_task(
+                        self._periodic_reconcile(l_runner, managed.bot_lock),
+                        name=f"reconcile-{bot.id}",
+                    ),
+                ]
+            )
+            return managed
+
+        if acct.exchange == "mt5":
+            mt5_creds = load_mt5_credentials(api_key, api_secret)
+            del api_key, api_secret
+            if bot.mode is TradingMode.SANDBOX:
+                mt5_preview: OrderPreviewer = Mt5ExecutionAdapter(
+                    acct.environment, mt5_creds, self.rules, live_trading_enabled=False
+                )
+                s_runner = PaperBotRunner(
+                    bot_id=bot.id,
+                    user_id=bot.user_id,
+                    symbol=self.symbol,
+                    rules=self.rules,
+                    book=self.book,
+                    health=self.health,
+                    mode=TradingMode.SANDBOX,
+                    exchange_account_id=acct.id,
+                    previewer=mt5_preview,
+                    fees=fees,
+                )
+                await s_runner.recover(db, warmup_candles=warmup)
+                managed = _ManagedBot(runner=s_runner, closers=[mt5_preview])
+                managed.tasks.extend(
+                    [
+                        asyncio.create_task(
+                            self._bot_event_worker(bot.id, managed),
+                            name=f"bot-loop-{bot.id}",
+                        ),
+                        asyncio.create_task(
+                            self._periodic_reconcile(s_runner, managed.bot_lock),
+                            name=f"reconcile-{bot.id}",
+                        ),
+                    ]
+                )
+                return managed
+
+            if not live_enabled or bot.live_confirmed_at is None:
+                log.error(
+                    "live_bot_blocked_by_engine_gate",
+                    bot_id=str(bot.id),
+                    live_enabled=live_enabled,
+                    confirmed=bot.live_confirmed_at is not None,
+                )
+                bot.status = BotStatus.HALTED
+                bot.status_reason = "blocked by engine live-trading safety gate"
+                await db.commit()
+                return None
+
+            mt5_exec: ExecutionAdapter = Mt5ExecutionAdapter(
+                acct.environment, mt5_creds, self.rules, live_trading_enabled=True
+            )
+            mt5_acct: AccountAdapter = Mt5AccountAdapter(acct.environment, mt5_creds)
+            l_runner = LiveBotRunner(
+                bot_id=bot.id,
+                user_id=bot.user_id,
+                exchange_account_id=acct.id,
+                symbol=self.symbol,
+                rules=self.rules,
+                book=self.book,
+                health=self.health,
+                execution_adapter=mt5_exec,
+                account_adapter=mt5_acct,
+                fees=fees,
+                live_trading_enabled=True,
+            )
+            await l_runner.recover(db, warmup_candles=warmup)
+            managed = _ManagedBot(runner=l_runner, closers=[mt5_exec, mt5_acct])
             managed.tasks.extend(
                 [
                     asyncio.create_task(

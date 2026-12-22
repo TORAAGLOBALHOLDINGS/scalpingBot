@@ -6,10 +6,12 @@ from scalper.domain.enums import ExchangeEnvironment
 from scalper.exchanges.alpaca.spec import ALPACA
 from scalper.exchanges.base import AccountAdapter, ExchangeSpec
 from scalper.exchanges.coinbase.spec import COINBASE
+from scalper.exchanges.mt5.spec import MT5
 
 _REGISTRY: dict[str, ExchangeSpec] = {
     COINBASE.id: COINBASE,
     ALPACA.id: ALPACA,
+    MT5.id: MT5,
 }
 
 

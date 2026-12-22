@@ -170,3 +170,160 @@ def realized_volatility(closes: Sequence[float], window: int) -> Series:
             m = sum(w) / window
             out[i] = math.sqrt(sum((r - m) ** 2 for r in w) / (window - 1))
     return out
+
+
+def bollinger_bands(
+    closes: Sequence[float],
+    period: int = 20,
+    num_std: float = 2.0,
+) -> tuple[Series, Series, Series, Series, Series]:
+    """Return ``(upper, middle, lower, bandwidth_pct, pct_b)`` over ``period`` bars."""
+    _check_period(period)
+    n = len(closes)
+    upper: Series = [None] * n
+    middle = sma(closes, period)
+    lower: Series = [None] * n
+    bw_pct: Series = [None] * n
+    pct_b: Series = [None] * n
+    for i in range(period - 1, n):
+        mid = middle[i]
+        if mid is None:
+            continue
+        window = closes[i - period + 1 : i + 1]
+        variance = sum((x - mid) ** 2 for x in window) / period
+        sd = math.sqrt(variance)
+        up = mid + num_std * sd
+        lo = mid - num_std * sd
+        upper[i] = up
+        lower[i] = lo
+        if mid > 1e-12:
+            bw_pct[i] = ((up - lo) / mid) * 100.0
+        band_span = up - lo
+        pct_b[i] = (closes[i] - lo) / band_span if band_span > 1e-12 else 0.5
+    return upper, middle, lower, bw_pct, pct_b
+
+
+def macd(
+    closes: Sequence[float],
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9,
+) -> tuple[Series, Series, Series]:
+    """Return ``(macd_line, signal_line, histogram)``."""
+    _check_period(fast)
+    _check_period(slow)
+    _check_period(signal)
+    n = len(closes)
+    fast_ema = ema(closes, fast)
+    slow_ema = ema(closes, slow)
+    macd_line: Series = [None] * n
+    defined_indices: list[int] = []
+    defined_vals: list[float] = []
+    for i in range(n):
+        f_val, s_val = fast_ema[i], slow_ema[i]
+        if f_val is not None and s_val is not None:
+            val = f_val - s_val
+            macd_line[i] = val
+            defined_indices.append(i)
+            defined_vals.append(val)
+
+    sig_line: Series = [None] * n
+    hist: Series = [None] * n
+    if len(defined_vals) >= signal:
+        sig_sub = ema(defined_vals, signal)
+        for idx, s_sub in zip(defined_indices, sig_sub, strict=True):
+            m_val = macd_line[idx]
+            if s_sub is not None and m_val is not None:
+                sig_line[idx] = s_sub
+                hist[idx] = m_val - s_sub
+    return macd_line, sig_line, hist
+
+
+def adx(
+    high: Sequence[float],
+    low: Sequence[float],
+    close: Sequence[float],
+    period: int = 14,
+) -> tuple[Series, Series, Series]:
+    """Wilder ``(adx, plus_di, minus_di)``."""
+    _check_period(period)
+    n = len(close)
+    if not (len(high) == len(low) == n):
+        raise ValueError("high/low/close must have equal length")
+    adx_out: Series = [None] * n
+    pdi_out: Series = [None] * n
+    mdi_out: Series = [None] * n
+    if n <= period * 2:
+        return adx_out, pdi_out, mdi_out
+
+    tr_list: list[float] = [0.0] * n
+    pdm_list: list[float] = [0.0] * n
+    mdm_list: list[float] = [0.0] * n
+    for i in range(1, n):
+        up_move = high[i] - high[i - 1]
+        down_move = low[i - 1] - low[i]
+        pdm_list[i] = up_move if (up_move > down_move and up_move > 0.0) else 0.0
+        mdm_list[i] = down_move if (down_move > up_move and down_move > 0.0) else 0.0
+        pc = close[i - 1]
+        tr_list[i] = max(high[i] - low[i], abs(high[i] - pc), abs(low[i] - pc))
+
+    sm_tr = sum(tr_list[1 : period + 1])
+    sm_pdm = sum(pdm_list[1 : period + 1])
+    sm_mdm = sum(mdm_list[1 : period + 1])
+
+    dx_vals: list[tuple[int, float]] = []
+    for i in range(period, n):
+        if i > period:
+            sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
+            sm_pdm = sm_pdm - (sm_pdm / period) + pdm_list[i]
+            sm_mdm = sm_mdm - (sm_mdm / period) + mdm_list[i]
+        pdi = (100.0 * sm_pdm / sm_tr) if sm_tr > 1e-12 else 0.0
+        mdi = (100.0 * sm_mdm / sm_tr) if sm_tr > 1e-12 else 0.0
+        pdi_out[i] = pdi
+        mdi_out[i] = mdi
+        denom = pdi + mdi
+        dx = (100.0 * abs(pdi - mdi) / denom) if denom > 1e-12 else 0.0
+        dx_vals.append((i, dx))
+
+    if len(dx_vals) >= period:
+        adx_val = sum(d for _, d in dx_vals[:period]) / period
+        first_idx = dx_vals[period - 1][0]
+        adx_out[first_idx] = adx_val
+        for bar_idx, dx in dx_vals[period:]:
+            adx_val = (adx_val * (period - 1) + dx) / period
+            adx_out[bar_idx] = adx_val
+
+    return adx_out, pdi_out, mdi_out
+
+
+def stochastic(
+    high: Sequence[float],
+    low: Sequence[float],
+    close: Sequence[float],
+    k_period: int = 14,
+    d_period: int = 3,
+) -> tuple[Series, Series]:
+    """Stochastic oscillator ``(pct_k, pct_d)`` in ``[0, 100]``."""
+    _check_period(k_period)
+    _check_period(d_period)
+    n = len(close)
+    if not (len(high) == len(low) == n):
+        raise ValueError("high/low/close must have equal length")
+    pct_k: Series = [None] * n
+    pct_d: Series = [None] * n
+    k_defined_idx: list[int] = []
+    k_defined_vals: list[float] = []
+    for i in range(k_period - 1, n):
+        hh = max(high[i - k_period + 1 : i + 1])
+        ll = min(low[i - k_period + 1 : i + 1])
+        span = hh - ll
+        k_val = ((close[i] - ll) / span) * 100.0 if span > 1e-12 else 50.0
+        pct_k[i] = k_val
+        k_defined_idx.append(i)
+        k_defined_vals.append(k_val)
+
+    if len(k_defined_vals) >= d_period:
+        d_sub = sma(k_defined_vals, d_period)
+        for idx, dv in zip(k_defined_idx, d_sub, strict=True):
+            pct_d[idx] = dv
+    return pct_k, pct_d

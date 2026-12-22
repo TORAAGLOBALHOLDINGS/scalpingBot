@@ -55,6 +55,8 @@ from scalper.exchanges.base import (
 )
 from scalper.exchanges.coinbase.auth import load_signer
 from scalper.exchanges.coinbase.execution import CoinbaseExecutionAdapter
+from scalper.exchanges.mt5.client import load_mt5_credentials
+from scalper.exchanges.mt5.execution import Mt5ExecutionAdapter
 from scalper.exchanges.registry import UnsupportedExchange, get_spec
 from scalper.exchanges.rules import default_product_rules
 from scalper.execution.ledger import get_active_position, reconcile_position_on_order_close
@@ -130,6 +132,13 @@ def _build_exchange_live_adapter(
         return AlpacaExecutionAdapter(
             env,
             load_alpaca_credentials(api_key, api_secret),
+            rules,
+            live_trading_enabled=live_trading_enabled,
+        )
+    if live_exec_factory is _default_live_execution_factory and exchange == "mt5":
+        return Mt5ExecutionAdapter(
+            env,
+            load_mt5_credentials(api_key, api_secret),
             rules,
             live_trading_enabled=live_trading_enabled,
         )

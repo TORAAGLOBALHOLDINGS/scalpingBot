@@ -37,6 +37,7 @@ export const NAV_SECTIONS: NavSection[] = [
     title: "Scalping Trading",
     items: [
       { href: "/dashboard", label: "Overview", icon: LayoutDashboard },
+      { href: "/dashboard/gold", label: "Gold Trading", icon: Coins },
       { href: "/dashboard/live", label: "Live Trading", icon: Activity },
       { href: "/dashboard/bots", label: "Bots & Backtest", icon: BotIcon },
       { href: "/dashboard/trades", label: "Trade History", icon: History },
@@ -52,6 +53,7 @@ export const NAV_SECTIONS: NavSection[] = [
     title: "AI/ML Research Lab",
     items: [
       { href: "/dashboard/studio", label: "AI Trading Studio", icon: Sparkles },
+      { href: "/dashboard/agents", label: "AI Agents & Approvals", icon: BotIcon },
       { href: "/dashboard/ai-providers", label: "AI Provider Settings", icon: KeyRound },
       { href: "/dashboard/ai", label: "AI Insights", icon: BrainCircuit },
     ],

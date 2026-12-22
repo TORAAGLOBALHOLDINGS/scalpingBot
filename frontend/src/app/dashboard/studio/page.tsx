@@ -3,6 +3,8 @@
 import {
   Activity,
   Award,
+  Bot,
+  Coins,
   Cpu,
   Database,
   FlaskConical,
@@ -18,6 +20,10 @@ import {
 import React, { useCallback, useEffect, useState } from "react";
 import { AIProviderSettingsPanel } from "@/components/studio/ai-provider-settings-panel";
 import { DataFeaturesPanel } from "@/components/studio/data-features-panel";
+import {
+  AIAgentsApprovalPanel,
+  GoldTradingPanel,
+} from "@/components/studio/gold-and-agents-panel";
 import { MlExperimentsPanel } from "@/components/studio/ml-experiments-panel";
 import { RegistryDeployMonitorPanel } from "@/components/studio/registry-deploy-monitor-panel";
 import { StrategyLabPanel } from "@/components/studio/strategy-lab-panel";
@@ -44,6 +50,8 @@ const STUDIO_NAV: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: "overview", label: "Overview", icon: LayoutGrid },
+  { id: "gold-trading", label: "Gold Trading", icon: Coins },
+  { id: "ai-agents", label: "AI Agents", icon: Bot },
   { id: "strategy-lab", label: "Strategy Lab", icon: GitBranch },
   { id: "data-features", label: "Data & Features", icon: Database },
   { id: "ml-studio", label: "ML Studio", icon: Cpu },
@@ -417,6 +425,10 @@ export default function AITradingStudioPage() {
           onRefresh={loadAllStudioState}
         />
       )}
+
+      {/* GOLD TRADING & AI AGENTS / APPROVAL GATEWAY */}
+      {activeTab === "gold-trading" && <GoldTradingPanel isLight={isLight} />}
+      {activeTab === "ai-agents" && <AIAgentsApprovalPanel isLight={isLight} />}
 
       {/* AI PROVIDER SETTINGS */}
       {activeTab === "ai-providers" && <AIProviderSettingsPanel isLight={isLight} />}
