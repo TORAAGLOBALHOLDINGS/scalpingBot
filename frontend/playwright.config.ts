@@ -20,8 +20,9 @@ export default defineConfig({
   webServer: process.env.PLAYWRIGHT_SKIP_WEBSERVER
     ? undefined
     : {
-        command: "pnpm start",
-        url: "http://localhost:3000",
+        command:
+          "cp -R .next/static .next/standalone/.next/static && PORT=3000 HOSTNAME=127.0.0.1 node .next/standalone/server.js",
+        url: "http://localhost:3000/login",
         reuseExistingServer: !process.env.CI,
         timeout: 60_000,
       },

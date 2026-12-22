@@ -54,11 +54,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Install Playwright Chromium
-        run: pnpm dlx playwright@1.51.0 install --with-deps chromium
+        run: pnpm exec playwright install --with-deps chromium
       - name: Build production frontend
         run: pnpm build
       - name: Run Playwright browser E2E suite
-        run: pnpm dlx playwright@1.51.0 test
+        run: pnpm test:e2e
 
   image:
     runs-on: ubuntu-latest
