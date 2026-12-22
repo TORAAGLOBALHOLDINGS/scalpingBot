@@ -1,0 +1,181 @@
+site_name: Scalper Platform Documentation
+site_description: >-
+  Comprehensive technical, architectural, API, and operational documentation for Scalper —
+  a non-custodial multi-asset algorithmic scalping, dedicated options day-trading, and MLOps platform.
+site_author: TORAA Global Holdings
+site_url: https://toraaglobalholdings.github.io/scalpingBot/
+repo_name: TORAAGLOBALHOLDINGS/scalpingBot
+repo_url: https://github.com/TORAAGLOBALHOLDINGS/scalpingBot
+edit_uri: blob/main/docs/
+
+docs_dir: docs
+site_dir: site
+
+# Keep all historical audit/phase reports accessible without cluttering top-level nav warnings
+exclude_docs: |
+  requirements.txt
+  IMPLEMENTATION_PLAN.md
+  application-audit-report.md
+  application-gap-analysis.md
+  improvement-roadmap.md
+  production-readiness-checklist.md
+  remediation-implementation-plan.md
+  technical-debt-register.md
+  phases/*
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  font:
+    text: Inter
+    code: JetBrains Mono
+  icon:
+    repo: fontawesome/brands/github
+    logo: material/chart-line-variant
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.expand
+    - navigation.path
+    - navigation.top
+    - navigation.footer
+    - navigation.indexes
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+validation:
+  nav:
+    omitted_files: info
+    not_found: warn
+    absolute_links: warn
+  links:
+    not_found: warn
+    anchors: warn
+    absolute_links: warn
+    unrecognized_links: warn
+
+plugins:
+  - search:
+      separator: '[\s\-,:!=\[\]()"`/]+|\.(?!\d)|&[lg]t;|(?!\b)(?=[A-Z][a-z])'
+
+markdown_extensions:
+  - admonition
+  - abbr
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+      toc_depth: 3
+      slugify: !!python/object/apply:pymdownx.slugs.slugify
+        kwds:
+          case: lower
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.betterem:
+      smart_enable: all
+  - pymdownx.caret
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.smartsymbols
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.tilde
+
+extra_css:
+  - stylesheets/extra.css
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  version:
+    provider: mike
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/TORAAGLOBALHOLDINGS/scalpingBot
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation & Quick Start: getting-started/installation.md
+      - Environment & Configuration: getting-started/configuration.md
+      - Onboarding & 5-Domain UI Tour: getting-started/onboarding-and-tour.md
+      - Operator Walkthrough Guide: USER_GUIDE.md
+  - Architecture:
+      - System Overview & Domain Isolation: architecture/system-overview.md
+      - Database Schema & Migrations: architecture/database-schema.md
+      - Multi-Instrument Registry: multi-instrument-architecture.md
+      - "ADR-001: Exchange Selection": adr/ADR-001-exchange-selection.md
+  - Scalping Trading:
+      - Venues & Market Data (Coinbase & Alpaca): scalping/venues-and-market-data.md
+      - Strategies, Indicators & Regime Filters: scalping/strategies-and-indicators.md
+      - 18-Check Risk Engine, OMS & Reconciler: scalping/risk-execution-and-reconciliation.md
+  - Options Trading:
+      - Domain Specification: options-trading-architecture.md
+      - Multi-Broker Adapters & Sandbox Routing: options/brokers-and-sandbox-routing.md
+      - Scanner, Chains & 6-Factor Selection: options/scanner-chains-and-selection.md
+      - Strategies, 13-Check Risk & OMS: options/strategies-risk-and-oms.md
+      - Paper Broker, Backtesting & 8-Gate Readiness: options/paper-backtesting-and-readiness.md
+  - AI/ML & Studio:
+      - AI Trading Studio Architecture: ai-trading-studio-architecture.md
+      - Datasets & Anti-Leakage Features: ml-experimentation-guide.md
+      - Model Training, Purged CV & HPO: model-training-guide.md
+      - Strategy Lab (Visual DAG & Python): strategy-development-guide.md
+      - Model Registry & 7-Gate Deployment: model-deployment-guide.md
+      - 15m PSI Drift Monitoring: model-monitoring-guide.md
+      - Grounded GenAI Studio: genai-studio-guide.md
+      - Options AI/ML Research & Fallback: ai-ml/options-ml-and-genai.md
+  - Reference:
+      - REST & SSE API Reference: reference/api-reference.md
+      - CLI Utilities & Test Suite: reference/cli-and-testing.md
+      - Observability, Metrics & 21 Alerts: reference/observability-and-metrics.md
+      - Release Changelog (v0.1.0 – v0.7.8): reference/changelog.md
+  - Operations & Security:
+      - Production Cloud Deployment: operations/DEPLOYMENT.md
+      - Options Operations & Rollback Runbook: options-operations-runbook.md
+      - Security & KeyRing Rotation: operations/SECURITY_AND_KEY_ROTATION.md
+      - Tenant Isolation & Python Sandbox: security-and-code-execution.md
+      - Backup & Disaster Recovery: operations/BACKUP_AND_RECOVERY.md
+      - Incident Runbooks & Go-Live Checklist: operations/RUNBOOKS_AND_LIVE_CHECKLIST.md
+      - Risk & Simulation Disclosure: RISK_DISCLOSURE.md

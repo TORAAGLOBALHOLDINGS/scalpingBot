@@ -447,17 +447,23 @@ Both `SCALPER_LIVE_TRADING_ENABLED=false` and `SCALPER_OPTIONS_LIVE_TRADING_ENAB
 
 ---
 
-## 13. Documentation Index
+## 13. Documentation Index (MkDocs Material)
 
-- **User & Architecture Guides:**
-  - **[Comprehensive User & Operator Guide](docs/USER_GUIDE.md)**
-  - **[Options Trading Module Architecture & Domain Specification](docs/options-trading-architecture.md)**
-  - **[Options Operations, Deployment & Rollback Runbook](docs/options-operations-runbook.md)**
-  - **[Multi-Instrument Spot & Equities Architecture](docs/multi-instrument-architecture.md)**
-  - **[AI Trading Studio Architecture](docs/ai-trading-studio-architecture.md)** · **[ML Experimentation](docs/ml-experimentation-guide.md)** · **[Model Training](docs/model-training-guide.md)** · **[Model Deployment](docs/model-deployment-guide.md)** · **[Model Monitoring](docs/model-monitoring-guide.md)** · **[GenAI Studio Guide](docs/genai-studio-guide.md)**
-  - **[Risk Disclosure](docs/RISK_DISCLOSURE.md)** · **[ADR-001: Exchange Selection](docs/adr/ADR-001-exchange-selection.md)**
-- **Production Operations & Security Runbooks:**
-  - **[Linux VPS / Cloud Deployment Guide](docs/operations/DEPLOYMENT.md)**
-  - **[Security Architecture & Key Rotation](docs/operations/SECURITY_AND_KEY_ROTATION.md)**
-  - **[Backup & Verified Disaster Recovery](docs/operations/BACKUP_AND_RECOVERY.md)**
-  - **[Incident Runbooks & Triple-Gated Live Go-Live Checklist](docs/operations/RUNBOOKS_AND_LIVE_CHECKLIST.md)**
+Scalper includes a full **MkDocs Material** documentation site configured in [`mkdocs.yml`](mkdocs.yml) and validated via `mkdocs build --strict` in CI (`.github/workflows/docs.yml`):
+
+```bash
+pip install -r docs/requirements.txt
+mkdocs serve -a 127.0.0.1:8001   # Live preview at http://127.0.0.1:8001
+mkdocs build --strict            # Static HTML build into ./site
+```
+
+- **Getting Started & Architecture:**
+  - **[Documentation Home](docs/index.md)** · **[Installation & Quick Start](docs/getting-started/installation.md)** · **[Environment & Configuration](docs/getting-started/configuration.md)** · **[Onboarding & 5-Domain UI Tour](docs/getting-started/onboarding-and-tour.md)** · **[Comprehensive User & Operator Guide](docs/USER_GUIDE.md)**
+  - **[System Overview & 4-Layer Domain Isolation](docs/architecture/system-overview.md)** · **[Database Schema & Migrations (`0001`–`0018`)](docs/architecture/database-schema.md)** · **[Multi-Instrument Spot & Equities Architecture](docs/multi-instrument-architecture.md)** · **[ADR-001: Exchange Selection](docs/adr/ADR-001-exchange-selection.md)**
+- **Domain Deep Dives (Scalping, Options & AI/ML):**
+  - **[Scalping Venues & Market Data](docs/scalping/venues-and-market-data.md)** · **[Scalping Strategies, Indicators & Regime Filters](docs/scalping/strategies-and-indicators.md)** · **[18-Check Risk Engine, OMS & 30s Reconcilers](docs/scalping/risk-execution-and-reconciliation.md)**
+  - **[Options Trading Module Architecture](docs/options-trading-architecture.md)** · **[Multi-Broker Adapters & Connected Sandbox Routing](docs/options/brokers-and-sandbox-routing.md)** · **[Scanner, Chains & 6-Factor Contract Selection](docs/options/scanner-chains-and-selection.md)** · **[Options Strategies, 13-Check Risk & OMS](docs/options/strategies-risk-and-oms.md)** · **[Paper Broker, Qualified Backtesting & 8-Gate Readiness](docs/options/paper-backtesting-and-readiness.md)**
+  - **[AI Trading Studio Architecture](docs/ai-trading-studio-architecture.md)** · **[ML Experimentation](docs/ml-experimentation-guide.md)** · **[Model Training](docs/model-training-guide.md)** · **[Strategy Lab](docs/strategy-development-guide.md)** · **[Model Deployment](docs/model-deployment-guide.md)** · **[Model Monitoring](docs/model-monitoring-guide.md)** · **[GenAI Studio Guide](docs/genai-studio-guide.md)** · **[Options AI/ML Research & Drift Fallback](docs/ai-ml/options-ml-and-genai.md)**
+- **API, CLI, Observability & Production Runbooks:**
+  - **[REST & SSE API Reference](docs/reference/api-reference.md)** · **[CLI Utilities & Automated Test Suite](docs/reference/cli-and-testing.md)** · **[Observability, Metrics & 21 Alerts](docs/reference/observability-and-metrics.md)** · **[Release Changelog (`v0.1.0`–`v0.7.8`)](docs/reference/changelog.md)**
+  - **[Linux VPS / Cloud Deployment Guide](docs/operations/DEPLOYMENT.md)** · **[Options Operations, Deployment & Rollback Runbook](docs/options-operations-runbook.md)** · **[Security Architecture & Key Rotation](docs/operations/SECURITY_AND_KEY_ROTATION.md)** · **[Tenant Isolation & Python Sandbox](docs/security-and-code-execution.md)** · **[Backup & Verified Disaster Recovery](docs/operations/BACKUP_AND_RECOVERY.md)** · **[Incident Runbooks & Live Go-Live Checklist](docs/operations/RUNBOOKS_AND_LIVE_CHECKLIST.md)** · **[Risk Disclosure](docs/RISK_DISCLOSURE.md)**
