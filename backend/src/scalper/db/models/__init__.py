@@ -1,6 +1,16 @@
 """Import every model so ``Base.metadata`` is complete (used by Alembic)."""
 
 from scalper.db.base import Base
+from scalper.db.models.ai_agents import (
+    AIAgent,
+    AIAgentRun,
+    AIAgentVersion,
+    AIProviderCredential,
+    AIProviderSetting,
+    AITradeDecision,
+    AITradeReview,
+    AIUsageRecord,
+)
 from scalper.db.models.bots import Bot, BotConfig, KillSwitch, Strategy
 from scalper.db.models.exchange import ApiCredential, ExchangeAccount, ExchangeBalanceSnapshot
 from scalper.db.models.identity import AuditLog, EmailToken, User, UserSession
@@ -28,7 +38,15 @@ from scalper.db.models.trading import (
 )
 
 __all__ = [
+    "AIAgent",
+    "AIAgentRun",
+    "AIAgentVersion",
     "AIPrediction",
+    "AIProviderCredential",
+    "AIProviderSetting",
+    "AITradeDecision",
+    "AITradeReview",
+    "AIUsageRecord",
     "ApiCredential",
     "AuditLog",
     "BackgroundJob",

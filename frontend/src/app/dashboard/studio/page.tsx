@@ -7,6 +7,7 @@ import {
   Database,
   FlaskConical,
   GitBranch,
+  KeyRound,
   LayoutGrid,
   Moon,
   Rocket,
@@ -15,6 +16,7 @@ import {
   Sun,
 } from "lucide-react";
 import React, { useCallback, useEffect, useState } from "react";
+import { AIProviderSettingsPanel } from "@/components/studio/ai-provider-settings-panel";
 import { DataFeaturesPanel } from "@/components/studio/data-features-panel";
 import { MlExperimentsPanel } from "@/components/studio/ml-experiments-panel";
 import { RegistryDeployMonitorPanel } from "@/components/studio/registry-deploy-monitor-panel";
@@ -50,6 +52,7 @@ const STUDIO_NAV: Array<{
   { id: "registry", label: "Model Registry", icon: Award },
   { id: "deployments", label: "Deployment Center", icon: Rocket },
   { id: "monitoring", label: "Model Monitoring", icon: Activity },
+  { id: "ai-providers", label: "AI Provider Settings", icon: KeyRound },
   { id: "settings", label: "Settings", icon: Settings },
 ];
 
@@ -414,6 +417,9 @@ export default function AITradingStudioPage() {
           onRefresh={loadAllStudioState}
         />
       )}
+
+      {/* AI PROVIDER SETTINGS */}
+      {activeTab === "ai-providers" && <AIProviderSettingsPanel isLight={isLight} />}
 
       {/* 6 - 10. GENAI, REGISTRY, DEPLOYMENTS, MONITORING, SETTINGS */}
       {(activeTab === "genai" ||

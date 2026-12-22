@@ -41,6 +41,7 @@ from scalper.core import ratelimit as rl
 from scalper.core.audit import record_audit
 from scalper.core.money import plain, quantize_db
 from scalper.db.models import (
+    AIProviderCredential,
     ApiCredential,
     AuditLog,
     BacktestRun,
@@ -448,6 +449,22 @@ async def delete_my_account(
             cred.data_key_wrapped = b""
             cred.key_hint = "0000"
             cred.revoked_at = now
+            shredded_count += 1
+        await db.flush()
+
+    ai_creds = list(
+        (
+            await db.execute(
+                select(AIProviderCredential).where(AIProviderCredential.user_id == locked_user.id)
+            )
+        ).scalars()
+    )
+    if ai_creds:
+        for ai_cred in ai_creds:
+            ai_cred.api_key_ciphertext = b""
+            ai_cred.data_key_wrapped = b""
+            ai_cred.key_hint = "0000"
+            ai_cred.revoked_at = now
             shredded_count += 1
         await db.flush()
 
