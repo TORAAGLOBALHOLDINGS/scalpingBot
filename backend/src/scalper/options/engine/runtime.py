@@ -15,7 +15,7 @@ from decimal import Decimal
 
 from prometheus_client import Counter, Gauge, start_http_server
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from scalper.core.config import Settings, get_settings
@@ -267,11 +267,16 @@ async def run_options_engine_cycle(
     keyring = KeyRing.from_settings(settings)
     preview_secret = derive_preview_secret(settings.jwt_secret.get_secret_value())
 
-    # Identify users with open positions, enabled paper strategies, OR active brokerages
+    # Identify users with open positions, enabled strategies, OR active brokerages
     strat_users = set(
         (
             await db.execute(
-                select(OptionsStrategy.user_id).where(OptionsStrategy.enabled_paper.is_(True))
+                select(OptionsStrategy.user_id).where(
+                    or_(
+                        OptionsStrategy.enabled_paper.is_(True),
+                        OptionsStrategy.enabled_live.is_(True),
+                    )
+                )
             )
         ).scalars()
     )
@@ -384,6 +389,7 @@ async def run_options_engine_cycle(
             cfg,
             preview_secret=preview_secret,
             quote_cache=cache,
+            live_executor=brok.build_live_executor(user),
             server_live_enabled=settings.options_live_trading_enabled,
         )
         prof = await cfg.get_default_profile(user)
@@ -427,7 +433,10 @@ async def run_options_engine_cycle(
                 await db.execute(
                     select(OptionsStrategy.underlyings).where(
                         OptionsStrategy.user_id == user.id,
-                        OptionsStrategy.enabled_paper.is_(True),
+                        or_(
+                            OptionsStrategy.enabled_paper.is_(True),
+                            OptionsStrategy.enabled_live.is_(True),
+                        ),
                     )
                 )
             ).scalars():
@@ -457,13 +466,12 @@ async def run_options_engine_cycle(
         await oms.paper_broker.evaluate_working_orders(db, user.id, prof, cache, now=ts)
         await oms.paper_broker.expire_positions(db, user.id, prof, cache, now=ts)
 
-        # 1. Exit management on open PAPER positions (always active regardless of strategy toggle!)
+        # 1. Exit management on open positions (always active regardless of strategy toggle!)
         open_positions = list(
             (
                 await db.execute(
                     select(OptionsPosition).where(
                         OptionsPosition.user_id == user.id,
-                        OptionsPosition.trading_mode == OptionsTradingMode.PAPER,
                         OptionsPosition.status == OptionsPositionStatus.OPEN,
                     )
                 )
@@ -557,9 +565,13 @@ async def run_options_engine_cycle(
                         error=str(exc)[:180],
                     )
 
-        # 2. Automated PAPER strategy signal -> ML Scorer -> Selector -> 13-Check Risk -> Order
+        # 2. Automated strategy signal -> ML Scorer -> Selector -> 13-Check Risk -> Order
         if session_state != "open":
             continue
+
+        limits = OptionsRiskLimits.from_profile_model(prof)
+        pf, _ = await mr.build_portfolio_state(user, prof, now=ts)
+        target_env = pf.trading_mode.value
 
         active_paper_ml = (
             await db.execute(
@@ -570,7 +582,7 @@ async def run_options_engine_cycle(
                 )
                 .where(
                     OptionsModelDeployment.user_id == user.id,
-                    OptionsModelDeployment.target_environment == OptionsTradingMode.PAPER.value,
+                    OptionsModelDeployment.target_environment == target_env,
                     OptionsModelDeployment.active.is_(True),
                 )
                 .order_by(OptionsModelDeployment.deployed_at.desc())
@@ -578,12 +590,20 @@ async def run_options_engine_cycle(
             )
         ).scalar_one_or_none()
 
+        strat_filter = (
+            (
+                OptionsStrategy.enabled_live.is_(True),
+                OptionsStrategy.is_experimental.is_(False),
+            )
+            if pf.trading_mode is OptionsTradingMode.LIVE
+            else (OptionsStrategy.enabled_paper.is_(True),)
+        )
         enabled_strats = list(
             (
                 await db.execute(
                     select(OptionsStrategy).where(
                         OptionsStrategy.user_id == user.id,
-                        OptionsStrategy.enabled_paper.is_(True),
+                        *strat_filter,
                     )
                 )
             ).scalars()
@@ -661,9 +681,6 @@ async def run_options_engine_cycle(
                         bts,
                     )
                 )
-
-        limits = OptionsRiskLimits.from_profile_model(prof)
-        pf, _ = await mr.build_portfolio_state(user, prof, now=ts)
 
         # Pass 1: Collect & ML-score all deduplicated candidate signals across enabled strategies
         cycle_candidates: list[

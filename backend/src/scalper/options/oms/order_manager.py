@@ -23,6 +23,7 @@ from scalper.options.brokers.base import BrokerError, BrokerUnavailable
 from scalper.options.domain.enums import (
     OptionRight,
     OptionsAccountStatus,
+    OptionsEnvironment,
     OptionsOrderAction,
     OptionsOrderStatus,
     OptionsPositionStatus,
@@ -162,6 +163,17 @@ class OptionsOrderManager:
         ):
             return OptionsTradingMode.LIVE
         return OptionsTradingMode.PAPER
+
+    def _is_sandbox_broker_routed(self, acct: OptionsBrokerageAccount | None) -> bool:
+        """Return True when PAPER mode has an active connected SANDBOX brokerage account
+        (e.g. tastytrade cert ``5WP82027``) and a configured broker order executor."""
+        return bool(
+            self.live_executor is not None
+            and acct is not None
+            and acct.environment is OptionsEnvironment.SANDBOX
+            and acct.status is OptionsAccountStatus.ACTIVE
+            and acct.broker_account_number
+        )
 
     async def build_live_or_paper_portfolio_state(
         self,
@@ -608,12 +620,20 @@ class OptionsOrderManager:
                 f"Options pre-trade risk engine rejected order: {', '.join(failed)}",
             )
 
+        sandbox_routed = (
+            pf.trading_mode is OptionsTradingMode.PAPER and self._is_sandbox_broker_routed(acct)
+        )
         # Persist order in PENDING_SUBMIT BEFORE any paper/broker execution call!
         order = OptionsOrder(
             user_id=user.id,
             trading_mode=pf.trading_mode,
             brokerage_account_id=(
-                acct.id if (pf.trading_mode is OptionsTradingMode.LIVE and acct) else None
+                acct.id
+                if (
+                    acct is not None
+                    and (pf.trading_mode is OptionsTradingMode.LIVE or sandbox_routed)
+                )
+                else None
             ),
             paper_account_id=(
                 paper_acct.id
@@ -669,9 +689,15 @@ class OptionsOrderManager:
 
         if pf.trading_mode is OptionsTradingMode.PAPER:
             assert paper_acct is not None
-            await self.paper_broker.execute_or_rest_order(
-                self.db, paper_acct, order, quote, limits, now=ts
-            )
+            proceed_paper = True
+            if sandbox_routed and acct is not None:
+                proceed_paper = await self._execute_sandbox_broker_order(
+                    user, acct, order, parsed_tif, ts
+                )
+            if proceed_paper:
+                await self.paper_broker.execute_or_rest_order(
+                    self.db, paper_acct, order, quote, limits, now=ts
+                )
         else:
             await self._execute_live_order(user, acct, order, parsed_tif, ts)
 
@@ -690,11 +716,249 @@ class OptionsOrderManager:
                 "quantity": quantity,
                 "limit_price": str(limit_price),
                 "status": order.status.value,
+                "broker_order_id": order.broker_order_id,
             },
         )
         await self.db.commit()
         await self.db.refresh(order)
         return order, False
+
+    async def _execute_sandbox_broker_order(
+        self,
+        user: User,
+        acct: OptionsBrokerageAccount,
+        order: OptionsOrder,
+        tif: Any,
+        ts: datetime,
+    ) -> bool:
+        """Route PAPER orders through the connected SANDBOX brokerage account (dry-run + submit).
+
+        Returns ``True`` when local OPRA paper fill evaluation may proceed, or ``False`` when the
+        sandbox broker rejected or timed out the submission (leaving ``order`` in ``REJECTED`` or
+        ``UNKNOWN``).
+        """
+        assert self.live_executor is not None and acct.broker_account_number
+        acct_num = acct.broker_account_number
+
+        if order.action is OptionsOrderAction.SELL_TO_CLOSE:
+            # Check if the sandbox broker holds the filled contract (dry-run approved); if the
+            # sandbox cert engine left the earlier BUY_TO_OPEN resting Live (unfilled on cert),
+            # cancel that resting entry on the sandbox account so no orphan remains on close.
+            can_submit_close = False
+            try:
+                dry_close = await self.live_executor.dry_run_order(
+                    acct_num,
+                    occ_symbol=order.occ_symbol,
+                    action=order.action,
+                    quantity=order.quantity,
+                    limit_price=order.limit_price,
+                    time_in_force=tif,
+                )
+                can_submit_close = dry_close.approved
+            except BrokerError:
+                can_submit_close = False
+
+            if can_submit_close:
+                try:
+                    snap_close = await self.live_executor.submit_order(
+                        acct_num,
+                        client_order_id=order.client_order_id,
+                        occ_symbol=order.occ_symbol,
+                        action=order.action,
+                        quantity=order.quantity,
+                        limit_price=order.limit_price,
+                        time_in_force=tif,
+                    )
+                    order.broker_order_id = snap_close.broker_order_id
+                    order.raw_broker = {
+                        **dict(order.raw_broker or {}),
+                        **dict(snap_close.raw),
+                        "sandbox_account_number": acct_num,
+                        "sandbox_broker_status": snap_close.status.value,
+                    }
+                    self.db.add(
+                        OptionsOrderEvent(
+                            user_id=user.id,
+                            order_id=order.id,
+                            from_status=order.status.value,
+                            to_status=order.status.value,
+                            event_type="sandbox_broker_order_submitted",
+                            message=(
+                                f"Submitted SELL_TO_CLOSE to {acct.broker} sandbox account "
+                                f"{acct_num} (broker_order_id={snap_close.broker_order_id})"
+                            ),
+                            payload={
+                                "broker_order_id": snap_close.broker_order_id,
+                                "account_number": acct_num,
+                                "broker_status": snap_close.status.value,
+                            },
+                        )
+                    )
+                except (TimeoutError, BrokerError):
+                    pass
+                return True
+
+            canceled_ids: list[str] = []
+            try:
+                open_brk = await self.live_executor.list_orders(acct_num)
+                for bo in open_brk:
+                    if (
+                        bo.occ_symbol.strip() == order.occ_symbol.strip()
+                        and bo.action is OptionsOrderAction.BUY_TO_OPEN
+                        and not bo.status.is_terminal
+                        and bo.broker_order_id
+                    ):
+                        await self.live_executor.cancel_order(acct_num, bo.broker_order_id)
+                        canceled_ids.append(bo.broker_order_id)
+            except (TimeoutError, BrokerError):
+                pass
+            if canceled_ids:
+                order.raw_broker = {
+                    **dict(order.raw_broker or {}),
+                    "sandbox_account_number": acct_num,
+                    "sandbox_canceled_entry_order_ids": canceled_ids,
+                }
+                self.db.add(
+                    OptionsOrderEvent(
+                        user_id=user.id,
+                        order_id=order.id,
+                        from_status=order.status.value,
+                        to_status=order.status.value,
+                        event_type="sandbox_working_entry_canceled_on_close",
+                        message=(
+                            f"Canceled resting sandbox BUY_TO_OPEN order(s) {canceled_ids} on "
+                            f"{acct_num} upon paper position exit"
+                        ),
+                        payload={"canceled_broker_order_ids": canceled_ids},
+                    )
+                )
+            return True
+
+        # BUY_TO_OPEN: mandatory sandbox dry-run preflight followed by actual order submission
+        try:
+            dry = await self.live_executor.dry_run_order(
+                acct_num,
+                occ_symbol=order.occ_symbol,
+                action=order.action,
+                quantity=order.quantity,
+                limit_price=order.limit_price,
+                time_in_force=tif,
+            )
+        except BrokerError as exc:
+            prev = order.status
+            order.status = OptionsOrderStatus.REJECTED
+            order.rejection_reason = f"sandbox_dry_run_failed:{str(exc)[:180]}"
+            order.completed_at = ts
+            self.db.add(
+                OptionsOrderEvent(
+                    user_id=user.id,
+                    order_id=order.id,
+                    from_status=prev.value,
+                    to_status=OptionsOrderStatus.REJECTED.value,
+                    event_type="sandbox_broker_dry_run_failed",
+                    message=str(exc)[:512],
+                    payload={"account_number": acct_num},
+                )
+            )
+            return False
+
+        if not dry.approved:
+            prev = order.status
+            order.status = OptionsOrderStatus.REJECTED
+            order.rejection_reason = "sandbox_broker_dry_run_rejected"
+            order.completed_at = ts
+            self.db.add(
+                OptionsOrderEvent(
+                    user_id=user.id,
+                    order_id=order.id,
+                    from_status=prev.value,
+                    to_status=OptionsOrderStatus.REJECTED.value,
+                    event_type="sandbox_broker_dry_run_rejected",
+                    message="; ".join(dry.warnings)[:512] or "Sandbox broker dry-run rejected",
+                    payload={"warnings": list(dry.warnings), "account_number": acct_num},
+                )
+            )
+            return False
+
+        try:
+            snap = await self.live_executor.submit_order(
+                acct_num,
+                client_order_id=order.client_order_id,
+                occ_symbol=order.occ_symbol,
+                action=order.action,
+                quantity=order.quantity,
+                limit_price=order.limit_price,
+                time_in_force=tif,
+            )
+        except (TimeoutError, BrokerUnavailable) as exc:
+            prev = order.status
+            assert_valid_transition(prev, OptionsOrderStatus.UNKNOWN)
+            order.status = OptionsOrderStatus.UNKNOWN
+            self.db.add(
+                OptionsOrderEvent(
+                    user_id=user.id,
+                    order_id=order.id,
+                    from_status=prev.value,
+                    to_status=OptionsOrderStatus.UNKNOWN.value,
+                    event_type="sandbox_broker_submit_timeout_unknown",
+                    message=(
+                        f"Sandbox submission outcome uncertain ({type(exc).__name__}: "
+                        f"{str(exc)[:160]}). Marked UNKNOWN."
+                    ),
+                    payload={"account_number": acct_num},
+                )
+            )
+            return False
+        except BrokerError as exc:
+            prev = order.status
+            order.status = OptionsOrderStatus.REJECTED
+            order.rejection_reason = str(exc)[:512]
+            order.completed_at = ts
+            self.db.add(
+                OptionsOrderEvent(
+                    user_id=user.id,
+                    order_id=order.id,
+                    from_status=prev.value,
+                    to_status=OptionsOrderStatus.REJECTED.value,
+                    event_type="sandbox_broker_submit_rejected",
+                    message=str(exc)[:512],
+                    payload={"account_number": acct_num},
+                )
+            )
+            return False
+
+        order.broker_order_id = snap.broker_order_id
+        order.raw_broker = {
+            **dict(order.raw_broker or {}),
+            **dict(snap.raw),
+            "sandbox_account_number": acct_num,
+            "sandbox_broker_status": snap.status.value,
+        }
+        self.db.add(
+            OptionsOrderEvent(
+                user_id=user.id,
+                order_id=order.id,
+                from_status=order.status.value,
+                to_status=order.status.value,
+                event_type="sandbox_broker_order_submitted",
+                message=(
+                    f"Submitted to {acct.broker} sandbox account {acct_num}: "
+                    f"broker_order_id={snap.broker_order_id} ({snap.status.value})"
+                ),
+                payload={
+                    "broker_order_id": snap.broker_order_id,
+                    "account_number": acct_num,
+                    "broker_status": snap.status.value,
+                },
+            )
+        )
+        if snap.status is OptionsOrderStatus.REJECTED:
+            prev = order.status
+            order.status = OptionsOrderStatus.REJECTED
+            order.rejection_reason = snap.rejection_reason or "sandbox_broker_rejected"
+            order.completed_at = snap.updated_at or ts
+            return False
+        return True
 
     async def _execute_live_order(
         self,
@@ -943,16 +1207,16 @@ class OptionsOrderManager:
                 )
 
         old_price = order.limit_price
+        acct_for_mod = await self._primary_account(user) if order.broker_order_id else None
         if (
             order.trading_mode is OptionsTradingMode.LIVE
             and self.live_executor is not None
             and order.broker_order_id
         ):
-            acct = await self._primary_account(user)
-            if acct is None or not acct.broker_account_number:
+            if acct_for_mod is None or not acct_for_mod.broker_account_number:
                 raise AppError(409, "broker_disconnected", "Live brokerage account unavailable.")
             snap = await self.live_executor.replace_order(
-                acct.broker_account_number,
+                acct_for_mod.broker_account_number,
                 order.broker_order_id,
                 quantity=order.quantity,
                 limit_price=new_limit_price,
@@ -961,6 +1225,25 @@ class OptionsOrderManager:
             order.broker_order_id = snap.broker_order_id
             order.limit_price = snap.limit_price
             order.status = snap.status
+        elif (
+            order.trading_mode is OptionsTradingMode.PAPER
+            and self.live_executor is not None
+            and order.broker_order_id
+            and self._is_sandbox_broker_routed(acct_for_mod)
+        ):
+            assert acct_for_mod is not None and acct_for_mod.broker_account_number
+            try:
+                snap = await self.live_executor.replace_order(
+                    acct_for_mod.broker_account_number,
+                    order.broker_order_id,
+                    quantity=order.quantity,
+                    limit_price=new_limit_price,
+                    time_in_force=order.time_in_force,
+                )
+                order.broker_order_id = snap.broker_order_id
+            except BrokerError:
+                pass
+            order.limit_price = new_limit_price
         else:
             order.limit_price = new_limit_price
 
@@ -1013,15 +1296,30 @@ class OptionsOrderManager:
                 f"Order is already terminal ({order.status.value}).",
             )
 
+        acct_for_cancel = await self._primary_account(user) if order.broker_order_id else None
         if (
             order.trading_mode is OptionsTradingMode.LIVE
             and self.live_executor is not None
             and order.broker_order_id
         ):
-            acct = await self._primary_account(user)
-            if acct is None or not acct.broker_account_number:
+            if acct_for_cancel is None or not acct_for_cancel.broker_account_number:
                 raise AppError(409, "broker_disconnected", "Live brokerage account unavailable.")
-            await self.live_executor.cancel_order(acct.broker_account_number, order.broker_order_id)
+            await self.live_executor.cancel_order(
+                acct_for_cancel.broker_account_number, order.broker_order_id
+            )
+        elif (
+            order.trading_mode is OptionsTradingMode.PAPER
+            and self.live_executor is not None
+            and order.broker_order_id
+            and self._is_sandbox_broker_routed(acct_for_cancel)
+        ):
+            assert acct_for_cancel is not None and acct_for_cancel.broker_account_number
+            try:
+                await self.live_executor.cancel_order(
+                    acct_for_cancel.broker_account_number, order.broker_order_id
+                )
+            except BrokerError:
+                pass
 
         prev = order.status
         try:

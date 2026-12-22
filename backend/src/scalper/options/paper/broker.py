@@ -407,6 +407,7 @@ class OptionsPaperBroker:
             pos = OptionsPosition(
                 user_id=order.user_id,
                 trading_mode=OptionsTradingMode.PAPER,
+                brokerage_account_id=order.brokerage_account_id,
                 paper_account_id=acct.id,
                 strategy_id=order.strategy_id,
                 entry_order_id=order.id,

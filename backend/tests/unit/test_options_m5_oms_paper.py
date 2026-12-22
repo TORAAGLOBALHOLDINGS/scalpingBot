@@ -181,3 +181,52 @@ def test_deterministic_client_order_id_and_preview_token_binding() -> None:
             limit_price=Decimal("0.08"),
             now_epoch=1_700_000_200,
         )
+
+
+def test_is_sandbox_broker_routed_requires_active_sandbox_account_and_executor() -> None:
+    from unittest.mock import MagicMock
+
+    from scalper.options.domain.enums import OptionsAccountStatus, OptionsEnvironment
+    from scalper.options.oms.order_manager import OptionsOrderManager, derive_preview_secret
+    from scalper.options.persistence.models import OptionsBrokerageAccount
+
+    sbx_acct = OptionsBrokerageAccount(
+        user_id=uuid.uuid4(),
+        broker="tastytrade",
+        environment=OptionsEnvironment.SANDBOX,
+        label="tastytrade-sandbox",
+        status=OptionsAccountStatus.ACTIVE,
+        broker_account_number="5WP82027",
+        trading_mode=OptionsTradingMode.PAPER,
+        live_enabled=False,
+    )
+    prod_acct = OptionsBrokerageAccount(
+        user_id=uuid.uuid4(),
+        broker="tastytrade",
+        environment=OptionsEnvironment.PRODUCTION,
+        label="tastytrade-prod",
+        status=OptionsAccountStatus.ACTIVE,
+        broker_account_number="5WT99999",
+        trading_mode=OptionsTradingMode.PAPER,
+        live_enabled=False,
+    )
+
+    oms_no_exec = OptionsOrderManager(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        preview_secret=derive_preview_secret("sec"),
+        live_executor=None,
+    )
+    assert oms_no_exec._is_sandbox_broker_routed(sbx_acct) is False
+
+    oms_with_exec = OptionsOrderManager(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        preview_secret=derive_preview_secret("sec"),
+        live_executor=MagicMock(),
+    )
+    assert oms_with_exec._is_sandbox_broker_routed(sbx_acct) is True
+    # Production account in PAPER mode must NEVER auto-submit orders unless LIVE gates are open!
+    assert oms_with_exec._is_sandbox_broker_routed(prod_acct) is False
