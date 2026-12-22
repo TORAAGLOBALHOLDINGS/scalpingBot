@@ -16,7 +16,15 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 RUN pnpm build
 
 FROM node:22-bookworm-slim AS runtime
-RUN groupadd --system --gid 10001 scalper \
+RUN rm -rf /usr/local/lib/node_modules/npm \
+           /usr/local/lib/node_modules/corepack \
+           /usr/local/bin/npm \
+           /usr/local/bin/npx \
+           /usr/local/bin/corepack \
+           /usr/local/bin/yarn \
+           /usr/local/bin/yarnpkg \
+           /opt/yarn-* \
+ && groupadd --system --gid 10001 scalper \
  && useradd --system --uid 10001 --gid scalper --no-create-home --shell /usr/sbin/nologin scalper
 WORKDIR /app
 ENV NODE_ENV=production \
