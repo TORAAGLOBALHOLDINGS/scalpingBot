@@ -1348,15 +1348,16 @@ async def list_trade_journal(
     limit: Annotated[int, Query(ge=1, le=300)] = 100,
 ) -> TradeJournalListOut:
     svc = TradeJournalService(db)
+    await svc.sync_user_trade_journal(user)
+    await db.commit()
     pairs = await svc.list_entries(
         user,
         domain=domain,
         symbol=symbol,
         outcome=outcome,
         limit=limit,
-        sync=True,
+        sync=False,
     )
-    await db.commit()
     items = [_journal_entry_out(e, rev) for e, rev in pairs]
     reviewed = sum(1 for _, rev in pairs if rev is not None)
     net_sum = sum((e.net_pnl for e, _ in pairs), Decimal(0))
@@ -1404,6 +1405,9 @@ async def update_trade_journal_notes(
     except Exception as exc:
         raise _translate_agent_error(exc) from exc
     await db.commit()
+    await db.refresh(entry)
+    if rev is not None:
+        await db.refresh(rev)
     return _journal_entry_out(entry, rev)
 
 
@@ -1429,6 +1433,9 @@ async def generate_trade_journal_review(
         await db.commit()
         raise _translate_agent_error(exc) from exc
     await db.commit()
+    await db.refresh(entry)
+    await db.refresh(rev)
+    await db.refresh(run)
     return JournalReviewResponseOut(
         entry=_journal_entry_out(entry, rev),
         review=_review_out(rev),
