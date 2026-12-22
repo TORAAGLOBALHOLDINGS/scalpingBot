@@ -377,7 +377,7 @@ class MomentumPullbackStrategy:
                     direction=OptionRight.CALL,
                     signal_quality=quality,
                     underlying_price=px,
-                    invalidation_price=pullback_bar.low,
+                    invalidation_price=pullback_bar.low - atr * Decimal("0.25"),
                     indicators=indicators,
                     rationale={
                         "setup": "momentum_pullback_call",
@@ -400,7 +400,7 @@ class MomentumPullbackStrategy:
                     direction=OptionRight.PUT,
                     signal_quality=quality,
                     underlying_price=px,
-                    invalidation_price=pullback_bar.high,
+                    invalidation_price=pullback_bar.high + atr * Decimal("0.25"),
                     indicators=indicators,
                     rationale={
                         "setup": "momentum_pullback_put",
@@ -482,7 +482,7 @@ class TrendContinuationStrategy:
                 direction=OptionRight.CALL,
                 signal_quality=quality,
                 underlying_price=px,
-                invalidation_price=min(ema_slow_now, vwap),
+                invalidation_price=min(ema_slow_now, vwap) - atr * Decimal("0.25"),
                 indicators=indicators,
                 rationale={
                     "setup": "trend_continuation_call",
@@ -511,7 +511,7 @@ class TrendContinuationStrategy:
                 direction=OptionRight.PUT,
                 signal_quality=quality,
                 underlying_price=px,
-                invalidation_price=max(ema_slow_now, vwap),
+                invalidation_price=max(ema_slow_now, vwap) + atr * Decimal("0.25"),
                 indicators=indicators,
                 rationale={
                     "setup": "trend_continuation_put",

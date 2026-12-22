@@ -21,7 +21,6 @@ from scalper.exchanges.rules import default_product_rules
 from scalper.marketdata import store
 from scalper.ml.bundle import LoadedModel
 from scalper.ml.registry import load_active_model, load_model_version
-from scalper.strategies.ema_scalper import EmaScalperParams
 from scalper.strategies.registry import get_strategy
 
 log = get_logger("backtest.service")
@@ -60,19 +59,11 @@ async def _validate_backtest_request(
             f"Backtest range cannot exceed {MAX_BACKTEST_DAYS} days.",
         )
 
-    get_strategy(cfg.strategy_code)
-    params = EmaScalperParams.model_validate(cfg.strategy_params)
-    min_bars = (
-        max(
-            params.ema_slow + 1,
-            params.rsi_period + 1,
-            params.atr_period + 1,
-            params.vwap_window,
-            params.momentum_lookback + 1,
-            params.volume_lookback + 1,
-        )
-        + 2
-    )
+    spec = get_strategy(cfg.strategy_code)
+    eff_raw = spec.effective_raw_params(cfg.strategy_params, symbol=cfg.symbol)
+    params = spec.params_model.model_validate(eff_raw)
+    f_cfg = params.feature_config()  # type: ignore[attr-defined]
+    min_bars = f_cfg.warmup_bars + 2
 
     candle_count = int(
         (

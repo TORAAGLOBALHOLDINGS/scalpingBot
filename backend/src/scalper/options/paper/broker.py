@@ -618,12 +618,16 @@ class OptionsPaperBroker:
         pos.current_mark = quote.bid
         acct.realized_pnl_total += net_pnl
 
+        resolved_exit_reason = str((order.raw_broker or {}).get("close_reason") or "sell_to_close")[
+            :64
+        ]
+
         if pos.quantity <= 0:
             pos.quantity = 0
             pos.status = OptionsPositionStatus.CLOSED
             pos.unrealized_pnl = Decimal(0)
             pos.closed_at = ts
-            pos.close_reason = "sell_to_close"
+            pos.close_reason = resolved_exit_reason
         else:
             pos.unrealized_pnl = (
                 (quote.bid - pos.avg_entry_price) * Decimal(pos.multiplier) * Decimal(pos.quantity)
@@ -652,7 +656,7 @@ class OptionsPaperBroker:
                 return_pct=ret_pct,
                 opened_at=pos.opened_at,
                 closed_at=ts,
-                exit_reason="sell_to_close",
+                exit_reason=resolved_exit_reason,
             )
         )
 

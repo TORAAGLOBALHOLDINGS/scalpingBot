@@ -22,6 +22,10 @@ from scalper.strategies.equity_session_momentum import (
     EquitySessionMomentumParams,
     EquitySessionMomentumStrategy,
 )
+from scalper.strategies.high_beta_breakout import (
+    HighBetaBreakoutParams,
+    HighBetaBreakoutStrategy,
+)
 
 if TYPE_CHECKING:
     from scalper.instruments.models import Instrument
@@ -174,6 +178,40 @@ STRATEGIES: dict[str, StrategySpec] = {
                 "min_volume_ratio": 1.15,
                 "min_atr_pct": 0.0005,
                 "max_atr_pct": 0.020,
+            },
+        },
+    ),
+    "high_beta_breakout": StrategySpec(
+        code="high_beta_breakout",
+        version=1,
+        name="High-Beta Volatility Expansion & Asymmetric R:R Scalper",
+        description=(
+            "Aggressive long-only crypto spot volatility-expansion scalper targeting 3:1+ "
+            "asymmetric reward-to-risk surges on SOL/USD, ETH/USD, and BTC/USD with ATR-floored "
+            "stops, 2x round-trip fee-edge hurdle, and mid-run profit-lock protection."
+        ),
+        params_model=HighBetaBreakoutParams,
+        build=lambda p, s: HighBetaBreakoutStrategy(p, s),
+        supported_asset_classes=frozenset({AssetClass.CRYPTO}),
+        supported_instrument_types=frozenset({InstrumentType.CRYPTO_SPOT}),
+        default_params_by_symbol={
+            "SOL/USD": {
+                "min_momentum": 0.0018,
+                "min_volume_ratio": 1.35,
+                "min_atr_pct": 0.0012,
+                "max_atr_pct": 0.0350,
+            },
+            "ETH/USD": {
+                "min_momentum": 0.0014,
+                "min_volume_ratio": 1.30,
+                "min_atr_pct": 0.0009,
+                "max_atr_pct": 0.0280,
+            },
+            "BTC/USD": {
+                "min_momentum": 0.0010,
+                "min_volume_ratio": 1.25,
+                "min_atr_pct": 0.0007,
+                "max_atr_pct": 0.0220,
             },
         },
     ),

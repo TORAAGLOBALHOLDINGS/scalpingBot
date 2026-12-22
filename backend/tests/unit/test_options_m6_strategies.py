@@ -159,7 +159,17 @@ def test_strategy_c_momentum_pullback_and_strategy_d_trend_continuation() -> Non
     sig_c = evaluate_strategy_bars(OptionsStrategyKind.MOMENTUM_PULLBACK, "SOFI", bars, {})
     assert sig_c is not None
     assert sig_c.direction is OptionRight.CALL
+    # MomentumPullback applies a 0.25 * ATR(14) anti-whipsaw buffer below pullback_bar.low (21.98)
+    assert sig_c.invalidation_price is not None
+    assert sig_c.invalidation_price < Decimal("21.98")
 
     sig_d = evaluate_strategy_bars(OptionsStrategyKind.TREND_CONTINUATION, "SOFI", bars, {})
     assert sig_d is not None
     assert sig_d.direction is OptionRight.CALL
+    # TrendContinuation applies a 0.25 * ATR(14) anti-whipsaw buffer below min(ema_slow, vwap)
+    assert sig_d.invalidation_price is not None
+    expected_unbuffered = min(
+        Decimal(sig_d.indicators["ema_slow"]),
+        Decimal(sig_d.indicators["vwap"]),
+    )
+    assert sig_d.invalidation_price < expected_unbuffered

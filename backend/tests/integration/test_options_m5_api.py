@@ -567,3 +567,194 @@ async def test_m5_partial_fills_modify_cancel_and_live_timeout_to_unknown_reconc
         assert matched == 0
         assert len(disc) == 1
         assert disc[0].discrepancy_type == "broker_only"
+
+
+async def test_same_day_consecutive_losses_reset_next_session_and_close_reason_persisted(
+    api: ApiHarness,
+) -> None:
+    """Prior-day consecutive losses must NOT deadlock future sessions (`today_local` scoping),
+    whereas 2 losses on the SAME session trigger `max_consecutive_losses`, and `close_reason`
+    propagates into `OptionsPosition.close_reason` & `OptionsTrade.exit_reason`."""
+    from scalper.options.persistence.models import OptionsPosition, OptionsTrade
+    from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
+
+    await api.signup_verified()
+    day1_ts = datetime(2026, 12, 16, 15, 30, tzinfo=UTC)  # Wed 10:30 ET
+    day2_ts = datetime(2026, 12, 17, 15, 30, tzinfo=UTC)  # Thu 10:30 ET
+    occ = _occ_20_dte(day1_ts, "SPY", 600)
+    cache = OptionsQuoteCache()
+    db = api.session
+
+    user = (await db.execute(select(User).limit(1))).scalar_one()
+    cfg = OptionsConfigService(db)
+    prof = await cfg.update_default_profile(
+        user,
+        {
+            "starting_capital": Decimal("2000"),
+            "max_premium_per_trade": Decimal("300"),
+            "preferred_premium_min": Decimal("40"),
+            "preferred_premium_max": Decimal("220"),
+            "max_loss_per_trade": Decimal("110"),
+            "max_daily_loss": Decimal("140"),
+            "max_contracts": 1,
+            "max_trades_per_day": 5,
+            "max_open_positions": 1,
+            "max_consecutive_losses": 2,
+            "max_spread_pct": Decimal("15"),
+            "allowed_underlyings": ["SPY"],
+        },
+    )
+    brok = OptionsBrokerageService(
+        db,
+        api.keyring,
+        lambda *_: None,  # type: ignore[arg-type]
+    )
+    oms = OptionsOrderManager(
+        db,
+        brok,
+        cfg,
+        preview_secret=derive_preview_secret("unit-secret"),
+        quote_cache=cache,
+        server_live_enabled=False,
+    )
+    mr = OptionsMarketAndRiskService(
+        db,
+        brok,
+        cfg,
+        quote_cache=cache,
+        server_live_enabled=False,
+    )
+    await oms.reset_paper_account(
+        user, starting_capital=Decimal("2000"), slippage_bps=Decimal("0"), now=day1_ts
+    )
+
+    # Helper to open @ $1.00 and close @ $0.90 (net loss) at a given timestamp with close_reason
+    async def _execute_losing_roundtrip(base_ts: datetime, idx: int, reason: str) -> None:
+        cache.upsert_option_quote(
+            occ,
+            streamer_symbol=".SPY600",
+            bid=Decimal("0.98"),
+            ask=Decimal("1.00"),
+            bid_size=Decimal("50"),
+            ask_size=Decimal("50"),
+            quote_ts=base_ts,
+        )
+        prev = await oms.preview_order(
+            user,
+            occ_symbol=occ,
+            action="buy_to_open",
+            quantity=1,
+            limit_price=Decimal("1.00"),
+            now=base_ts,
+        )
+        assert prev.decision.approved is True, prev.decision.reasons
+        assert prev.preview_token is not None
+        await oms.submit_order(
+            user,
+            occ_symbol=occ,
+            action="buy_to_open",
+            quantity=1,
+            limit_price=Decimal("1.00"),
+            idempotency_key=f"loss-bto-{idx}",
+            preview_token=prev.preview_token,
+            confirmed=True,
+            now=base_ts,
+        )
+        open_pos = (
+            await db.execute(
+                select(OptionsPosition).where(
+                    OptionsPosition.user_id == user.id,
+                    OptionsPosition.closed_at.is_(None),
+                )
+            )
+        ).scalar_one()
+
+        close_ts = base_ts + timedelta(minutes=10)
+        cache.upsert_option_quote(
+            occ,
+            streamer_symbol=".SPY600",
+            bid=Decimal("0.90"),
+            ask=Decimal("0.92"),
+            bid_size=Decimal("50"),
+            ask_size=Decimal("50"),
+            quote_ts=close_ts,
+        )
+        await oms.close_position(
+            user,
+            position_id=open_pos.id,
+            limit_price=Decimal("0.90"),
+            close_reason=reason,
+            now=close_ts,
+        )
+
+    # Day 1: 2 consecutive losing trades -> consecutive_losses == 2 on Day 1
+    await _execute_losing_roundtrip(day1_ts, 1, "underlying_invalidation")
+    await _execute_losing_roundtrip(day1_ts + timedelta(minutes=25), 2, "stop_threshold")
+
+    # Verify close_reason & exit_reason attribution on the first closed position/trade
+    closed_trades = list(
+        (
+            await db.execute(
+                select(OptionsTrade)
+                .where(OptionsTrade.user_id == user.id)
+                .order_by(OptionsTrade.closed_at.asc())
+            )
+        ).scalars()
+    )
+    assert len(closed_trades) == 2
+    assert closed_trades[0].exit_reason == "underlying_invalidation"
+    assert closed_trades[1].exit_reason == "stop_threshold"
+
+    closed_positions = list(
+        (
+            await db.execute(
+                select(OptionsPosition)
+                .where(OptionsPosition.user_id == user.id)
+                .order_by(OptionsPosition.closed_at.asc())
+            )
+        ).scalars()
+    )
+    assert closed_positions[0].close_reason == "underlying_invalidation"
+    assert closed_positions[1].close_reason == "stop_threshold"
+
+    # Still on Day 1 (+50m): consecutive_losses == 2 blocks a 3rd entry on Day 1
+    day1_late = day1_ts + timedelta(minutes=50)
+    pf_day1_mr, _ = await mr.build_portfolio_state(user, prof, now=day1_late)
+    assert pf_day1_mr.consecutive_losses == 2
+    cache.upsert_option_quote(
+        occ,
+        streamer_symbol=".SPY600",
+        bid=Decimal("0.98"),
+        ask=Decimal("1.00"),
+        quote_ts=day1_late,
+    )
+    prev_day1_blocked = await oms.preview_order(
+        user,
+        occ_symbol=occ,
+        action="buy_to_open",
+        quantity=1,
+        limit_price=Decimal("1.00"),
+        now=day1_late,
+    )
+    assert prev_day1_blocked.decision.approved is False
+    assert any("consecutive losses" in r for r in prev_day1_blocked.decision.reasons)
+
+    # Day 2 (next RTH session): consecutive_losses resets to 0 — NO cross-day deadlock!
+    pf_day2_mr, _ = await mr.build_portfolio_state(user, prof, now=day2_ts)
+    assert pf_day2_mr.consecutive_losses == 0
+    cache.upsert_option_quote(
+        occ,
+        streamer_symbol=".SPY600",
+        bid=Decimal("0.98"),
+        ask=Decimal("1.00"),
+        quote_ts=day2_ts,
+    )
+    prev_day2_ok = await oms.preview_order(
+        user,
+        occ_symbol=occ,
+        action="buy_to_open",
+        quantity=1,
+        limit_price=Decimal("1.00"),
+        now=day2_ts,
+    )
+    assert prev_day2_ok.decision.approved is True, prev_day2_ok.decision.reasons

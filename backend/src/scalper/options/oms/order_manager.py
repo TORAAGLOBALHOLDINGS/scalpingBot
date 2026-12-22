@@ -282,6 +282,8 @@ class OptionsOrderManager:
 
         consec_losses = 0
         for tr in recent_trades:
+            if tr.closed_at.astimezone(tz).date() != today_local:
+                continue
             if tr.net_pnl < 0:
                 consec_losses += 1
             else:
@@ -505,6 +507,7 @@ class OptionsOrderManager:
         stop_threshold_pct: Decimal | None = None,
         underlying_invalidation_price: Decimal | None = None,
         max_hold_minutes: int | None = None,
+        close_reason: str | None = None,
         bypass_preview_for_reduce_only: bool = False,
         now: datetime | None = None,
     ) -> tuple[OptionsOrder, bool]:
@@ -640,7 +643,7 @@ class OptionsOrderManager:
             underlying_invalidation_price=underlying_invalidation_price,
             max_hold_minutes=max_hold_minutes,
             submitted_at=ts,
-            raw_broker={},
+            raw_broker={"close_reason": close_reason} if close_reason else {},
         )
         self.db.add(order)
         await self.db.flush()
@@ -1059,6 +1062,7 @@ class OptionsOrderManager:
         *,
         limit_price: Decimal | None = None,
         quantity: int | None = None,
+        close_reason: str | None = None,
         now: datetime | None = None,
     ) -> OptionsOrder:
         """Submit a reduce-only ``SELL_TO_CLOSE`` limit order (allowed when Kill Switch active)."""
@@ -1097,6 +1101,7 @@ class OptionsOrderManager:
             idempotency_key=idem,
             preview_token=None,
             confirmed=True,
+            close_reason=close_reason,
             bypass_preview_for_reduce_only=True,
             now=ts,
         )

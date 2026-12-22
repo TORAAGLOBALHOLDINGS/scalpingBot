@@ -89,6 +89,7 @@ from scalper.options.services.journal_and_analytics import (
 )
 from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
 from scalper.options.services.overview import us_equity_options_session
+from scalper.options.strategies.base import OptionsStrategySignalCandidate
 from scalper.options.strategies.implementations import evaluate_strategy_bars
 from scalper.security.crypto import KeyRing
 
@@ -499,6 +500,7 @@ async def run_options_engine_cycle(
                         pos.id,
                         limit_price=exit_sig.limit_price,
                         quantity=exit_sig.quantity,
+                        close_reason=exit_sig.reason.value,
                         now=ts,
                     )
                     OPTIONS_ENGINE_EXITS.labels(reason=exit_sig.reason.value).inc()
@@ -663,6 +665,22 @@ async def run_options_engine_cycle(
         limits = OptionsRiskLimits.from_profile_model(prof)
         pf, _ = await mr.build_portfolio_state(user, prof, now=ts)
 
+        # Pass 1: Collect & ML-score all deduplicated candidate signals across enabled strategies
+        cycle_candidates: list[
+            tuple[
+                OptionsStrategy,
+                Decimal,
+                Decimal,
+                int,
+                bool,
+                OptionsStrategySignalCandidate,
+                str,
+                Decimal,
+                float | None,
+                str,
+                list[str],
+            ]
+        ] = []
         for strat in enabled_strats:
             ver = (
                 await db.execute(
@@ -679,6 +697,7 @@ async def run_options_engine_cycle(
             tp_pct = Decimal(str(exit_rules.get("profit_target_pct", "25")))
             sl_pct = Decimal(str(exit_rules.get("stop_threshold_pct", "30")))
             hold_m = int(exit_rules.get("max_hold_minutes", 120))
+            use_inv = bool(exit_rules.get("use_underlying_invalidation", True))
             min_ml_score = float((strat.risk_overrides or {}).get("min_ml_score", 0.45))
 
             for sym in strat.underlyings:
@@ -770,184 +789,50 @@ async def run_options_engine_cycle(
                                     ).quantize(Decimal("0.0001")),
                                 ),
                             )
-
-                # Pre-chain portfolio short-circuit (avoids redundant chain exploration when daily
-                # trade cap, max open positions, daily loss cap, or kill switch is already reached)
-                pf_block = _portfolio_entry_block_reason(pf, limits)
-                if pf_block is not None:
-                    db.add(
-                        OptionsSignal(
-                            user_id=user.id,
-                            strategy_id=strat.id,
-                            strategy_version=strat.active_version,
-                            underlying_symbol=cand.underlying_symbol,
-                            direction=cand.direction,
-                            signal_quality=effective_quality,
-                            underlying_price=cand.underlying_price,
-                            rationale={
-                                **cand.rationale,
-                                "bar_ts": bar_ts_iso,
-                                "outcome": "portfolio_limit_reached",
-                                "portfolio_block_reason": pf_block,
-                                "ml_status": ml_status,
-                                "ml_fallback_reasons": ml_fallback_reasons,
-                                "raw_signal_quality": str(cand.signal_quality),
-                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
-                                "deployed_model_id": (
-                                    str(active_paper_ml.id) if active_paper_ml is not None else None
-                                ),
-                            },
-                        )
+                cycle_candidates.append(
+                    (
+                        strat,
+                        tp_pct,
+                        sl_pct,
+                        hold_m,
+                        use_inv,
+                        cand,
+                        bar_ts_iso,
+                        effective_quality,
+                        ml_score,
+                        ml_status,
+                        ml_fallback_reasons,
                     )
-                    OPTIONS_ENGINE_SIGNALS.labels(
-                        strategy_kind=strat.strategy_kind.value,
-                        direction=cand.direction.value,
-                        outcome="portfolio_limit_reached",
-                    ).inc()
-                    stats["portfolio_blocked"] = stats.get("portfolio_blocked", 0) + 1
-                    continue
-
-                # Rank eligible contracts via Contract Selection Engine (enforces Risk Engine!)
-                try:
-                    rank_rep = await mr.rank_contracts_for_underlying(
-                        user,
-                        underlying=cand.underlying_symbol,
-                        desired_right=cand.direction,
-                        signal_quality=effective_quality,
-                        planned_stop_loss_pct=sl_pct,
-                        refresh_live=refresh_live_quotes,
-                        top_n=3,
-                        now=ts,
-                    )
-                except AppError as exc:
-                    db.add(
-                        OptionsSignal(
-                            user_id=user.id,
-                            strategy_id=strat.id,
-                            strategy_version=strat.active_version,
-                            underlying_symbol=cand.underlying_symbol,
-                            direction=cand.direction,
-                            signal_quality=effective_quality,
-                            underlying_price=cand.underlying_price,
-                            rationale={
-                                **cand.rationale,
-                                "bar_ts": bar_ts_iso,
-                                "outcome": "chain_unavailable",
-                                "error_code": exc.code,
-                                "ml_status": ml_status,
-                                "ml_fallback_reasons": ml_fallback_reasons,
-                                "raw_signal_quality": str(cand.signal_quality),
-                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
-                                "deployed_model_id": (
-                                    str(active_paper_ml.id) if active_paper_ml is not None else None
-                                ),
-                            },
-                        )
-                    )
-                    OPTIONS_ENGINE_SIGNALS.labels(
-                        strategy_kind=strat.strategy_kind.value,
-                        direction=cand.direction.value,
-                        outcome="chain_unavailable",
-                    ).inc()
-                    continue
-                if not rank_rep.ranked:
-                    top_rejections = dict(
-                        sorted(
-                            rank_rep.rejection_counts.items(),
-                            key=lambda kv: kv[1],
-                            reverse=True,
-                        )[:6]
-                    )
-                    db.add(
-                        OptionsSignal(
-                            user_id=user.id,
-                            strategy_id=strat.id,
-                            strategy_version=strat.active_version,
-                            underlying_symbol=cand.underlying_symbol,
-                            direction=cand.direction,
-                            signal_quality=effective_quality,
-                            underlying_price=cand.underlying_price,
-                            rationale={
-                                **cand.rationale,
-                                "bar_ts": bar_ts_iso,
-                                "outcome": "no_eligible_contract",
-                                "contracts_evaluated": rank_rep.evaluated_count,
-                                "rejection_counts": top_rejections,
-                                "ml_status": ml_status,
-                                "ml_fallback_reasons": ml_fallback_reasons,
-                                "raw_signal_quality": str(cand.signal_quality),
-                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
-                                "deployed_model_id": (
-                                    str(active_paper_ml.id) if active_paper_ml is not None else None
-                                ),
-                            },
-                        )
-                    )
-                    OPTIONS_ENGINE_SIGNALS.labels(
-                        strategy_kind=strat.strategy_kind.value,
-                        direction=cand.direction.value,
-                        outcome="no_eligible_contract",
-                    ).inc()
-                    continue
-
-                top = rank_rep.ranked[0]
-                if top.leg.ask is None or top.leg.ask <= 0:
-                    continue
-
-                prev = await oms.preview_order(
-                    user,
-                    occ_symbol=top.leg.occ_symbol,
-                    action=OptionsOrderAction.BUY_TO_OPEN.value,
-                    quantity=1,
-                    limit_price=top.leg.ask,
-                    planned_stop_loss_pct=sl_pct,
-                    now=ts,
                 )
-                if not prev.decision.approved or prev.preview_token is None:
-                    db.add(
-                        OptionsSignal(
-                            user_id=user.id,
-                            strategy_id=strat.id,
-                            strategy_version=strat.active_version,
-                            underlying_symbol=cand.underlying_symbol,
-                            direction=cand.direction,
-                            occ_symbol=top.leg.occ_symbol,
-                            signal_quality=effective_quality,
-                            underlying_price=cand.underlying_price,
-                            rationale={
-                                **cand.rationale,
-                                "bar_ts": bar_ts_iso,
-                                "outcome": "risk_rejected",
-                                "reasons": prev.decision.reasons,
-                                "raw_signal_quality": str(cand.signal_quality),
-                                "ml_score": round(ml_score, 4) if ml_score is not None else None,
-                            },
-                        )
-                    )
-                    OPTIONS_ENGINE_SIGNALS.labels(
-                        strategy_kind=strat.strategy_kind.value,
-                        direction=cand.direction.value,
-                        outcome="risk_rejected",
-                    ).inc()
-                    continue
 
-                idem = f"auto-{strat.id}-{top.leg.occ_symbol}-{ts.strftime('%Y%m%d%H%M')}"
-                submitted_order, _created = await oms.submit_order(
-                    user,
-                    occ_symbol=top.leg.occ_symbol,
-                    action=OptionsOrderAction.BUY_TO_OPEN.value,
-                    quantity=1,
-                    limit_price=top.leg.ask,
-                    idempotency_key=idem,
-                    preview_token=prev.preview_token,
-                    confirmed=True,  # Paper-only loop (live is never auto-triggered here!)
-                    strategy_id=strat.id,
-                    profit_target_pct=tp_pct,
-                    stop_threshold_pct=sl_pct,
-                    underlying_invalidation_price=cand.invalidation_price,
-                    max_hold_minutes=hold_m,
-                    now=ts,
-                )
+        # Pass 2: Rank highest-conviction, liquid-ETF candidates first so single-slot capital is
+        # never consumed by a weak/wide-spread setup when a better signal fires simultaneously
+        liquid_core = {"SPY", "QQQ", "IWM", "XLF"}
+        cycle_candidates.sort(
+            key=lambda item: (
+                item[7],
+                1 if item[5].underlying_symbol.upper() in liquid_core else 0,
+            ),
+            reverse=True,
+        )
+
+        for (
+            strat,
+            tp_pct,
+            sl_pct,
+            hold_m,
+            use_inv,
+            cand,
+            bar_ts_iso,
+            effective_quality,
+            ml_score,
+            ml_status,
+            ml_fallback_reasons,
+        ) in cycle_candidates:
+            # Pre-chain portfolio short-circuit (avoids redundant chain exploration when daily
+            # trade cap, max open positions, daily loss cap, or kill switch is already reached)
+            pf_block = _portfolio_entry_block_reason(pf, limits)
+            if pf_block is not None:
                 db.add(
                     OptionsSignal(
                         user_id=user.id,
@@ -955,18 +840,16 @@ async def run_options_engine_cycle(
                         strategy_version=strat.active_version,
                         underlying_symbol=cand.underlying_symbol,
                         direction=cand.direction,
-                        occ_symbol=top.leg.occ_symbol,
                         signal_quality=effective_quality,
                         underlying_price=cand.underlying_price,
-                        acted_order_id=submitted_order.id,
                         rationale={
                             **cand.rationale,
                             "bar_ts": bar_ts_iso,
-                            "outcome": "paper_order_submitted",
+                            "outcome": "portfolio_limit_reached",
+                            "portfolio_block_reason": pf_block,
                             "ml_status": ml_status,
                             "ml_fallback_reasons": ml_fallback_reasons,
                             "raw_signal_quality": str(cand.signal_quality),
-                            "effective_signal_quality": str(effective_quality),
                             "ml_score": round(ml_score, 4) if ml_score is not None else None,
                             "deployed_model_id": (
                                 str(active_paper_ml.id) if active_paper_ml is not None else None
@@ -977,10 +860,185 @@ async def run_options_engine_cycle(
                 OPTIONS_ENGINE_SIGNALS.labels(
                     strategy_kind=strat.strategy_kind.value,
                     direction=cand.direction.value,
-                    outcome="paper_order_submitted",
+                    outcome="portfolio_limit_reached",
                 ).inc()
-                stats["entries_submitted"] += 1
-                pf, _ = await mr.build_portfolio_state(user, prof, now=ts)
+                stats["portfolio_blocked"] = stats.get("portfolio_blocked", 0) + 1
+                continue
+
+            # Rank eligible contracts via Contract Selection Engine (enforces Risk Engine!)
+            try:
+                rank_rep = await mr.rank_contracts_for_underlying(
+                    user,
+                    underlying=cand.underlying_symbol,
+                    desired_right=cand.direction,
+                    signal_quality=effective_quality,
+                    planned_stop_loss_pct=sl_pct,
+                    refresh_live=refresh_live_quotes,
+                    top_n=3,
+                    now=ts,
+                )
+            except AppError as exc:
+                db.add(
+                    OptionsSignal(
+                        user_id=user.id,
+                        strategy_id=strat.id,
+                        strategy_version=strat.active_version,
+                        underlying_symbol=cand.underlying_symbol,
+                        direction=cand.direction,
+                        signal_quality=effective_quality,
+                        underlying_price=cand.underlying_price,
+                        rationale={
+                            **cand.rationale,
+                            "bar_ts": bar_ts_iso,
+                            "outcome": "chain_unavailable",
+                            "error_code": exc.code,
+                            "ml_status": ml_status,
+                            "ml_fallback_reasons": ml_fallback_reasons,
+                            "raw_signal_quality": str(cand.signal_quality),
+                            "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                            "deployed_model_id": (
+                                str(active_paper_ml.id) if active_paper_ml is not None else None
+                            ),
+                        },
+                    )
+                )
+                OPTIONS_ENGINE_SIGNALS.labels(
+                    strategy_kind=strat.strategy_kind.value,
+                    direction=cand.direction.value,
+                    outcome="chain_unavailable",
+                ).inc()
+                continue
+            if not rank_rep.ranked:
+                top_rejections = dict(
+                    sorted(
+                        rank_rep.rejection_counts.items(),
+                        key=lambda kv: kv[1],
+                        reverse=True,
+                    )[:6]
+                )
+                db.add(
+                    OptionsSignal(
+                        user_id=user.id,
+                        strategy_id=strat.id,
+                        strategy_version=strat.active_version,
+                        underlying_symbol=cand.underlying_symbol,
+                        direction=cand.direction,
+                        signal_quality=effective_quality,
+                        underlying_price=cand.underlying_price,
+                        rationale={
+                            **cand.rationale,
+                            "bar_ts": bar_ts_iso,
+                            "outcome": "no_eligible_contract",
+                            "contracts_evaluated": rank_rep.evaluated_count,
+                            "rejection_counts": top_rejections,
+                            "ml_status": ml_status,
+                            "ml_fallback_reasons": ml_fallback_reasons,
+                            "raw_signal_quality": str(cand.signal_quality),
+                            "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                            "deployed_model_id": (
+                                str(active_paper_ml.id) if active_paper_ml is not None else None
+                            ),
+                        },
+                    )
+                )
+                OPTIONS_ENGINE_SIGNALS.labels(
+                    strategy_kind=strat.strategy_kind.value,
+                    direction=cand.direction.value,
+                    outcome="no_eligible_contract",
+                ).inc()
+                continue
+
+            top = rank_rep.ranked[0]
+            if top.leg.ask is None or top.leg.ask <= 0:
+                continue
+
+            prev = await oms.preview_order(
+                user,
+                occ_symbol=top.leg.occ_symbol,
+                action=OptionsOrderAction.BUY_TO_OPEN.value,
+                quantity=1,
+                limit_price=top.leg.ask,
+                planned_stop_loss_pct=sl_pct,
+                now=ts,
+            )
+            if not prev.decision.approved or prev.preview_token is None:
+                db.add(
+                    OptionsSignal(
+                        user_id=user.id,
+                        strategy_id=strat.id,
+                        strategy_version=strat.active_version,
+                        underlying_symbol=cand.underlying_symbol,
+                        direction=cand.direction,
+                        occ_symbol=top.leg.occ_symbol,
+                        signal_quality=effective_quality,
+                        underlying_price=cand.underlying_price,
+                        rationale={
+                            **cand.rationale,
+                            "bar_ts": bar_ts_iso,
+                            "outcome": "risk_rejected",
+                            "reasons": prev.decision.reasons,
+                            "raw_signal_quality": str(cand.signal_quality),
+                            "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                        },
+                    )
+                )
+                OPTIONS_ENGINE_SIGNALS.labels(
+                    strategy_kind=strat.strategy_kind.value,
+                    direction=cand.direction.value,
+                    outcome="risk_rejected",
+                ).inc()
+                continue
+
+            idem = f"auto-{strat.id}-{top.leg.occ_symbol}-{ts.strftime('%Y%m%d%H%M')}"
+            submitted_order, _created = await oms.submit_order(
+                user,
+                occ_symbol=top.leg.occ_symbol,
+                action=OptionsOrderAction.BUY_TO_OPEN.value,
+                quantity=1,
+                limit_price=top.leg.ask,
+                idempotency_key=idem,
+                preview_token=prev.preview_token,
+                confirmed=True,  # Paper-only loop (live is never auto-triggered here!)
+                strategy_id=strat.id,
+                profit_target_pct=tp_pct,
+                stop_threshold_pct=sl_pct,
+                underlying_invalidation_price=cand.invalidation_price if use_inv else None,
+                max_hold_minutes=hold_m,
+                now=ts,
+            )
+            db.add(
+                OptionsSignal(
+                    user_id=user.id,
+                    strategy_id=strat.id,
+                    strategy_version=strat.active_version,
+                    underlying_symbol=cand.underlying_symbol,
+                    direction=cand.direction,
+                    occ_symbol=top.leg.occ_symbol,
+                    signal_quality=effective_quality,
+                    underlying_price=cand.underlying_price,
+                    acted_order_id=submitted_order.id,
+                    rationale={
+                        **cand.rationale,
+                        "bar_ts": bar_ts_iso,
+                        "outcome": "paper_order_submitted",
+                        "ml_status": ml_status,
+                        "ml_fallback_reasons": ml_fallback_reasons,
+                        "raw_signal_quality": str(cand.signal_quality),
+                        "effective_signal_quality": str(effective_quality),
+                        "ml_score": round(ml_score, 4) if ml_score is not None else None,
+                        "deployed_model_id": (
+                            str(active_paper_ml.id) if active_paper_ml is not None else None
+                        ),
+                    },
+                )
+            )
+            OPTIONS_ENGINE_SIGNALS.labels(
+                strategy_kind=strat.strategy_kind.value,
+                direction=cand.direction.value,
+                outcome="paper_order_submitted",
+            ).inc()
+            stats["entries_submitted"] += 1
+            pf, _ = await mr.build_portfolio_state(user, prof, now=ts)
 
         await db.commit()
 

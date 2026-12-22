@@ -290,6 +290,8 @@ class OptionsMarketAndRiskService:
 
         consec_losses = 0
         for tr in recent_trades:
+            if tr.closed_at.astimezone(tz).date() != today_local:
+                continue
             if tr.net_pnl < 0:
                 consec_losses += 1
             else:
