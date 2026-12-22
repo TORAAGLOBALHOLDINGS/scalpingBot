@@ -737,7 +737,10 @@ async def test_same_day_consecutive_losses_reset_next_session_and_close_reason_p
         now=day1_late,
     )
     assert prev_day1_blocked.decision.approved is False
-    assert any("consecutive losses" in r for r in prev_day1_blocked.decision.reasons)
+    assert any(
+        "daily_loss_and_streak" in r and "losses in a row" in r
+        for r in prev_day1_blocked.decision.reasons
+    )
 
     # Day 2 (next RTH session): consecutive_losses resets to 0 — NO cross-day deadlock!
     pf_day2_mr, _ = await mr.build_portfolio_state(user, prof, now=day2_ts)
