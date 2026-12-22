@@ -28,6 +28,7 @@ from scalper.agents.risk_validator import (
     AgentRiskAssessment,
     AgentTradeRiskValidator,
     GoldAgentRiskProfile,
+    _floor_to_step,
     resolve_product_rules,
 )
 from scalper.ai_providers.schemas import DecisionAction, TradeDecisionOutput
@@ -404,6 +405,7 @@ class TradeApprovalGateway:
         expected_px = quote.bid if side is Side.SELL else quote.ask
         fee_rate = profile.commission_bps / Decimal("10000")
         fees = FeeModel(maker_rate=fee_rate, taker_rate=fee_rate)
+        exec_qty = assess.position_size
 
         if row.operating_mode == "live":
             if not self.live_trading_enabled:
@@ -523,8 +525,28 @@ class TradeApprovalGateway:
                 quote_asset=rules.quote_asset,
                 base_asset=rules.base_asset,
             )
+            paper_slip_bps = Decimal("1")
+            if side is Side.BUY:
+                # Cap to what the paper wallet can actually afford at the slipped ask incl. fees.
+                unit_cost = (
+                    quote.ask
+                    * (Decimal(1) + paper_slip_bps / Decimal("10000"))
+                    * (Decimal(1) + fee_rate)
+                )
+                affordable = _floor_to_step(
+                    wallet.avail(rules.quote_asset) / unit_cost, rules.base_increment
+                )
+                exec_qty = min(exec_qty, affordable)
+                if exec_qty < rules.base_min_size:
+                    row.approval_status = "risk_rejected"
+                    row.rejection_reason = "insufficient_paper_balance"
+                    await self.db.flush()
+                    raise ApprovalGatewayError(
+                        "insufficient_paper_balance",
+                        "Paper wallet cannot afford the minimum lot at the current ask.",
+                    )
             book = OrderBook(row.symbol)
-            depth_qty = max(Decimal("1000"), assess.position_size * Decimal(10))
+            depth_qty = max(Decimal("1000"), exec_qty * Decimal(10))
             book.apply_snapshot(
                 (
                     BookLevel(BookSide.BID, quote.bid, depth_qty),
@@ -537,7 +559,7 @@ class TradeApprovalGateway:
                 fees=fees,
                 wallet=wallet,
                 book_provider=lambda: book,
-                slippage=PaperSlippageConfig(extra_slippage_bps=Decimal("1")),
+                slippage=PaperSlippageConfig(extra_slippage_bps=paper_slip_bps),
             )
             om = OrderManager(paper_ex, rules, event_source=OrderEventSource.PAPER)
             res = await om.submit(
@@ -548,7 +570,7 @@ class TradeApprovalGateway:
                     symbol=row.symbol,
                     side=side,
                     order_type=order_type,
-                    quantity=assess.position_size,
+                    quantity=exec_qty,
                     expected_price=expected_px,
                     price=limit_px,
                     time_in_force=TimeInForce.GTC
@@ -566,12 +588,13 @@ class TradeApprovalGateway:
         # Refresh row after OrderManager internal commits
         row = await self.get_decision(user, decision_id)
         row.executed_order_id = str(res.order.id)
-        row.quantity = assess.position_size
-        row.approval_status = (
-            "executed"
-            if res.order.state.value in {"filled", "accepted", "partially_filled"}
-            else "execution_rejected"
-        )
+        row.quantity = exec_qty
+        executed = res.order.filled_qty > 0 or res.order.state.value in {
+            "filled",
+            "accepted",
+            "partially_filled",
+        }
+        row.approval_status = "executed" if executed else "execution_rejected"
         if row.approval_status == "execution_rejected":
             row.rejection_reason = res.order.state_reason or f"order_{res.order.state.value}"
 
@@ -588,7 +611,7 @@ class TradeApprovalGateway:
                 "operating_mode": row.operating_mode,
                 "order_id": str(res.order.id),
                 "order_state": res.order.state.value,
-                "quantity": str(assess.position_size),
+                "quantity": str(exec_qty),
             },
         )
         await self.db.flush()

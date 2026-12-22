@@ -544,11 +544,13 @@ class AgentTradeRiskValidator:
         fee_rate = profile.commission_bps / Decimal("10000")
         unit_loss_with_fees = unit_risk + (entry_px * fee_rate * Decimal(2))
         raw_qty = risk_budget_usd / unit_loss_with_fees if unit_loss_with_fees > 0 else Decimal(0)
+        # Keep a 0.5% cash buffer so fill-time slippage/spread cannot make the order unaffordable.
+        spendable_cash = avail_cash * Decimal("0.995")
         max_notional_cap = min(
             profile.max_position_notional_usd,
             profile.max_instrument_exposure_usd,
             profile.max_strategy_exposure_usd,
-            avail_cash / (Decimal(1) + fee_rate),
+            spendable_cash / (Decimal(1) + fee_rate),
         )
         max_qty_by_notional = max_notional_cap / entry_px if entry_px > 0 else Decimal(0)
         capped_qty = min(
