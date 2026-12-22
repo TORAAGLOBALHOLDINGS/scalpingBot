@@ -150,6 +150,7 @@ nav:
       - "ADR-001: Exchange Selection": adr/ADR-001-exchange-selection.md
   - Scalping Trading:
       - Venues & Market Data (Coinbase & Alpaca): scalping/venues-and-market-data.md
+      - Spot Gold (XAU/USD) & MT5 Bridge: scalping/gold-trading-and-mt5.md
       - Strategies, Indicators & Regime Filters: scalping/strategies-and-indicators.md
       - 18-Check Risk Engine, OMS & Reconciler: scalping/risk-execution-and-reconciliation.md
   - Options Trading:
@@ -167,6 +168,7 @@ nav:
       - 15m PSI Drift Monitoring: model-monitoring-guide.md
       - Grounded GenAI Studio: genai-studio-guide.md
       - AI Providers Vault & Budgets: ai-ml/ai-providers-and-settings.md
+      - AI Agents & Approval Gateway: ai-ml/ai-agents-and-approval-gateway.md
       - Options AI/ML Research & Fallback: ai-ml/options-ml-and-genai.md
   - Reference:
       - REST & SSE API Reference: reference/api-reference.md

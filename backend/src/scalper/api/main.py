@@ -14,6 +14,7 @@ from scalper.api.middleware import RequestContextMiddleware
 from scalper.api.routers import (
     admin,
     ai,
+    ai_agents,
     ai_providers,
     auth,
     backtests,
@@ -81,6 +82,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(backtests.router)
     app.include_router(ai.router)
     app.include_router(ai_providers.router)
+    app.include_router(ai_agents.router)
     app.include_router(studio.router)
     app.include_router(stream.router)
     # Options Trading domain (strictly separated; additive router only).

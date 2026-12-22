@@ -22,6 +22,7 @@ from scalper.strategies.equity_session_momentum import (
     EquitySessionMomentumParams,
     EquitySessionMomentumStrategy,
 )
+from scalper.strategies.gold_intraday import GoldIntradayParams, GoldIntradayStrategy
 from scalper.strategies.high_beta_breakout import (
     HighBetaBreakoutParams,
     HighBetaBreakoutStrategy,
@@ -212,6 +213,30 @@ STRATEGIES: dict[str, StrategySpec] = {
                 "min_volume_ratio": 1.25,
                 "min_atr_pct": 0.0007,
                 "max_atr_pct": 0.0220,
+            },
+        },
+    ),
+    "gold_intraday": StrategySpec(
+        code="gold_intraday",
+        version=1,
+        name="Gold (XAU/USD) Multi-Session Intraday & Structure Scalper",
+        description=(
+            "Multi-mode Spot Gold (XAU/USD) day-trading strategy supporting EMA trend following, "
+            "breakout & retest, momentum scalping, liquidity-sweep reversal, S/R reversal, VWAP "
+            "mean reversion, and London/New York session breakouts on 24/5 metals hours."
+        ),
+        params_model=GoldIntradayParams,
+        build=lambda p, s: GoldIntradayStrategy(p, s),
+        supported_asset_classes=frozenset({AssetClass.COMMODITY, AssetClass.FOREX}),
+        supported_instrument_types=frozenset(
+            {InstrumentType.COMMODITY_SPOT, InstrumentType.FOREX_SPOT}
+        ),
+        default_params_by_symbol={
+            "XAU/USD": {
+                "min_momentum": 0.0003,
+                "min_volume_ratio": 0.95,
+                "min_atr_pct": 0.0002,
+                "max_atr_pct": 0.012,
             },
         },
     ),

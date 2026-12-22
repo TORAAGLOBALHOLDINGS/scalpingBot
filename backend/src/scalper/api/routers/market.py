@@ -85,7 +85,7 @@ async def candles(
     settings: SettingsDep,
     db: DbSession,
     symbol: str | None = None,
-    interval: Annotated[str, Query(pattern="^(1m|5m|15m|1h)$")] = "1m",
+    interval: Annotated[str, Query(pattern="^(1m|3m|5m|15m|30m|1h|4h|1d)$")] = "1m",
     limit: Annotated[int, Query(ge=1, le=1500)] = 300,
     before: datetime | None = None,
 ) -> list[CandleOut]:
