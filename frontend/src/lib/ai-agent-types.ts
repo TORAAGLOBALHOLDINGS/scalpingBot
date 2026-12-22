@@ -244,3 +244,185 @@ export interface GlobalAgentRiskProfile {
   cooldown_minutes_after_loss: number;
   allow_short_entries: boolean;
 }
+
+export interface AITradeReview {
+  id: string;
+  agent_id: string | null;
+  domain: "gold" | "spot" | "options";
+  trade_ref_id: string;
+  symbol: string;
+  provider: string;
+  model: string;
+  entry_valid: boolean;
+  strategy_followed: boolean;
+  regime_accurate: boolean;
+  stop_appropriate: boolean;
+  exit_appropriate: boolean;
+  ai_value_added: boolean;
+  mfe_quote: string | null;
+  mae_quote: string | null;
+  slippage_bps: string | null;
+  summary: string;
+  contributing_factors: string[];
+  observations: string[];
+  advisory_only: boolean;
+  created_at: string;
+}
+
+export interface TradeJournalEntry {
+  id: string;
+  domain: "gold" | "spot" | "options";
+  trade_ref_id: string;
+  symbol: string;
+  strategy_code: string;
+  trading_mode: string;
+  agent_id: string | null;
+  decision_id: string | null;
+  review_id: string | null;
+  provider: string | null;
+  model: string | null;
+  side: string;
+  entry_time: string;
+  exit_time: string;
+  entry_price: string;
+  exit_price: string;
+  quantity: string;
+  stop_loss: string | null;
+  take_profit: string | null;
+  fees: string;
+  gross_pnl: string;
+  net_pnl: string;
+  return_pct: string;
+  outcome: "win" | "loss" | "breakeven" | string;
+  exit_reason: string;
+  mfe_quote: string | null;
+  mae_quote: string | null;
+  slippage_bps: string | null;
+  market_regime: string | null;
+  entry_reasoning: string[];
+  ai_recommendation: Record<string, unknown>;
+  risk_assessment: Record<string, unknown>;
+  data_quality: {
+    excursion_source?: string;
+    bars_sampled?: number;
+    quotes_sampled?: number;
+    underlying_symbol?: string;
+    option_right?: string;
+    strike?: string;
+    expiration_date?: string;
+    [key: string]: unknown;
+  };
+  notes: string | null;
+  review: AITradeReview | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TradeJournalListResponse {
+  entries: TradeJournalEntry[];
+  total_entries: number;
+  reviewed_count: number;
+  net_pnl_quote: string;
+}
+
+export interface JournalReviewResponse {
+  entry: TradeJournalEntry;
+  review: AITradeReview;
+  run: AIAgentRun;
+}
+
+export interface AgentPerformanceRow {
+  agent_id: string | null;
+  agent_name: string;
+  agent_type: string;
+  provider: string;
+  model: string;
+  operating_mode: string;
+  runs_count: number;
+  succeeded_runs: number;
+  failed_runs: number;
+  avg_latency_ms: number;
+  total_tokens: number;
+  proposals_count: number;
+  risk_approved_count: number;
+  risk_approval_rate: string;
+  closed_trades: number;
+  wins: number;
+  losses: number;
+  breakevens: number;
+  win_rate: string;
+  gross_pnl_usd: string;
+  trading_fees_usd: string;
+  net_trading_pnl_usd: string;
+  ai_api_cost_usd: string;
+  net_pnl_after_ai_costs_usd: string;
+}
+
+export interface AgentPerformanceReport {
+  total_journaled_trades: number;
+  total_ai_attributed_trades: number;
+  total_non_ai_trades: number;
+  total_trading_net_pnl_usd: string;
+  total_ai_spend_usd: string;
+  net_platform_pnl_after_ai_usd: string;
+  agents: AgentPerformanceRow[];
+  non_ai_baseline: AgentPerformanceRow;
+}
+
+export interface StrategyComparisonVariant {
+  variant_id: string;
+  label: string;
+  variant_kind: string;
+  provider: string;
+  model: string;
+  agent_id: string | null;
+  uses_historical_llm: boolean;
+  starting_capital_quote: string;
+  ending_equity_quote: string;
+  total_return_pct: string;
+  net_profit_quote: string;
+  gross_profit_quote: string;
+  gross_loss_quote: string;
+  total_gross_pnl_quote: string;
+  total_fees_quote: string;
+  total_slippage_quote: string;
+  win_rate: string;
+  profit_factor: string | null;
+  max_drawdown_quote: string;
+  max_drawdown_pct: string;
+  sharpe_ratio: number | null;
+  sortino_ratio: number | null;
+  avg_win_quote: string;
+  avg_loss_quote: string;
+  expectancy_quote: string;
+  trade_count: number;
+  wins: number;
+  losses: number;
+  breakevens: number;
+  avg_hold_seconds: number;
+  max_consecutive_wins: number;
+  max_consecutive_losses: number;
+  recovery_factor: string | null;
+  ai_evaluations_run: number;
+  ai_tokens_used: number;
+  ai_api_cost_usd: string;
+  net_profit_after_trading_and_ai_costs_quote: string;
+  net_return_after_ai_costs_pct: string;
+  sampled_equity_curve: Array<{ ts: string; equity: string; drawdown_pct: string }>;
+  notes: string[];
+}
+
+export interface StrategyComparisonReport {
+  symbol: string;
+  timeframe: string;
+  strategy_code: string;
+  candles_evaluated: number;
+  window_start: string;
+  window_end: string;
+  starting_capital_quote: string;
+  hypothetical: boolean;
+  disclaimer: string;
+  historical_llm_lookahead_disclosure: string;
+  best_variant_by_net_after_costs: string;
+  variants: StrategyComparisonVariant[];
+}

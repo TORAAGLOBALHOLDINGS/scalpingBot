@@ -134,6 +134,15 @@ groups:
           summary: "Scheduled Studio PSI monitoring evaluation error"
           description: "scalper-worker encountered an error evaluating one or more active Studio deployments."
 
+      - alert: AIProviderHighFailureRate
+        expr: increase(scalper_ai_provider_failures_total[15m]) > 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "AI provider {{ $labels.provider }} failure spike ({{ $labels.error_code }})"
+          description: "External LLM provider {{ $labels.provider }} returned >3 failures ({{ $labels.error_code }}) in 15m. Deterministic trading engines and RiskEngine remain unaffected; inspect AI Provider Settings."
+
   - name: scalper_options_trading
     interval: 15s
     rules:

@@ -237,6 +237,208 @@ test.describe("Scalper Critical Browser Journeys", () => {
         });
       }
 
+      if (path === "/api/journal" && method === "GET") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            entries: [
+              {
+                id: "e2e-journal-1",
+                domain: "gold",
+                trade_ref_id: "tr-gold-1",
+                symbol: "XAU/USD",
+                strategy_code: "gold_intraday",
+                trading_mode: "paper",
+                agent_id: "ag-gold-1",
+                decision_id: "dec-gold-1",
+                review_id: null,
+                provider: "openai",
+                model: "gpt-4.1-mini",
+                side: "buy",
+                entry_time: "2026-12-22T14:00:00Z",
+                exit_time: "2026-12-22T14:20:00Z",
+                entry_price: "2650.00",
+                exit_price: "2658.00",
+                quantity: "1",
+                stop_loss: "2646.00",
+                take_profit: "2658.00",
+                fees: "0.50",
+                gross_pnl: "8.00",
+                net_pnl: "7.50",
+                return_pct: "0.28",
+                outcome: "win",
+                exit_reason: "take_profit",
+                mfe_quote: "8.40",
+                mae_quote: "1.10",
+                slippage_bps: "1.20",
+                market_regime: "bullish_trend",
+                entry_reasoning: ["London breakout confirmed above VWAP"],
+                ai_recommendation: {},
+                risk_assessment: {},
+                data_quality: { excursion_source: "stored_ohlcv_candles" },
+                notes: null,
+                review: null,
+                created_at: "2026-12-22T14:20:00Z",
+                updated_at: "2026-12-22T14:20:00Z",
+              },
+            ],
+            total_entries: 1,
+            reviewed_count: 0,
+            net_pnl_quote: "7.50",
+          }),
+        });
+      }
+
+      if (path === "/api/journal/e2e-journal-1/review" && method === "POST") {
+        const rev = {
+          id: "rev-e2e-1",
+          agent_id: "ag-rev-1",
+          domain: "gold",
+          trade_ref_id: "tr-gold-1",
+          symbol: "XAU/USD",
+          provider: "openai",
+          model: "gpt-4.1-mini",
+          entry_valid: true,
+          strategy_followed: true,
+          regime_accurate: true,
+          stop_appropriate: true,
+          exit_appropriate: true,
+          ai_value_added: true,
+          mfe_quote: "8.40",
+          mae_quote: "1.10",
+          slippage_bps: "1.20",
+          summary: "E2E verified advisory review on Gold breakout trade.",
+          contributing_factors: ["Low adverse excursion"],
+          observations: ["Keep 2R minimum target during London overlap."],
+          advisory_only: true,
+          created_at: "2026-12-22T14:25:00Z",
+        };
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            entry: {
+              id: "e2e-journal-1",
+              domain: "gold",
+              trade_ref_id: "tr-gold-1",
+              symbol: "XAU/USD",
+              strategy_code: "gold_intraday",
+              trading_mode: "paper",
+              agent_id: "ag-gold-1",
+              decision_id: "dec-gold-1",
+              review_id: "rev-e2e-1",
+              provider: "openai",
+              model: "gpt-4.1-mini",
+              side: "buy",
+              entry_time: "2026-12-22T14:00:00Z",
+              exit_time: "2026-12-22T14:20:00Z",
+              entry_price: "2650.00",
+              exit_price: "2658.00",
+              quantity: "1",
+              stop_loss: "2646.00",
+              take_profit: "2658.00",
+              fees: "0.50",
+              gross_pnl: "8.00",
+              net_pnl: "7.50",
+              return_pct: "0.28",
+              outcome: "win",
+              exit_reason: "take_profit",
+              mfe_quote: "8.40",
+              mae_quote: "1.10",
+              slippage_bps: "1.20",
+              market_regime: "bullish_trend",
+              entry_reasoning: ["London breakout confirmed above VWAP"],
+              ai_recommendation: {},
+              risk_assessment: {},
+              data_quality: { excursion_source: "stored_ohlcv_candles" },
+              notes: null,
+              review: rev,
+              created_at: "2026-12-22T14:20:00Z",
+              updated_at: "2026-12-22T14:25:00Z",
+            },
+            review: rev,
+            run: {
+              id: "run-e2e-1",
+              agent_id: "ag-rev-1",
+              agent_version: 1,
+              trigger_type: "manual",
+              symbol: "XAU/USD",
+              timeframe: "5m",
+              provider: "openai",
+              model: "gpt-4.1-mini",
+              status: "succeeded",
+              context_summary: {},
+              output_payload: {},
+              prompt_tokens: 400,
+              completion_tokens: 120,
+              estimated_cost_usd: "0.0003",
+              latency_ms: 350,
+              error_message: null,
+              created_at: "2026-12-22T14:25:00Z",
+            },
+          }),
+        });
+      }
+
+      if (path === "/api/ai/agents" && method === "GET") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            agents: [],
+            supported_agent_types: ["gold_day_trading", "trade_review"],
+            operating_modes: ["analysis_only", "paper", "live"],
+            supported_timeframes: ["5m"],
+            gold_setups: [],
+            live_trading_enabled: false,
+            options_live_trading_enabled: false,
+          }),
+        });
+      }
+
+      if (path === "/api/ai/performance" && method === "GET") {
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            total_journaled_trades: 1,
+            total_ai_attributed_trades: 1,
+            total_non_ai_trades: 0,
+            total_trading_net_pnl_usd: "7.50",
+            total_ai_spend_usd: "0.0500",
+            net_platform_pnl_after_ai_usd: "7.45",
+            agents: [],
+            non_ai_baseline: {
+              agent_id: null,
+              agent_name: "Deterministic Strategies (Without AI Agent)",
+              agent_type: "deterministic_baseline",
+              provider: "none",
+              model: "deterministic_rules",
+              operating_mode: "paper_or_live",
+              runs_count: 0,
+              succeeded_runs: 0,
+              failed_runs: 0,
+              avg_latency_ms: 0,
+              total_tokens: 0,
+              proposals_count: 0,
+              risk_approved_count: 0,
+              risk_approval_rate: "0",
+              closed_trades: 0,
+              wins: 0,
+              losses: 0,
+              breakevens: 0,
+              win_rate: "0",
+              gross_pnl_usd: "0",
+              trading_fees_usd: "0",
+              net_trading_pnl_usd: "0",
+              ai_api_cost_usd: "0",
+              net_pnl_after_ai_costs_usd: "0",
+            },
+          }),
+        });
+      }
+
       return route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -271,5 +473,18 @@ test.describe("Scalper Critical Browser Journeys", () => {
     await page.getByTestId("export-trades-csv-btn").click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toContain("scalper_trades_");
+  });
+
+  test("renders synchronized Gold trade journal and runs advisory AI trade review", async ({
+    page,
+  }) => {
+    await page.goto("/dashboard/journal");
+    await expect(page.getByText(/Automatic Trade Journal & Advisory AI Coaching/i)).toBeVisible();
+    await expect(page.getByText("$8.40")).toBeVisible();
+    await page.getByRole("button", { name: /Generate AI Trade Review/i }).click();
+    await expect(
+      page.getByText(/E2E verified advisory review on Gold breakout trade/i),
+    ).toBeVisible();
+    await expect(page.getByText(/Advisory Only — No Auto-Mutation/i)).toBeVisible();
   });
 });

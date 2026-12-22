@@ -102,6 +102,20 @@ The Scalper FastAPI control plane (`scalper-api :8000`) exposes strictly typed R
 
 ---
 
-## 5. Domain 3 — AI Trading Studio Endpoints (`/api/studio/*`)
+## 5. Domain 3 — AI Trading Studio, AI Agents & Trade Journal Endpoints
 
 See **[AI Trading Studio Architecture](../ai-trading-studio-architecture.md)** for the complete 20-endpoint `/api/studio/*` specification covering Projects, SHA-256 Datasets, Anti-Leakage Feature Sets, Visual DAG & Sandboxed Python Strategies, Async Worker Experiments/HPO, Immutable Model Registry, 7-Gate Deployments & Rollback, 15m PSI Drift Monitoring, and Grounded Studio GenAI.
+
+### AI Providers, Versioned Agents, Approval Gateway & Trade Journal
+
+| Method & Path | Description |
+|---|---|
+| `GET /api/ai/providers`, `PUT /api/ai/providers/settings` | Encrypted OpenAI & Google Gemini vault status, RPM/daily/monthly USD spend caps, and opt-in fallback policy |
+| `POST/PUT/DELETE /api/ai/providers/credentials[/{id}]`, `POST /{provider}/test`, `GET /{provider}/models` | Envelope-encrypted API key lifecycle (`KeyRing`), live connection verification, and dynamic model catalog discovery |
+| `GET/POST /api/ai/agents`, `GET/PUT/DELETE /api/ai/agents/{id}`, `POST /{id}/duplicate` | Versioned 5-Agent CRUD (`gold_day_trading`, `options_trading`, `market_intelligence`, `strategy_evaluation`, `trade_review`) |
+| `POST /api/ai/agents/{id}/enable`, `disable`, `analyze`, `GET /{id}/runs`, `versions` | Mode-gated activation, event-driven/manual structured LLM evaluation, run history, and immutable config versions |
+| `POST /api/options/analyze` | Evaluates `OptionsTradingAgent` strictly over `ContractSelector`-whitelisted contracts (zero-LLM-cost `NO_TRADE` when empty) |
+| `GET /api/trading/decisions`, `POST /decisions/{id}/validate`, `approve`, `reject` | 3-Mode Trade Approval Gateway (`analysis_only`, `paper`, `live`) with fresh quote & risk revalidation on approval |
+| `GET/PUT /api/ai/risk-profile`, `GET /api/gold/overview` | Independent Gold/Spot AI risk profile and Spot Gold (`XAU/USD`) multi-timeframe (`1m`–`1d`) SMC & indicator dashboard |
+| `GET /api/journal`, `GET/PATCH /api/journal/{id}`, `POST /api/journal/{id}/review` | Automatic Spot/Gold/Options trade journaling (stored-data MFE/MAE & slippage), trader notes, and advisory `TradeReviewAgent` evaluation |
+| `GET /api/ai/performance`, `POST /api/ai/compare-strategies` | Per-agent vs. Non-AI net-of-API-cost performance attribution and causal Without-AI vs. AI-Validated vs. Multi-Provider backtest comparison |
