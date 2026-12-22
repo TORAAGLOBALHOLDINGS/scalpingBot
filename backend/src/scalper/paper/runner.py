@@ -46,7 +46,7 @@ from scalper.execution.order_manager import (
     OrderResult,
     OrderSubmission,
 )
-from scalper.execution.state_machine import OPEN_STATES
+from scalper.execution.state_machine import OPEN_STATES, UNRESOLVED_STATES
 from scalper.marketdata.health import FeedHealth
 from scalper.marketdata.models import Candle, TradeEvent
 from scalper.marketdata.orderbook import OrderBook
@@ -224,6 +224,23 @@ class PaperBotRunner(BaseBotRunner):
                     self.book.top(), feed_live=self.health.is_live, now=c.close_time
                 )
 
+    async def periodic_reconcile(
+        self, db: AsyncSession, *, now: datetime | None = None
+    ) -> list[OrderResult]:
+        """Self-heal any interrupted write-ahead SUBMITTED/UNKNOWN paper orders after 15s grace."""
+        results = await self.orders.reconcile_open_orders(
+            db,
+            bot_id=self.bot_id,
+            strategy_code=self.strategy_code,
+            unknown_grace=timedelta(seconds=15),
+            now=now,
+        )
+        if results:
+            top = self.book.top()
+            await self._save_wallet(db, mark_price=top.mid if top else None)
+            await db.commit()
+        return results
+
     async def on_trade(self, db: AsyncSession, ev: TradeEvent) -> list[OrderResult]:
         updates = self.exchange.on_trade(ev.price, ev.size, ev.ts)
         return await self._apply_passive_updates(db, updates)
@@ -276,6 +293,18 @@ class PaperBotRunner(BaseBotRunner):
             return None
 
         await self._expire_stale_entry_orders(db, now=ts)
+
+        # Self-heal any orphaned SUBMITTED/UNKNOWN paper order (e.g. interrupted exit leaving
+        # position stuck in CLOSING) before evaluating exits and entries.
+        unresolved = (
+            await db.execute(
+                select(Order.id)
+                .where(Order.bot_id == self.bot_id, Order.state.in_(list(UNRESOLVED_STATES)))
+                .limit(1)
+            )
+        ).first()
+        if unresolved is not None:
+            await self.periodic_reconcile(db, now=ts)
 
         # 1. Check exits first if a position is open.
         pos = await get_active_position(db, self.bot_id, self.symbol)
@@ -473,6 +502,8 @@ class PaperBotRunner(BaseBotRunner):
         if top is None:
             return None
 
+        ratcheted = self._maybe_ratchet_position_stop(active_pos, top.best_bid)
+
         view = PositionView(
             symbol=self.symbol,
             quantity=active_pos.quantity,
@@ -488,6 +519,8 @@ class PaperBotRunner(BaseBotRunner):
                 db, bot=bot, acc_state=acc_state, bid=top.best_bid
             )
         if exit_sig is None:
+            if ratcheted:
+                await db.commit()
             return None
 
         canceled_buys = await self.cancel_all_open_orders(

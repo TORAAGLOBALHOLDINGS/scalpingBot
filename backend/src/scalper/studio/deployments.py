@@ -436,6 +436,23 @@ async def create_studio_deployment(
     req_interval = inference_frequency if inference_frequency in {"1m", "5m"} else "1m"
     eff_interval = model_interval or req_interval
 
+    spec = get_strategy(eff_code)
+    valid_param_keys = set(spec.params_schema().get("properties", {}).keys())
+    merged_strategy_params: dict[str, Any] = {}
+    if "entry_liquidity" in valid_param_keys:
+        merged_strategy_params["entry_liquidity"] = "maker"
+    if studio_strat is not None and isinstance(studio_strat.default_params, dict):
+        for k, v in studio_strat.default_params.items():
+            if k in valid_param_keys:
+                merged_strategy_params[k] = v
+    merged_strategy_params.update(
+        {
+            "studio_registered_model_id": str(model.id),
+            "studio_strategy_id": str(studio_strat.id) if studio_strat else None,
+            "inference_frequency": eff_interval,
+        }
+    )
+
     cfg = BotConfig(
         bot_id=bot.id,
         version=1,
@@ -450,11 +467,7 @@ async def create_studio_deployment(
         max_slippage_bps=slip_dec,
         min_ai_confidence=min_conf,
         max_trades_per_day=int(risk_parameters.get("max_trades_per_day", 25)),
-        strategy_params={
-            "studio_registered_model_id": str(model.id),
-            "studio_strategy_id": str(studio_strat.id) if studio_strat else None,
-            "inference_frequency": eff_interval,
-        },
+        strategy_params=merged_strategy_params,
     )
     db.add(cfg)
     await db.flush()

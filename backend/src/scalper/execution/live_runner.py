@@ -427,6 +427,8 @@ class LiveBotRunner(BaseBotRunner):
         if top is None:
             return None
 
+        ratcheted = self._maybe_ratchet_position_stop(active_pos, top.best_bid)
+
         view = PositionView(
             symbol=self.symbol,
             quantity=active_pos.quantity,
@@ -442,6 +444,8 @@ class LiveBotRunner(BaseBotRunner):
                 db, bot=bot, acc_state=acc_state, bid=top.best_bid
             )
         if exit_sig is None:
+            if ratcheted:
+                await db.commit()
             return None
 
         # Cancel any residual open BUY orders BEFORE submitting an exit sell to prevent late

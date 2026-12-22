@@ -56,6 +56,10 @@ class CryptoMomentumParams(BaseModel):
     min_edge_multiple: float = Field(1.5, ge=1.0, le=10)
     entry_liquidity: Literal["taker", "maker"] = "maker"
     maker_entry_ttl_bars: int = Field(2, ge=1, le=20)
+    ema_trend: int = Field(0, ge=0, le=300)
+    require_rising_slow_ema: bool = False
+    breakeven_trigger_pct: float = Field(0.0, ge=0.0, le=10.0)
+    breakeven_offset_pct: float = Field(0.08, ge=0.0, le=5.0)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> CryptoMomentumParams:
@@ -76,6 +80,7 @@ class CryptoMomentumParams(BaseModel):
             vwap_window=self.vwap_window,
             momentum_lookback=self.momentum_lookback,
             volume_lookback=self.volume_lookback,
+            ema_trend=self.ema_trend,
         )
 
 
@@ -129,6 +134,12 @@ class CryptoMomentumStrategy:
 
         close = float(ctx.close)
         if ctx.ema_fast <= ctx.ema_slow:
+            reasons.append(R.TREND_NOT_UP)
+        elif p.ema_trend > 0 and ctx.ema_trend is not None and close <= ctx.ema_trend:
+            reasons.append(R.TREND_NOT_UP)
+        elif (
+            p.require_rising_slow_ema and ctx.ema_slow_slope is not None and ctx.ema_slow_slope < 0
+        ):
             reasons.append(R.TREND_NOT_UP)
         if close <= ctx.ema_fast:
             reasons.append(R.PRICE_BELOW_FAST_EMA)
@@ -205,7 +216,7 @@ class CryptoMomentumStrategy:
             )
         if self.s.max_hold is not None and now - position.opened_at >= self.s.max_hold:
             return ExitSignal(position.symbol, ExitReason.TIMEOUT, bid, "max hold time reached")
-        if ctx is not None:
+        if ctx is not None and ctx.candle_complete and ctx.ts > position.opened_at:
             if (
                 ctx.ema_fast is not None
                 and ctx.ema_slow is not None

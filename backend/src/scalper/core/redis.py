@@ -16,8 +16,9 @@ def get_redis() -> Redis:
         _client = Redis.from_url(
             get_settings().redis_url,
             decode_responses=True,
-            socket_timeout=2.0,
-            socket_connect_timeout=2.0,
+            socket_timeout=5.0,
+            socket_connect_timeout=5.0,
+            max_connections=32,
             health_check_interval=30,
             maint_notifications_config=MaintNotificationsConfig(enabled=False),
         )

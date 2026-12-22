@@ -52,6 +52,8 @@ class MarketContext:
     spread_bps: Decimal | None
     imbalance: Decimal | None
     book_age_seconds: float | None
+    ema_trend: float | None = None
+    ema_slow_slope: float | None = None
 
     @property
     def atr_pct(self) -> float | None:
@@ -63,11 +65,16 @@ class MarketContext:
         def f(v: Any) -> Any:
             return str(v) if isinstance(v, Decimal) else v
 
-        return {k: f(getattr(self, k)) for k in (
+        base = {k: f(getattr(self, k)) for k in (
             "close", "ema_fast", "ema_slow", "rsi", "atr", "vwap", "momentum", "volume_ratio",
             "best_bid", "best_ask", "spread_bps", "imbalance", "book_age_seconds", "bars",
             "candle_complete", "feed_live",
         )} | {"atr_pct": self.atr_pct, "ts": self.ts.isoformat()}  # fmt: skip
+        if self.ema_trend is not None:
+            base["ema_trend"] = self.ema_trend
+        if self.ema_slow_slope is not None:
+            base["ema_slow_slope"] = self.ema_slow_slope
+        return base
 
 
 @dataclass(frozen=True, slots=True)

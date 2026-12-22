@@ -143,6 +143,8 @@ class BaseBotRunner:
         self._candle_interval = "1m"
         self._entry_liquidity = "taker"
         self._maker_entry_ttl_bars = 1
+        self._breakeven_trigger_pct = Decimal(0)
+        self._breakeven_offset_pct = Decimal("0.08")
         self._strategy: StrategyImpl | None = None
         self._extractor: OnlineStudioFeatureExtractor | None = None
         self._feature_cfg: FeatureConfig | None = None
@@ -379,6 +381,30 @@ class BaseBotRunner:
                 )
         return None
 
+    def _maybe_ratchet_position_stop(self, pos: Position, current_bid: Decimal) -> bool:
+        """Ratchet ``pos.stop_price`` to breakeven + fee offset once unrealized gain >= trigger."""
+        if (
+            self._breakeven_trigger_pct <= 0
+            or pos.avg_entry_price is None
+            or pos.avg_entry_price <= 0
+            or current_bid <= 0
+        ):
+            return False
+        hundred = Decimal(100)
+        trigger_px = pos.avg_entry_price * (Decimal(1) + self._breakeven_trigger_pct / hundred)
+        if current_bid < trigger_px:
+            return False
+        be_stop = quantize_db(
+            pos.avg_entry_price * (Decimal(1) + self._breakeven_offset_pct / hundred)
+        )
+        # Never ratchet above current bid minus 1 tick so we do not self-trigger instantaneously
+        if be_stop >= current_bid:
+            return False
+        if pos.stop_price is None or be_stop > pos.stop_price:
+            pos.stop_price = be_stop
+            return True
+        return False
+
     async def _has_open_orders(self, db: AsyncSession) -> bool:
         row = (
             await db.execute(
@@ -479,6 +505,12 @@ class BaseBotRunner:
         self._candle_interval = cfg.candle_interval
         self._entry_liquidity = str(getattr(params, "entry_liquidity", "taker"))
         self._maker_entry_ttl_bars = int(getattr(params, "maker_entry_ttl_bars", 1))
+        self._breakeven_trigger_pct = Decimal(
+            str(getattr(params, "breakeven_trigger_pct", 0.0) or 0.0)
+        )
+        self._breakeven_offset_pct = Decimal(
+            str(getattr(params, "breakeven_offset_pct", 0.08) or 0.0)
+        )
         self._limits = RiskLimits.from_bot_config(cfg)
         self._config_id = cfg.id
 

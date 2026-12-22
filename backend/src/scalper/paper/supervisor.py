@@ -294,11 +294,17 @@ class BotSupervisor:
             )
             await runner.recover(db, warmup_candles=warmup)
             managed = _ManagedBot(runner=runner)
-            managed.tasks.append(
-                asyncio.create_task(
-                    self._bot_event_worker(bot.id, managed),
-                    name=f"bot-loop-{bot.id}",
-                )
+            managed.tasks.extend(
+                [
+                    asyncio.create_task(
+                        self._bot_event_worker(bot.id, managed),
+                        name=f"bot-loop-{bot.id}",
+                    ),
+                    asyncio.create_task(
+                        self._periodic_reconcile(runner, managed.bot_lock),
+                        name=f"reconcile-{bot.id}",
+                    ),
+                ]
             )
             return managed
 
@@ -332,11 +338,17 @@ class BotSupervisor:
                 )
                 await s_runner.recover(db, warmup_candles=warmup)
                 managed = _ManagedBot(runner=s_runner, closers=[alpaca_preview])
-                managed.tasks.append(
-                    asyncio.create_task(
-                        self._bot_event_worker(bot.id, managed),
-                        name=f"bot-loop-{bot.id}",
-                    )
+                managed.tasks.extend(
+                    [
+                        asyncio.create_task(
+                            self._bot_event_worker(bot.id, managed),
+                            name=f"bot-loop-{bot.id}",
+                        ),
+                        asyncio.create_task(
+                            self._periodic_reconcile(s_runner, managed.bot_lock),
+                            name=f"reconcile-{bot.id}",
+                        ),
+                    ]
                 )
                 return managed
 
@@ -406,11 +418,17 @@ class BotSupervisor:
             )
             await s_runner.recover(db, warmup_candles=warmup)
             managed = _ManagedBot(runner=s_runner, closers=[preview_adapter])
-            managed.tasks.append(
-                asyncio.create_task(
-                    self._bot_event_worker(bot.id, managed),
-                    name=f"bot-loop-{bot.id}",
-                )
+            managed.tasks.extend(
+                [
+                    asyncio.create_task(
+                        self._bot_event_worker(bot.id, managed),
+                        name=f"bot-loop-{bot.id}",
+                    ),
+                    asyncio.create_task(
+                        self._periodic_reconcile(s_runner, managed.bot_lock),
+                        name=f"reconcile-{bot.id}",
+                    ),
+                ]
             )
             return managed
 
@@ -536,7 +554,7 @@ class BotSupervisor:
 
     async def _periodic_reconcile(
         self,
-        runner: LiveBotRunner,
+        runner: LiveBotRunner | PaperBotRunner,
         bot_lock: asyncio.Lock,
     ) -> None:
         while True:
@@ -548,7 +566,7 @@ class BotSupervisor:
                 raise
             except Exception as exc:
                 log.warning(
-                    "live_periodic_reconcile_failed",
+                    "periodic_reconcile_failed",
                     bot_id=str(runner.bot_id),
                     error=repr(exc),
                 )

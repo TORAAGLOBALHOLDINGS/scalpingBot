@@ -68,6 +68,10 @@ class HighBetaBreakoutParams(BaseModel):
     sl_atr_mult: float = Field(1.2, gt=0, le=10)
     tp_atr_mult: float = Field(3.8, gt=0, le=25)
     profit_lock_trigger_pct: float = Field(0.65, gt=0.1, le=10.0)
+    ema_trend: int = Field(0, ge=0, le=300)
+    require_rising_slow_ema: bool = False
+    breakeven_trigger_pct: float = Field(0.0, ge=0.0, le=10.0)
+    breakeven_offset_pct: float = Field(0.08, ge=0.0, le=5.0)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> HighBetaBreakoutParams:
@@ -90,6 +94,7 @@ class HighBetaBreakoutParams(BaseModel):
             vwap_window=self.vwap_window,
             momentum_lookback=self.momentum_lookback,
             volume_lookback=self.volume_lookback,
+            ema_trend=self.ema_trend,
         )
 
 
@@ -161,6 +166,12 @@ class HighBetaBreakoutStrategy:
 
         close = float(ctx.close)
         if ctx.ema_fast <= ctx.ema_slow:
+            reasons.append(R.TREND_NOT_UP)
+        elif p.ema_trend > 0 and ctx.ema_trend is not None and close <= ctx.ema_trend:
+            reasons.append(R.TREND_NOT_UP)
+        elif (
+            p.require_rising_slow_ema and ctx.ema_slow_slope is not None and ctx.ema_slow_slope < 0
+        ):
             reasons.append(R.TREND_NOT_UP)
         if close <= ctx.ema_fast:
             reasons.append(R.PRICE_BELOW_FAST_EMA)

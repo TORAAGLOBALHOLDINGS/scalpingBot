@@ -248,6 +248,8 @@ def run_backtest(
     half_sp = bps(cfg.assumed_spread_bps) / Decimal(2)
     slip_frac = bps(cfg.slippage_bps)
     is_maker_entry = str(getattr(params, "entry_liquidity", "taker")) == "maker"
+    be_trigger_pct = Decimal(str(getattr(params, "breakeven_trigger_pct", 0.0) or 0.0))
+    be_offset_pct = Decimal(str(getattr(params, "breakeven_offset_pct", 0.08) or 0.0))
 
     cash = quantize_db(cfg.initial_equity)
     peak_equity = cash
@@ -510,6 +512,13 @@ def run_backtest(
                     exit_time=bar_close_ts,
                     reason=ExitReason.TAKE_PROFIT,
                 )
+            elif be_trigger_pct > 0 and pos.entry_price > 0:
+                # Post-intrabar breakeven stop ratchet (applies cleanly to bar t + 1 onward)
+                hundred = Decimal(100)
+                if bid_high >= pos.entry_price * (Decimal(1) + be_trigger_pct / hundred):
+                    be_stop = quantize_db(pos.entry_price * (Decimal(1) + be_offset_pct / hundred))
+                    if be_stop > pos.stop_price:
+                        pos.stop_price = be_stop
 
         # --- Step C: Bar close — update indicators and schedule decisions for bar t + 1 ---
         close_book = _synthetic_book(bar.close, cfg.assumed_spread_bps, bar_close_ts)

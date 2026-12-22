@@ -71,6 +71,10 @@ class EmaScalperParams(BaseModel):
     stop_mode: Literal["pct", "atr"] = "pct"
     tp_atr_mult: float = Field(2.0, gt=0, le=20)
     sl_atr_mult: float = Field(1.5, gt=0, le=20)
+    ema_trend: int = Field(0, ge=0, le=300)
+    require_rising_slow_ema: bool = False
+    breakeven_trigger_pct: float = Field(0.0, ge=0.0, le=10.0)
+    breakeven_offset_pct: float = Field(0.08, ge=0.0, le=5.0)
 
     @model_validator(mode="after")
     def _consistent(self) -> EmaScalperParams:
@@ -87,6 +91,7 @@ class EmaScalperParams(BaseModel):
             ema_fast=self.ema_fast, ema_slow=self.ema_slow, rsi_period=self.rsi_period,
             atr_period=self.atr_period, vwap_window=self.vwap_window,
             momentum_lookback=self.momentum_lookback, volume_lookback=self.volume_lookback,
+            ema_trend=self.ema_trend,
         )  # fmt: skip
 
 
@@ -152,6 +157,12 @@ class EmaScalper:
         elif atr_pct > p.max_atr_pct:
             reasons.append(R.VOLATILITY_TOO_HIGH)
         if ctx.ema_fast <= ctx.ema_slow:
+            reasons.append(R.TREND_NOT_UP)
+        elif p.ema_trend > 0 and ctx.ema_trend is not None and close <= ctx.ema_trend:
+            reasons.append(R.TREND_NOT_UP)
+        elif (
+            p.require_rising_slow_ema and ctx.ema_slow_slope is not None and ctx.ema_slow_slope < 0
+        ):
             reasons.append(R.TREND_NOT_UP)
         if close <= ctx.ema_fast:
             reasons.append(R.PRICE_BELOW_FAST_EMA)
