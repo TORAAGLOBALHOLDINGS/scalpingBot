@@ -493,3 +493,20 @@ podman compose -f docker-compose.yml -f docker-compose.dev.yml down -v
 podman compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 ```
 *(Warning: `-v` permanently deletes local `scalper_pgdata`, `scalper_redisdata`, and `scalper_ml_artifacts` volumes.)*
+
+---
+
+## 16. AI Trading Agents, Spot Gold (`XAU/USD`), Options Agent & Trade Journal Walkthrough
+
+1. **Configure Encrypted AI Provider Keys (`/dashboard/ai-providers`)**:
+   - Open **AI Provider Settings**, choose **OpenAI** or **Google Gemini**, paste your API key, and click **Save Encrypted Key**. Keys are envelope-encrypted at rest via `KeyRing` (`AES-256-GCM`) and never returned in plaintext.
+   - Click **Test Connection** to discover live models available to your key, pick your default model, set RPM and daily/monthly USD spend budgets, and optionally enable provider fallback.
+2. **Inspect Spot Gold (`XAU/USD`) & Connect MT5 Bridge (`/dashboard/gold`)**:
+   - View multi-timeframe (`1m`–`1d`) candlesticks, programmatic indicators (`EMA 9/21/50`, `VWAP`, `RSI`, `MACD`, `ADX`, `Stochastic`, `Bollinger Bands`), Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, supply/demand zones), and London/NY session classification.
+   - Paper trading on `XAU/USD` works out of the box via `PaperExchange`; to connect an external Windows MetaTrader 5 terminal, add an `mt5` venue connection in **Settings** pointing to your HTTPS MT5 Bridge URL + Bearer token.
+3. **Create & Run Versioned AI Agents (`/dashboard/agents` & `/dashboard/ai-overview`)**:
+   - Create any of the 5 specialized agents (`gold_day_trading`, `options_trading`, `market_intelligence`, `strategy_evaluation`, `trade_review`) in **Mode A (`analysis_only`)** or **Mode B (`paper`)** (`live` mode remains locked unless server live flags are explicitly enabled in `production`).
+   - Trigger **Run Manual Analysis** (or **Run Candle-Close Sweep** from **AI Command Center** `/dashboard/ai-overview`). Every actionable trade proposal is independently validated by `AgentTradeRiskValidator` or the 13-check `OptionsRiskEngine` before appearing in the **Trade Approval Gateway**, where approving re-validates live quote freshness, spread, kill switches, and buying power immediately prior to execution.
+4. **Review Automatic Trade Journal & Strategy Comparisons (`/dashboard/journal`)**:
+   - Completed Spot, Gold, and Options trades automatically sync into **Trade Journal & Reviews** with stored-data MFE, MAE, and entry slippage (bps).
+   - Click **Generate AI Trade Review** for an advisory 6-point discipline critique (which never mutates live strategy parameters), and use **Historical Strategy Comparison** to benchmark **Without AI** vs. **Causal AI Regime Gate** vs. **Configured OpenAI/Gemini Agents** net of both trading fees and metered AI API costs.

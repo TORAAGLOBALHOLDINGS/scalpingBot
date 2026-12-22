@@ -142,6 +142,7 @@ nav:
       - Environment & Configuration: getting-started/configuration.md
       - Onboarding & 5-Domain UI Tour: getting-started/onboarding-and-tour.md
       - Operator Walkthrough Guide: USER_GUIDE.md
+      - Developer Extension Guide: DEVELOPER_GUIDE.md
   - Architecture:
       - System Overview & Domain Isolation: architecture/system-overview.md
       - Database Schema & Migrations: architecture/database-schema.md
@@ -174,8 +175,8 @@ nav:
   - Reference:
       - REST & SSE API Reference: reference/api-reference.md
       - CLI Utilities & Test Suite: reference/cli-and-testing.md
-      - Observability, Metrics & 21 Alerts: reference/observability-and-metrics.md
-      - Release Changelog (v0.1.0 – v0.7.8): reference/changelog.md
+      - Observability, Metrics & 22 Alerts: reference/observability-and-metrics.md
+      - Release Changelog (v0.1.0 – v0.8.0): reference/changelog.md
   - Operations & Security:
       - Production Cloud Deployment: operations/DEPLOYMENT.md
       - Options Operations & Rollback Runbook: options-operations-runbook.md

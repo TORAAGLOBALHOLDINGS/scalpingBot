@@ -144,6 +144,11 @@ class Settings(BaseSettings):
     genai_model: str = "gpt-4o-mini"
     genai_base_url: str = "https://api.openai.com/v1"
 
+    # Event-driven background AI Agent scheduler (off by default; never calls LLMs on ticks)
+    ai_agent_scheduler_enabled: bool = False
+    ai_agent_sweep_interval_s: float = Field(default=60.0, ge=15.0, le=3600.0)
+    ai_agent_max_concurrency: int = Field(default=2, ge=1, le=10)
+
     @model_validator(mode="after")
     def _enforce_safety(self) -> Settings:
         if self.postgres_host:

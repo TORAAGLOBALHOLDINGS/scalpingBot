@@ -25,7 +25,7 @@
    - [4.8 8-Gate Micro-Live Readiness Scorecard & Automated `16:05 ET` Post-Close RTH Digest](#48-8-gate-micro-live-readiness-scorecard--automated-1605-et-post-close-rth-digest)
 5. [Domain 3 — AI/ML Research Lab, AI Trading Studio & Grounded Generative AI](#5-domain-3--aiml-research-lab-ai-trading-studio--grounded-generative-ai)
 6. [User Interface & 5-Domain Navigation Map](#6-user-interface--5-domain-navigation-map)
-7. [Database Architecture (PostgreSQL 16 + TimescaleDB, Migrations `0001`–`0018`)](#7-database-architecture-postgresql-16--timescaledb-migrations-00010018)
+7. [Database Architecture (PostgreSQL 16 + TimescaleDB, Migrations `0001`–`0021`)](#7-database-architecture-postgresql-16--timescaledb-migrations-00010021)
 8. [REST & SSE API Reference](#8-rest--sse-api-reference)
 9. [Security, Cryptography & Operational Controls](#9-security-cryptography--operational-controls)
 10. [Observability, Prometheus Alerts & Grafana Dashboards](#10-observability-prometheus-alerts--grafana-dashboards)
@@ -43,9 +43,9 @@ The platform is organized into **five strictly separated operational domains**:
 
 | Domain | Scope | Venues / Integrations | Runtime Process |
 |---|---|---|---|
-| **1. Scalping Trading** | High-frequency & intraday spot/momentum trading across Crypto Spot and U.S. Equities | **Coinbase Advanced Trade** (CDP ES256 JWT + Public/User WS), **Alpaca Markets** (U.S. Equities REST/IEX) | `scalper-engine` (`:9101`) |
-| **2. Options Trading** | Fully isolated single-leg long Call/Put options day-trading environment (`scalper.options`) | **tastytrade** (OAuth2 + DXLink WS + Account Streamer WS), **Tradier** (REST v1 + ORATS Greeks), **Interactive Brokers** (Web API v1 / Client Portal Gateway) | `scalper-options-engine` (`:9103`) |
-| **3. AI/ML Research Lab** | **AI Trading Studio** (10-section MLOps workbench) + **Options AI/ML Research** (Champion/Challenger RTH ML, PSI/Brier drift monitor, grounded GenAI) | Pure UTF-8 JSON model artifacts (`XGBoost`, `LightGBM/HistGBDT`, `RandomForest`, `LogisticRegression`), zero `pickle`, zero direct order authority | `scalper-worker` (`:9102`) & `scalper-options-engine` (`:9103`) |
+| **1. Scalping Trading** | High-frequency & intraday spot/momentum trading across Crypto Spot, U.S. Equities, and **Spot Gold (`XAU/USD`)** | **Coinbase Advanced Trade** (CDP ES256 JWT + WS), **Alpaca Markets** (U.S. Equities REST/IEX), **MT5 HTTPS Bridge** (`24/5` Gold) | `scalper-engine` (`:9101`) |
+| **2. Options Trading** | Fully isolated single-leg long Call/Put options day-trading environment (`scalper.options`) + whitelist-gated **Options AI Agent** | **tastytrade** (OAuth2 + DXLink WS + Account Streamer WS), **Tradier** (REST v1 + ORATS Greeks), **Interactive Brokers** (Web API v1 / Client Portal Gateway) | `scalper-options-engine` (`:9103`) |
+| **3. AI/ML Research Lab** | **AI Trading Studio**, **Encrypted OpenAI & Google Gemini Vault**, **Versioned 5-Agent Orchestrator**, **3-Mode Trade Approval Gateway**, **Automatic MFE/MAE Trade Journal** & **Net-of-AI-Cost Strategy Comparison** | **OpenAI** & **Google Gemini** (`KeyRing` AES-256-GCM vault + USD spend caps), pure UTF-8 JSON ML artifacts (`XGBoost`, `LightGBM`, `RandomForest`, `LogReg`), zero direct LLM order authority | `scalper-worker` (`:9102`), `scalper-options-engine` (`:9103`) & `scalper.agents.scheduler` |
 | **4. Market Intelligence** | Multi-instrument contract specification browser, cross-asset net-after-fee P&L comparison, and read-only Options Regime & Breakout summary | Exchange-sourced lot/tick specs, fee-tier attribution, live Options Scanner snapshot | `scalper-api` (`:8000`) |
 | **5. System Administration** | Cookie-only session security, TOTP 2FA + recovery codes, AES-256-GCM credential vault, global kill switches, audit trail, health & reconciliation ops | Argon2id, `KeyRing` envelope encryption, Prometheus, Alertmanager, Grafana, Caddy TLS | `scalper-api` (`:8000`) & `caddy` (`:443`) |
 
@@ -117,6 +117,8 @@ flowchart TB
   - Streams live `ticker`, `market_trades`, `candles`, and `level2` order books over Coinbase Public WebSocket plus real-time order/fill updates over the authenticated `user` WebSocket.
 - **Alpaca Markets (`scalper.exchanges.alpaca`):**
   - Supports U.S. Equities (`SPY`, `QQQ`, `AAPL`, `NVDA`, `MSFT`, etc.) across Paper (`paper-api.alpaca.markets`) and Live environments with regular-session market-hours gating and asset tradability checks.
+- **Spot Gold (`XAU/USD`) & MetaTrader 5 HTTPS Bridge (`scalper.exchanges.mt5` + `gold_intraday`):**
+  - Registers `mt5:XAU/USD` on a `24/5` FX/Commodity schedule across 8 timeframes (`1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`) with programmatic indicators (`EMA`, `SMA`, `RSI`, `MACD`, `ATR`, `VWAP`, `Bollinger Bands`, `ADX`, `Stochastic`) and Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, supply/demand zones, 10-state market regime, London/NY session breakouts) plus full `PaperExchange` simulation and SSRF-hardened MT5 HTTPS bridge connectivity.
 
 ### Built-In Scalping Strategies
 1. **`ema_scalper` (v1):** `EMA 9/21` trend alignment, `RSI 14` exhaustion filter, `ATR 14` volatility scaling, rolling 60-bar `VWAP`, short-horizon momentum, volume surge ratio, Level-2 order-book bid/ask imbalance, and a mandatory **net-edge gate** requiring expected take-profit to exceed `1.5x` round-trip maker/taker fees + spread + slippage.
@@ -283,7 +285,11 @@ Independent of scalping `RiskEngine`, synchronous, pure (zero I/O—cannot fail 
 | | Trade Journal | `/dashboard/options/journal` | Setup/emotion tags, plan-adherence tracking, 1–5 rating, post-trade lessons linked to `options_trades` |
 | | Performance Analytics | `/dashboard/options/performance` | Equity curve, win rate, profit factor, Sharpe, **Small-Account Fee-Drag Attribution**, per-strategy breakdown, `16:05 ET` daily snapshots |
 | | Brokerage Settings | `/dashboard/options/brokerage` | Connect/validate/disconnect **tastytrade**, **Tradier**, and **Interactive Brokers**, account selector, triple-gated Live unlock |
-| **3. AI/ML Research Lab** | AI Trading Studio | `/dashboard/studio` | 10-tab MLOps studio for multi-instrument Crypto/Equities models, drift monitoring & deployments |
+| **3. AI/ML Research Lab** | AI Command Center | `/dashboard/ai-overview` | Unified active mode, Gold `XAU/USD` snapshot, Options watchlist, OpenAI/Gemini daily spend, risk utilization, candle-close sweep & emergency stop |
+| | AI Trading Studio | `/dashboard/studio` | Multi-tab MLOps & AI Agent studio (Command Center, Gold Trading, AI Agents, Trade Journal, AI Strategy Comparison, Strategy Lab, Registry, Drift) |
+| | AI Agents & Approvals | `/dashboard/agents` | Versioned 5-Agent CRUD (`gold_day_trading`, `options_trading`, `market_intelligence`, `strategy_evaluation`, `trade_review`) & 3-Mode Trade Approval Gateway |
+| | Trade Journal & Reviews | `/dashboard/journal` | Auto-synced Spot/Gold/Options ledger (stored-data MFE/MAE & slippage), advisory `TradeReviewAgent` coaching & Without-AI vs. AI strategy comparison |
+| | AI Provider Settings | `/dashboard/ai-providers` | Encrypted OpenAI & Google Gemini API key vault (`KeyRing`), live model discovery, RPM/daily/monthly USD spend caps & opt-in fallback |
 | | AI Insights | `/dashboard/ai` | Calibrated meta-label model reliability curves, fold metrics, feature importances & background retrain jobs |
 | **4. Market Intelligence** | Instruments & Markets | `/dashboard/instruments` | Exchange contract specs (tick/lot/fees/hours), cross-asset net P&L table, **Options Underlying Regime & Breakout Intelligence** |
 | **5. System Administration** | Settings | `/dashboard/settings` | Exchange credential vault, TOTP 2FA QR enrollment & 8 single-use recovery codes, password & session management |
@@ -291,7 +297,7 @@ Independent of scalping `RiskEngine`, synchronous, pure (zero I/O—cannot fail 
 
 ---
 
-## 7. Database Architecture (PostgreSQL 16 + TimescaleDB, Migrations `0001`–`0018`)
+## 7. Database Architecture (PostgreSQL 16 + TimescaleDB, Migrations `0001`–`0021`)
 
 All migrations are forward- and backward-tested in CI (`test_no_schema_drift` + `test_downgrade_and_upgrade_cycle`):
 
@@ -306,6 +312,10 @@ All migrations are forward- and backward-tested in CI (`test_no_schema_drift` + 
   - `0016_options_trading`: `options_paper_accounts`, `options_strategies`, `options_strategy_versions`, `options_signals`, `options_orders`, `options_order_events`, `options_fills`, `options_positions`, `options_trades`, `options_risk_events`, `options_trade_journals`, `options_performance_snapshots`.
   - `0017_options_research`: `options_backtest_runs`, `options_backtest_results`, `options_ml_experiments`, `options_ml_models`, `options_model_deployments`.
   - `0018_options_underlying_bars`: `options_underlying_bars` (TimescaleDB hypertable storing durable intraday underlying OHLCV + traded volume + VWAP bars, 7-day compression, 90-day retention).
+- **Multi-Provider AI Vault, Versioned AI Agents & Cross-Domain Trade Journal (`0019`–`0021`):**
+  - `0019_ai_providers_and_agents`: `ai_provider_credentials` (`KeyRing` AES-256-GCM), `ai_provider_settings`, `ai_usage_records`, `ai_agents`, `ai_agent_versions`, `ai_agent_runs`, `ai_trade_decisions`, `ai_trade_reviews`.
+  - `0020_seed_gold_intraday`: Seeds the 8-setup multi-timeframe `gold_intraday` strategy (`XAU/USD`).
+  - `0021_trade_journal_entries`: `trade_journal_entries` synchronizing Spot, Gold, and Options closed trades with stored-data MFE/MAE, entry slippage (bps), and post-trade AI review linkage.
 
 ---
 
@@ -463,7 +473,7 @@ mkdocs build --strict            # Static HTML build into ./site
 - **Domain Deep Dives (Scalping, Options & AI/ML):**
   - **[Scalping Venues & Market Data](docs/scalping/venues-and-market-data.md)** · **[Scalping Strategies, Indicators & Regime Filters](docs/scalping/strategies-and-indicators.md)** · **[18-Check Risk Engine, OMS & 30s Reconcilers](docs/scalping/risk-execution-and-reconciliation.md)**
   - **[Options Trading Module Architecture](docs/options-trading-architecture.md)** · **[Multi-Broker Adapters & Connected Sandbox Routing](docs/options/brokers-and-sandbox-routing.md)** · **[Scanner, Chains & 6-Factor Contract Selection](docs/options/scanner-chains-and-selection.md)** · **[Options Strategies, 13-Check Risk & OMS](docs/options/strategies-risk-and-oms.md)** · **[Paper Broker, Qualified Backtesting & 8-Gate Readiness](docs/options/paper-backtesting-and-readiness.md)**
-  - **[AI Trading Studio Architecture](docs/ai-trading-studio-architecture.md)** · **[ML Experimentation](docs/ml-experimentation-guide.md)** · **[Model Training](docs/model-training-guide.md)** · **[Strategy Lab](docs/strategy-development-guide.md)** · **[Model Deployment](docs/model-deployment-guide.md)** · **[Model Monitoring](docs/model-monitoring-guide.md)** · **[GenAI Studio Guide](docs/genai-studio-guide.md)** · **[Options AI/ML Research & Drift Fallback](docs/ai-ml/options-ml-and-genai.md)**
+  - **[AI Trading Studio Architecture](docs/ai-trading-studio-architecture.md)** · **[ML Experimentation](docs/ml-experimentation-guide.md)** · **[Model Training](docs/model-training-guide.md)** · **[Strategy Lab](docs/strategy-development-guide.md)** · **[Model Deployment](docs/model-deployment-guide.md)** · **[Model Monitoring](docs/model-monitoring-guide.md)** · **[GenAI Studio Guide](docs/genai-studio-guide.md)** · **[AI Providers Vault & Budgets](docs/ai-ml/ai-providers-and-settings.md)** · **[AI Agents & Approval Gateway](docs/ai-ml/ai-agents-and-approval-gateway.md)** · **[Trade Journal & AI Strategy Comparison](docs/ai-ml/trade-journal-and-ai-comparison.md)** · **[Spot Gold (XAU/USD) & MT5 Bridge](docs/scalping/gold-trading-and-mt5.md)** · **[Options AI/ML Research & Drift Fallback](docs/ai-ml/options-ml-and-genai.md)** · **[Developer Guide](docs/DEVELOPER_GUIDE.md)**
 - **API, CLI, Observability & Production Runbooks:**
   - **[REST & SSE API Reference](docs/reference/api-reference.md)** · **[CLI Utilities & Automated Test Suite](docs/reference/cli-and-testing.md)** · **[Observability, Metrics & 21 Alerts](docs/reference/observability-and-metrics.md)** · **[Release Changelog (`v0.1.0`–`v0.7.8`)](docs/reference/changelog.md)**
   - **[Linux VPS / Cloud Deployment Guide](docs/operations/DEPLOYMENT.md)** · **[Options Operations, Deployment & Rollback Runbook](docs/options-operations-runbook.md)** · **[Security Architecture & Key Rotation](docs/operations/SECURITY_AND_KEY_ROTATION.md)** · **[Tenant Isolation & Python Sandbox](docs/security-and-code-execution.md)** · **[Backup & Verified Disaster Recovery](docs/operations/BACKUP_AND_RECOVERY.md)** · **[Incident Runbooks & Live Go-Live Checklist](docs/operations/RUNBOOKS_AND_LIVE_CHECKLIST.md)** · **[Risk Disclosure](docs/RISK_DISCLOSURE.md)**

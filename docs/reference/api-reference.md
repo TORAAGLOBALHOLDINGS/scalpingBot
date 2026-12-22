@@ -116,6 +116,7 @@ See **[AI Trading Studio Architecture](../ai-trading-studio-architecture.md)** f
 | `POST /api/ai/agents/{id}/enable`, `disable`, `analyze`, `GET /{id}/runs`, `versions` | Mode-gated activation, event-driven/manual structured LLM evaluation, run history, and immutable config versions |
 | `POST /api/options/analyze` | Evaluates `OptionsTradingAgent` strictly over `ContractSelector`-whitelisted contracts (zero-LLM-cost `NO_TRADE` when empty) |
 | `GET /api/trading/decisions`, `POST /decisions/{id}/validate`, `approve`, `reject` | 3-Mode Trade Approval Gateway (`analysis_only`, `paper`, `live`) with fresh quote & risk revalidation on approval |
-| `GET/PUT /api/ai/risk-profile`, `GET /api/gold/overview` | Independent Gold/Spot AI risk profile and Spot Gold (`XAU/USD`) multi-timeframe (`1m`–`1d`) SMC & indicator dashboard |
+| `GET/PUT /api/ai/risk-profile`, `GET /api/gold/overview`, `GET /api/ai/overview` | Independent Gold/Spot AI risk profile, Spot Gold (`XAU/USD`) MTF SMC dashboard, and unified AI Trading Command Overview |
+| `POST /api/ai/agents/sweep` | Runs one candle-deduplicated scheduled evaluation + auto-journal review sweep across enabled AI agents |
 | `GET /api/journal`, `GET/PATCH /api/journal/{id}`, `POST /api/journal/{id}/review` | Automatic Spot/Gold/Options trade journaling (stored-data MFE/MAE & slippage), trader notes, and advisory `TradeReviewAgent` evaluation |
 | `GET /api/ai/performance`, `POST /api/ai/compare-strategies` | Per-agent vs. Non-AI net-of-API-cost performance attribution and causal Without-AI vs. AI-Validated vs. Multi-Provider backtest comparison |
