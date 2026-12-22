@@ -171,7 +171,7 @@ async def test_ai_providers_rest_lifecycle_encryption_isolation_fallback_and_bud
 
         # 2. Save OpenAI & Gemini credentials; verify zero plaintext returned or stored in DB
         raw_oai = "sk-proj-SuperSecretOpenAIKey9876"
-        r_save_oai = await api.post(
+        r_save_oai = await api.client.post(
             "/api/ai/providers/credentials",
             json={"provider": "openai", "api_key": raw_oai},
         )
@@ -190,19 +190,19 @@ async def test_ai_providers_rest_lifecycle_encryption_isolation_fallback_and_bud
         assert raw_oai.encode("utf-8") not in db_cred.api_key_ciphertext
 
         raw_gem = "AIzaSySuperSecretGeminiKey4321"
-        r_save_gem = await api.post(
+        r_save_gem = await api.client.post(
             "/api/ai/providers/credentials",
             json={"provider": "gemini", "api_key": raw_gem},
         )
         assert r_save_gem.status_code == 201
 
         # 3. Test connection & list discovered models for both providers
-        r_test_oai = await api.post("/api/ai/providers/openai/test")
+        r_test_oai = await api.client.post("/api/ai/providers/openai/test")
         assert r_test_oai.status_code == 200
         assert r_test_oai.json()["ok"] is True
         assert r_test_oai.json()["default_recommended_model"] == "gpt-4.1-mini"
 
-        r_test_gem = await api.post("/api/ai/providers/gemini/test")
+        r_test_gem = await api.client.post("/api/ai/providers/gemini/test")
         assert r_test_gem.status_code == 200
         assert r_test_gem.json()["ok"] is True
 
@@ -211,7 +211,7 @@ async def test_ai_providers_rest_lifecycle_encryption_isolation_fallback_and_bud
         assert [m["id"] for m in r_models.json()] == ["gpt-4.1-mini", "gpt-4o"]
 
         # 4. Settings validation: fallback_provider == default_provider must return 422
-        r_bad_set = await api.put(
+        r_bad_set = await api.client.put(
             "/api/ai/providers/settings",
             json={
                 "default_provider": "openai",
@@ -249,7 +249,7 @@ async def test_ai_providers_rest_lifecycle_encryption_isolation_fallback_and_bud
             )
 
         # Enable explicit fallback to Gemini -> succeeds with used_fallback=True
-        r_ok_set = await api.put(
+        r_ok_set = await api.client.put(
             "/api/ai/providers/settings",
             json={
                 "default_provider": "openai",
@@ -311,7 +311,7 @@ async def test_ai_providers_rest_lifecycle_encryption_isolation_fallback_and_bud
 
         # 8. Multi-tenant isolation: Bob cannot update or delete Alice's credential
         await api.signup_verified("bob-ai@example.com")
-        r_bob_del = await api.delete(f"/api/ai/providers/credentials/{oai_cred_id}")
+        r_bob_del = await api.client.delete(f"/api/ai/providers/credentials/{oai_cred_id}")
         assert r_bob_del.status_code == 404
     finally:
         api.app.dependency_overrides.pop(get_ai_provider_service, None)
