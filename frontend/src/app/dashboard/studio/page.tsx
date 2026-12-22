@@ -2,6 +2,7 @@
 
 import {
   Activity,
+  ArrowUpRight,
   Award,
   BookOpen,
   Bot,
@@ -19,6 +20,7 @@ import {
   Sparkles,
   Sun,
 } from "lucide-react";
+import Link from "next/link";
 import React, { useCallback, useEffect, useState } from "react";
 import { AICommandOverviewPanel } from "@/components/studio/ai-command-overview-panel";
 import { AIProviderSettingsPanel } from "@/components/studio/ai-provider-settings-panel";
@@ -51,28 +53,143 @@ import type {
   VisualGraphSpec,
 } from "@/lib/studio-types";
 
-const STUDIO_NAV: Array<{
+type StudioNavItem = {
   id: StudioSectionId;
   label: string;
+  description: string;
+  standaloneHref?: string;
   icon: React.ComponentType<{ className?: string }>;
+};
+
+const STUDIO_NAV_GROUPS: Array<{
+  id: string;
+  title: string;
+  items: StudioNavItem[];
 }> = [
-  { id: "overview", label: "Overview", icon: LayoutGrid },
-  { id: "ai-overview", label: "AI Command Center", icon: Activity },
-  { id: "gold-trading", label: "Gold Trading", icon: Coins },
-  { id: "ai-agents", label: "AI Agents", icon: Bot },
-  { id: "trade-journal", label: "Trade Journal & Reviews", icon: BookOpen },
-  { id: "ai-comparison", label: "AI Strategy Comparison", icon: Scale },
-  { id: "strategy-lab", label: "Strategy Lab", icon: GitBranch },
-  { id: "data-features", label: "Data & Features", icon: Database },
-  { id: "ml-studio", label: "ML Studio", icon: Cpu },
-  { id: "experiments", label: "Experiment Tracking", icon: FlaskConical },
-  { id: "genai", label: "GenAI Studio", icon: Sparkles },
-  { id: "registry", label: "Model Registry", icon: Award },
-  { id: "deployments", label: "Deployment Center", icon: Rocket },
-  { id: "monitoring", label: "Model Monitoring", icon: Activity },
-  { id: "ai-providers", label: "AI Provider Settings", icon: KeyRound },
-  { id: "settings", label: "Settings", icon: Settings },
+  {
+    id: "ai-desks",
+    title: "AI Agents & Trading Desks",
+    items: [
+      {
+        id: "ai-overview",
+        label: "AI Command Center",
+        description: "Unified active mode, Gold snapshot, Options watchlist, AI spend & candle-close sweep.",
+        standaloneHref: "/dashboard/ai-overview",
+        icon: Activity,
+      },
+      {
+        id: "gold-trading",
+        label: "Gold Trading",
+        description: "Multi-timeframe XAU/USD candlesticks, Smart Money Concepts & London/NY session desk.",
+        standaloneHref: "/dashboard/gold",
+        icon: Coins,
+      },
+      {
+        id: "ai-agents",
+        label: "AI Agents",
+        description: "Versioned 5-agent orchestrator & 3-mode Trade Approval Gateway.",
+        standaloneHref: "/dashboard/agents",
+        icon: Bot,
+      },
+      {
+        id: "trade-journal",
+        label: "Trade Journal & Reviews",
+        description: "Synchronized Spot, Gold & Options MFE/MAE ledger and advisory AI trade reviews.",
+        standaloneHref: "/dashboard/journal",
+        icon: BookOpen,
+      },
+      {
+        id: "ai-comparison",
+        label: "AI Strategy Comparison",
+        description: "Causal Without-AI vs. AI-Validated vs. Multi-Provider backtests net of AI API costs.",
+        standaloneHref: "/dashboard/journal",
+        icon: Scale,
+      },
+    ],
+  },
+  {
+    id: "mlops-pipeline",
+    title: "MLOps & Strategy Pipeline",
+    items: [
+      {
+        id: "overview",
+        label: "Overview",
+        description: "Chronological ML project, SHA-256 dataset, experiment, registry & deployment summary.",
+        icon: LayoutGrid,
+      },
+      {
+        id: "strategy-lab",
+        label: "Strategy Lab",
+        description: "Visual DAG builder and isolated Python strategy sandbox with automated unit tests.",
+        icon: GitBranch,
+      },
+      {
+        id: "data-features",
+        label: "Data & Features",
+        description: "Versioned OHLCV datasets and 31-feature causal anti-leakage pipelines.",
+        icon: Database,
+      },
+      {
+        id: "ml-studio",
+        label: "ML Studio",
+        description: "Purged walk-forward XGBoost, LightGBM, Random Forest & Logistic model training.",
+        icon: Cpu,
+      },
+      {
+        id: "experiments",
+        label: "Experiment Tracking",
+        description: "Hyperparameter optimization runs, OOS fold metrics & Brier calibration scores.",
+        icon: FlaskConical,
+      },
+      {
+        id: "genai",
+        label: "GenAI Studio",
+        description: "Read-only grounded research assistant over stored Studio experiments & metrics.",
+        icon: Sparkles,
+      },
+      {
+        id: "registry",
+        label: "Model Registry",
+        description: "Immutable pure-JSON model artifacts (SHA-256 verified, zero pickle).",
+        icon: Award,
+      },
+      {
+        id: "deployments",
+        label: "Deployment Center",
+        description: "7-gate paper/live model promotion and 1-click deployment rollback.",
+        icon: Rocket,
+      },
+      {
+        id: "monitoring",
+        label: "Model Monitoring",
+        description: "15-minute diurnal feature/prediction PSI drift & latency telemetry.",
+        icon: Activity,
+      },
+    ],
+  },
+  {
+    id: "governance",
+    title: "Vault & Studio Config",
+    items: [
+      {
+        id: "ai-providers",
+        label: "AI Provider Settings",
+        description: "Encrypted OpenAI & Google Gemini API key vault, model discovery & USD spend caps.",
+        standaloneHref: "/dashboard/ai-providers",
+        icon: KeyRound,
+      },
+      {
+        id: "settings",
+        label: "Settings",
+        description: "Studio drift alert thresholds, runtime sandbox flags, and theme configuration.",
+        icon: Settings,
+      },
+    ],
+  },
 ];
+
+const ALL_STUDIO_TABS: StudioNavItem[] = STUDIO_NAV_GROUPS.flatMap((g) => g.items);
+const VALID_STUDIO_TAB_IDS = new Set<StudioSectionId>(ALL_STUDIO_TABS.map((t) => t.id));
 
 const FALLBACK_GRAPH: VisualGraphSpec = {
   nodes: [
@@ -151,6 +268,33 @@ export default function AITradingStudioPage() {
       }
     } catch {
       // ignore storage errors
+    }
+    const syncTabFromUrl = () => {
+      if (typeof window === "undefined") return;
+      const rawTab = new URLSearchParams(window.location.search).get("tab") as StudioSectionId | null;
+      if (rawTab && VALID_STUDIO_TAB_IDS.has(rawTab)) {
+        setActiveTab(rawTab);
+      }
+    };
+    syncTabFromUrl();
+    window.addEventListener("popstate", syncTabFromUrl);
+    return () => window.removeEventListener("popstate", syncTabFromUrl);
+  }, []);
+
+  const selectStudioTab = useCallback((nextTab: StudioSectionId) => {
+    setActiveTab(nextTab);
+    if (typeof window !== "undefined") {
+      try {
+        const url = new URL(window.location.href);
+        if (nextTab === "overview") {
+          url.searchParams.delete("tab");
+        } else {
+          url.searchParams.set("tab", nextTab);
+        }
+        window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+      } catch {
+        // ignore URL update errors in non-browser environments
+      }
     }
   }, []);
 
@@ -255,32 +399,78 @@ export default function AITradingStudioPage() {
         </div>
       </div>
 
-      {/* 10-Section Studio Sub-Navigation */}
+      {/* Grouped 3-Track Studio Sub-Navigation (URL-synced via ?tab=) */}
       <nav
         aria-label="AI Trading Studio sections"
-        className="mb-5 flex flex-wrap gap-1.5 border-b border-slate-700/40 pb-3"
+        className="mb-4 space-y-2.5 border-b border-slate-700/40 pb-3.5"
       >
-        {STUDIO_NAV.map((tab) => {
-          const Icon = tab.icon;
-          const active = activeTab === tab.id;
+        <div className="grid grid-cols-1 gap-2.5 xl:grid-cols-12">
+          {STUDIO_NAV_GROUPS.map((group) => {
+            const colSpan =
+              group.id === "mlops-pipeline"
+                ? "xl:col-span-6"
+                : group.id === "ai-desks"
+                  ? "xl:col-span-4"
+                  : "xl:col-span-2";
+            return (
+              <div
+                key={group.id}
+                data-testid={`studio-nav-group-${group.id}`}
+                className={`rounded-xl border p-2.5 ${colSpan} ${
+                  isLight
+                    ? "border-slate-300 bg-white/80"
+                    : "border-slate-800 bg-slate-950/40"
+                }`}
+              >
+                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  {group.title}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {group.items.map((tab) => {
+                    const Icon = tab.icon;
+                    const active = activeTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => selectStudioTab(tab.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                          active
+                            ? "border border-sky-500/40 bg-sky-500/20 text-sky-300"
+                            : isLight
+                              ? "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                              : "bg-surface text-slate-400 hover:bg-elevated hover:text-slate-100"
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {(() => {
+          const currentMeta = ALL_STUDIO_TABS.find((t) => t.id === activeTab);
+          if (!currentMeta) return null;
           return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                active
-                  ? "border border-sky-500/40 bg-sky-500/20 text-sky-300"
-                  : isLight
-                    ? "bg-white text-slate-700 hover:bg-slate-200"
-                    : "bg-surface text-slate-400 hover:bg-elevated hover:text-slate-100"
-              }`}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{tab.label}</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-slate-400">
+              <span>{currentMeta.description}</span>
+              {currentMeta.standaloneHref && (
+                <Link
+                  href={currentMeta.standaloneHref}
+                  className="inline-flex items-center gap-1 font-medium text-sky-400 hover:underline"
+                >
+                  <span>Open Dedicated Full-Screen Desk</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </Link>
+              )}
+            </div>
           );
-        })}
+        })()}
       </nav>
 
       {/* 1. OVERVIEW */}
@@ -299,7 +489,7 @@ export default function AITradingStudioPage() {
               <button
                 key={String(lbl)}
                 type="button"
-                onClick={() => setActiveTab(navTarget as StudioSectionId)}
+                onClick={() => selectStudioTab(navTarget as StudioSectionId)}
                 className={`rounded-xl border p-3.5 text-left transition hover:border-sky-500/50 ${
                   isLight ? "border-slate-300 bg-white" : "border-border bg-surface"
                 }`}
@@ -464,7 +654,7 @@ export default function AITradingStudioPage() {
           instruments={instruments}
           selectedProjectId={selectedProjectId}
           onRefresh={loadAllStudioState}
-          onNavigateTab={(t) => setActiveTab(t)}
+          onNavigateTab={(t) => selectStudioTab(t)}
         />
       )}
     </div>

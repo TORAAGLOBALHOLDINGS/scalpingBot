@@ -86,6 +86,7 @@ export default function BotsAndBacktestPage() {
   const [btSpreadBps, setBtSpreadBps] = useState("1");
   const [btSlippageBps, setBtSlippageBps] = useState("2");
   const [btUseAi, setBtUseAi] = useState(false);
+  const [botsWorkspaceView, setBotsWorkspaceView] = useState<"all" | "bots" | "backtest">("all");
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -443,14 +444,46 @@ export default function BotsAndBacktestPage() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-bold tracking-tight text-white">
-          Bot Configuration, Live Preflight &amp; Backtest Lab
-        </h1>
-        <p className="text-xs text-slate-400">
-          Configure immutable risk-bounded BTC/USD scalping bots, run 8-check Coinbase live
-          preflights, and evaluate chronological net-after-cost historical backtests.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight text-white">
+            Bot Configuration, Live Preflight &amp; Backtest Lab
+          </h1>
+          <p className="text-xs text-slate-400">
+            Configure immutable risk-bounded multi-instrument scalping bots, run 8-check live
+            preflights, and evaluate chronological net-after-cost historical backtests.
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Bots and Backtest views"
+          className="inline-flex flex-wrap gap-1 rounded-lg border border-border bg-surface p-1"
+        >
+          {[
+            { id: "all" as const, label: "All Views" },
+            { id: "bots" as const, label: "Bot Desk & Live Gate" },
+            { id: "backtest" as const, label: "Historical Backtest Lab" },
+          ].map((tab) => {
+            const active = botsWorkspaceView === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setBotsWorkspaceView(tab.id)}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                  active
+                    ? "border border-sky-500/40 bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:bg-elevated hover:text-slate-100"
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <HypotheticalBanner mode={botDetail?.mode ?? mode} />
@@ -461,6 +494,8 @@ export default function BotsAndBacktestPage() {
         </div>
       )}
 
+      {(botsWorkspaceView === "all" || botsWorkspaceView === "bots") && (
+      <>
       {/* Bot Selector & Lifecycle Bar */}
       <Card>
         <CardHeader>
@@ -1042,8 +1077,11 @@ export default function BotsAndBacktestPage() {
           </CardContent>
         </Card>
       )}
+      </>
+      )}
 
       {/* Historical Backtest Lab */}
+      {(botsWorkspaceView === "all" || botsWorkspaceView === "backtest") && (
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -1318,6 +1356,7 @@ export default function BotsAndBacktestPage() {
           )}
         </CardContent>
       </Card>
+      )}
     </div>
   );
 }

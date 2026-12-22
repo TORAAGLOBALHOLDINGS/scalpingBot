@@ -2,17 +2,21 @@
 
 import {
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
   Download,
   KeyRound,
   Laptop,
+  LineChart,
   Lock,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   UserCog,
 } from "lucide-react";
+import Link from "next/link";
 import React, { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -87,6 +91,9 @@ export default function SettingsPage() {
   const [notifyKillSwitch, setNotifyKillSwitch] = useState(true);
   const [notifyDailyLoss, setNotifyDailyLoss] = useState(true);
   const [notifyBotHalt, setNotifyBotHalt] = useState(true);
+  const [settingsSection, setSettingsSection] = useState<
+    "all" | "exchange" | "risk" | "security" | "sessions"
+  >("all");
 
   // Password & MFA
   const [currentPassword, setCurrentPassword] = useState("");
@@ -515,7 +522,92 @@ export default function SettingsPage() {
         </div>
       )}
 
+      {/* Unified Credential & Brokerage Vault Launchpad */}
+      <div
+        data-testid="settings-vault-directory"
+        className="grid grid-cols-1 gap-3 md:grid-cols-3"
+      >
+        <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-3.5 text-xs">
+          <div className="flex items-center justify-between font-semibold text-sky-200">
+            <span className="flex items-center gap-1.5">
+              <KeyRound className="h-3.5 w-3.5 text-sky-400" />
+              Spot, Equities &amp; Gold Venue Vault
+            </span>
+            <Badge variant="sky">Here</Badge>
+          </div>
+          <p className="mt-1 text-[11px] text-slate-300">
+            Coinbase Advanced Trade, Alpaca U.S. Equities &amp; MetaTrader 5 (XAU/USD) HTTPS Bridge.
+          </p>
+        </div>
+
+        <Link
+          href="/dashboard/options/brokerage"
+          className="group rounded-xl border border-violet-500/30 bg-violet-500/5 p-3.5 text-xs transition hover:border-violet-400/60 hover:bg-violet-500/10"
+        >
+          <div className="flex items-center justify-between font-semibold text-violet-200">
+            <span className="flex items-center gap-1.5">
+              <LineChart className="h-3.5 w-3.5 text-violet-400" />
+              Options Brokerage Vault
+            </span>
+            <ArrowUpRight className="h-3.5 w-3.5 text-violet-300 transition group-hover:translate-x-0.5" />
+          </div>
+          <p className="mt-1 text-[11px] text-slate-400">
+            Isolated tastytrade, Tradier &amp; Interactive Brokers OAuth/gateway credentials.
+          </p>
+        </Link>
+
+        <Link
+          href="/dashboard/ai-providers"
+          className="group rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3.5 text-xs transition hover:border-emerald-400/60 hover:bg-emerald-500/10"
+        >
+          <div className="flex items-center justify-between font-semibold text-emerald-200">
+            <span className="flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
+              AI Provider LLM Vault &amp; Budgets
+            </span>
+            <ArrowUpRight className="h-3.5 w-3.5 text-emerald-300 transition group-hover:translate-x-0.5" />
+          </div>
+          <p className="mt-1 text-[11px] text-slate-400">
+            Encrypted OpenAI &amp; Google Gemini API keys, model discovery, and daily/monthly USD caps.
+          </p>
+        </Link>
+      </div>
+
+      {/* Section Filter Tabs */}
+      <div
+        role="tablist"
+        aria-label="Settings sections"
+        className="flex flex-wrap gap-1.5 border-b border-border pb-3"
+      >
+        {[
+          { id: "all" as const, label: "All Sections" },
+          { id: "exchange" as const, label: "Exchange & MT5 Vault" },
+          { id: "risk" as const, label: "Cross-Bot Risk Caps" },
+          { id: "security" as const, label: "Profile, 2FA & Password" },
+          { id: "sessions" as const, label: "Sessions & Data Privacy" },
+        ].map((tab) => {
+          const active = settingsSection === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setSettingsSection(tab.id)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                active
+                  ? "border border-sky-500/40 bg-sky-500/20 text-sky-300"
+                  : "bg-surface text-slate-400 hover:bg-elevated hover:text-slate-100"
+              }`}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
       {/* Non-Custodial Exchange API Connection */}
+      {(settingsSection === "all" || settingsSection === "exchange") && (
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -738,8 +830,10 @@ export default function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+      )}
 
       {/* Account-Wide Cross-Bot Risk Profile */}
+      {(settingsSection === "all" || settingsSection === "risk") && (
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -810,8 +904,10 @@ export default function SettingsPage() {
           </form>
         </CardContent>
       </Card>
+      )}
 
       {/* Account Profile & Security Grid */}
+      {(settingsSection === "all" || settingsSection === "security") && (
       <div className="grid gap-6 lg:grid-cols-2">
         {/* Profile & Notifications */}
         <Card>
@@ -1062,8 +1158,11 @@ export default function SettingsPage() {
           </CardContent>
         </Card>
       </div>
+      )}
 
       {/* Active Sessions */}
+      {(settingsSection === "all" || settingsSection === "sessions") && (
+      <>
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -1150,6 +1249,8 @@ export default function SettingsPage() {
           </div>
         </CardContent>
       </Card>
+      </>
+      )}
 
       {/* Disconnect Exchange Key Confirmation Modal */}
       <ConfirmDialog
