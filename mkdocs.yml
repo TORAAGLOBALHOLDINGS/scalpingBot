@@ -146,6 +146,7 @@ nav:
       - System Overview & Domain Isolation: architecture/system-overview.md
       - Database Schema & Migrations: architecture/database-schema.md
       - Multi-Instrument Registry: multi-instrument-architecture.md
+      - AI Agents & Gold Roadmap: architecture/ai-trading-agents-plan.md
       - "ADR-001: Exchange Selection": adr/ADR-001-exchange-selection.md
   - Scalping Trading:
       - Venues & Market Data (Coinbase & Alpaca): scalping/venues-and-market-data.md
@@ -165,6 +166,7 @@ nav:
       - Model Registry & 7-Gate Deployment: model-deployment-guide.md
       - 15m PSI Drift Monitoring: model-monitoring-guide.md
       - Grounded GenAI Studio: genai-studio-guide.md
+      - AI Providers Vault & Budgets: ai-ml/ai-providers-and-settings.md
       - Options AI/ML Research & Fallback: ai-ml/options-ml-and-genai.md
   - Reference:
       - REST & SSE API Reference: reference/api-reference.md

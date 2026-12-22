@@ -6,6 +6,7 @@ import {
   BrainCircuit,
   Coins,
   History,
+  KeyRound,
   LayoutDashboard,
   LineChart,
   LogOut,
@@ -51,6 +52,7 @@ export const NAV_SECTIONS: NavSection[] = [
     title: "AI/ML Research Lab",
     items: [
       { href: "/dashboard/studio", label: "AI Trading Studio", icon: Sparkles },
+      { href: "/dashboard/ai-providers", label: "AI Provider Settings", icon: KeyRound },
       { href: "/dashboard/ai", label: "AI Insights", icon: BrainCircuit },
     ],
   },

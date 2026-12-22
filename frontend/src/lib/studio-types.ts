@@ -8,6 +8,7 @@ export type StudioSectionId =
   | "registry"
   | "deployments"
   | "monitoring"
+  | "ai-providers"
   | "settings";
 
 export type StudioTheme = "dark" | "light";
