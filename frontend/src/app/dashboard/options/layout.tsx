@@ -10,6 +10,7 @@ const OPTIONS_PAGES = [
   { href: "/dashboard/options/scanner", label: "Market Scanner" },
   { href: "/dashboard/options/chain", label: "Options Chain" },
   { href: "/dashboard/options/analysis", label: "Contract Analysis" },
+  { href: "/dashboard/options/ai-agent", label: "AI Agent" },
   { href: "/dashboard/options/strategies", label: "Strategies" },
   { href: "/dashboard/options/execution", label: "Trade Execution" },
   { href: "/dashboard/options/positions", label: "Positions" },

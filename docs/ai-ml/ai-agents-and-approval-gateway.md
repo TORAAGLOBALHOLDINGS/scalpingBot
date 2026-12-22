@@ -55,7 +55,32 @@ Stricter global account limits (`PUT /api/ai/risk-profile`) always override per-
 
 ---
 
-## 4. REST API Endpoints
+## 4. Options Trading Agent Integration (Milestone 3)
+
+The Options agent runs on top of the isolated `scalper.options` domain. Dependencies only flow `scalper.agents → scalper.options`, never the reverse, so the AST boundary test stays green.
+
+```mermaid
+flowchart LR
+    CHAIN["Broker chain + live quotes"] --> SEL["6-factor ContractSelector + 13-check OptionsRiskEngine"]
+    SEL -->|"0 eligible"| NT["NO_TRADE (LLM not called)"]
+    SEL -->|"eligible whitelist"| LLM["Options AI Agent"]
+    LLM --> VAL["validate_options_proposal"]
+    VAL -->|pending| GW["Approval Gateway"]
+    GW --> OMS["Options OMS preview (13 checks) + HMAC token + idempotent submit"]
+    OMS --> PAPER["Paper / sandbox broker"]
+    OMS --> LIVE["Live broker (SCALPER_OPTIONS_LIVE_TRADING_ENABLED only)"]
+```
+
+- **Context bridge (`OptionsAgentContextBridge`)** checks the underlying against the Options watchlist and the profile's allowed underlyings. It then calls `rank_contracts_for_underlying`, and passes the LLM at most 12 **risk-approved** contracts with executable bid/ask, Greeks, IV, DTE, estimated debit/fees, and selector score. Last-trade prints are never used for pricing.
+- **NO_TRADE gate:** if no contract qualifies, the agent records `NO_TRADE` / `non_actionable` without calling the AI provider, so it costs nothing.
+- **Deterministic validation (`validate_options_proposal`)** rejects contracts outside the whitelist, calls vs. puts mismatches, quantities above `max_contracts`, limits above the ask or below the bid, debits above `max_premium_per_trade`, and totals above buying power or settled cash. Debit and fees are recomputed and never taken from the LLM.
+- **Approval:** the gateway re-runs `OptionsOrderManager.preview_order` against the **current** quote (freshness, spread, trading hours, DTE, daily loss, trade count, kill switch, settled cash, and more). It then submits with idempotency key `ai-decision-<id>`, carrying the LLM's profit-target and stop percentages as OMS exit thresholds.
+- **Mode guard:** a `paper` decision only executes if the Options account resolves to PAPER, and a `live` decision only if it resolves to LIVE. A mismatch returns `options_mode_mismatch`.
+- **`CLOSE_POSITION`** proposals go through the OMS reduce-only `close_position`, which still works while the Options kill switch is active.
+
+---
+
+## 5. REST API Endpoints
 
 | Method & Path | Description |
 | --- | --- |
@@ -64,7 +89,8 @@ Stricter global account limits (`PUT /api/ai/risk-profile`) always override per-
 | `PUT /api/ai/agents/{id}` | Update agent and snapshot immutable `AIAgentVersion` |
 | `POST /api/ai/agents/{id}/duplicate` | Clone agent safely (starts disabled, non-live) |
 | `POST /api/ai/agents/{id}/enable` / `disable` | Toggle automated event triggers |
-| `POST /api/ai/agents/{id}/analyze` | Execute manual or event-driven analysis |
+| `POST /api/ai/agents/{id}/analyze` | Execute manual or event-driven analysis (options agents accept `desired_right`) |
+| `POST /api/options/analyze` | Run an `options_trading` agent over the ContractSelector whitelist for one underlying |
 | `GET /api/ai/agents/{id}/runs` / `versions` | Inspect execution logs, token costs, and version history |
 | `GET` / `PUT /api/ai/risk-profile` | View or update global deterministic agent risk limits |
 | `GET /api/trading/decisions` | List structured AI trade proposals & risk assessments |

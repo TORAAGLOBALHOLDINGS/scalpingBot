@@ -6,6 +6,7 @@ and the Spot Gold ``XAU/USD`` Multi-Timeframe Dashboard (``/api/gold/overview``)
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -22,6 +23,7 @@ from scalper.agents.context_builder import (
     MarketDataUnavailableError,
     build_economic_context,
 )
+from scalper.agents.options_bridge import OptionsAgentContextBridge
 from scalper.agents.orchestrator import (
     AGENT_TYPES,
     OPERATING_MODES,
@@ -58,11 +60,19 @@ from scalper.db.models.ai_agents import (
     AITradeDecision,
     AITradeReview,
 )
+from scalper.db.models.identity import User
 from scalper.domain.enums import ExchangeAccountStatus, PositionStatus
 from scalper.indicators.market_structure import (
     SUPPORTED_GOLD_TIMEFRAMES,
     classify_gold_session,
 )
+from scalper.options.api.router import get_options_broker_factory
+from scalper.options.brokers.base import BrokerAdapterFactory
+from scalper.options.domain.enums import OptionRight
+from scalper.options.oms.order_manager import OptionsOrderManager, derive_preview_secret
+from scalper.options.services.brokerage import OptionsBrokerageService
+from scalper.options.services.config import OptionsConfigService
+from scalper.options.services.market_and_risk import OptionsMarketAndRiskService
 
 router = APIRouter(tags=["ai-agents"])
 
@@ -106,6 +116,73 @@ def get_approval_gateway(
 
 OrchestratorDep = Annotated[AgentOrchestrator, Depends(get_agent_orchestrator)]
 GatewayDep = Annotated[TradeApprovalGateway, Depends(get_approval_gateway)]
+
+
+@dataclass
+class OptionsAgentServices:
+    """Isolated Options-domain services used by the AI Options agent & approval gateway."""
+
+    db: Any
+    brokerage: OptionsBrokerageService
+    config: OptionsConfigService
+    market_risk: OptionsMarketAndRiskService
+    preview_secret: bytes
+    server_live_enabled: bool
+    ip: str | None
+    request_id: str | None
+
+    def bridge(self) -> OptionsAgentContextBridge:
+        return OptionsAgentContextBridge(self.db, self.market_risk, self.config)
+
+    def build_oms(self, user: User) -> OptionsOrderManager:
+        return OptionsOrderManager(
+            self.db,
+            self.brokerage,
+            self.config,
+            preview_secret=self.preview_secret,
+            live_executor=self.brokerage.build_live_executor(user),
+            server_live_enabled=self.server_live_enabled,
+            ip=self.ip,
+            request_id=self.request_id,
+        )
+
+
+def get_options_agent_services(
+    db: DbSession,
+    keyring: Keys,
+    settings: SettingsDep,
+    ctx: ReqCtx,
+    factory: Annotated[BrokerAdapterFactory, Depends(get_options_broker_factory)],
+) -> OptionsAgentServices:
+    brokerage = OptionsBrokerageService(db, keyring, factory, ip=ctx.ip, request_id=ctx.request_id)
+    cfg = OptionsConfigService(db, ip=ctx.ip, request_id=ctx.request_id)
+    mr = OptionsMarketAndRiskService(
+        db,
+        brokerage,
+        cfg,
+        server_live_enabled=settings.options_live_trading_enabled,
+        ip=ctx.ip,
+        request_id=ctx.request_id,
+    )
+    return OptionsAgentServices(
+        db=db,
+        brokerage=brokerage,
+        config=cfg,
+        market_risk=mr,
+        preview_secret=derive_preview_secret(settings.jwt_secret.get_secret_value()),
+        server_live_enabled=settings.options_live_trading_enabled,
+        ip=ctx.ip,
+        request_id=ctx.request_id,
+    )
+
+
+OptionsSvcsDep = Annotated[OptionsAgentServices, Depends(get_options_agent_services)]
+
+
+def _parse_right(raw: str | None) -> OptionRight | None:
+    if raw is None:
+        return None
+    return OptionRight.CALL if raw == "call" else OptionRight.PUT
 
 
 class StrictReq(BaseModel):
@@ -155,6 +232,14 @@ class DuplicateAgentRequest(StrictReq):
 class RunAgentAnalyzeRequest(StrictReq):
     symbol: str | None = Field(default=None, max_length=32)
     timeframe: str | None = Field(default=None, max_length=16)
+    trigger_type: str = Field(default="manual", max_length=48)
+    desired_right: Literal["call", "put"] | None = None
+
+
+class OptionsAnalyzeRequest(StrictReq):
+    agent_id: uuid.UUID
+    underlying: str = Field(min_length=1, max_length=16)
+    desired_right: Literal["call", "put"] | None = None
     trigger_type: str = Field(default="manual", max_length=48)
 
 
@@ -430,6 +515,8 @@ def _review_out(rv: AITradeReview) -> AITradeReviewOut:
 def _translate_agent_error(exc: Exception) -> ApiError:
     if isinstance(exc, ApprovalGatewayError):
         return ApiError(409, exc.code, str(exc))
+    if isinstance(exc, ApiError):
+        return exc
     if isinstance(exc, MarketDataUnavailableError):
         return ApiError(400, "market_data_unavailable", str(exc))
     if isinstance(exc, AgentThrottledError):
@@ -663,10 +750,12 @@ async def run_ai_agent_analysis(
     body: RunAgentAnalyzeRequest,
     user: VerifiedUser,
     orch: OrchestratorDep,
+    opt_svcs: OptionsSvcsDep,
     db: DbSession,
     limiter: Limiter,
 ) -> AnalyzeAgentResponseOut:
     await enforce_limit(limiter, rl.AI_AGENT_ANALYZE_USER, str(user.id))
+    orch.options_context_provider = opt_svcs.bridge().build
     try:
         outcome = await orch.run_agent_analysis(
             user,
@@ -674,6 +763,7 @@ async def run_ai_agent_analysis(
             symbol=body.symbol,
             timeframe=body.timeframe,
             trigger_type=body.trigger_type,
+            desired_right=_parse_right(body.desired_right),
         )
         await db.commit()
         return AnalyzeAgentResponseOut(
@@ -683,6 +773,47 @@ async def run_ai_agent_analysis(
         )
     except AIProviderError as exc:
         # Persist the failed AIAgentRun & AIUsageRecord row before surfacing 4xx/502!
+        await db.commit()
+        raise _translate_agent_error(exc) from None
+    except Exception as exc:
+        await db.rollback()
+        raise _translate_agent_error(exc) from None
+
+
+@router.post("/api/options/analyze", response_model=AnalyzeAgentResponseOut)
+async def analyze_options_with_agent(
+    body: OptionsAnalyzeRequest,
+    user: VerifiedUser,
+    orch: OrchestratorDep,
+    opt_svcs: OptionsSvcsDep,
+    db: DbSession,
+    limiter: Limiter,
+) -> AnalyzeAgentResponseOut:
+    """Run an ``options_trading`` agent over the deterministic ContractSelector whitelist.
+
+    Returns ``NO_TRADE`` (without calling the LLM) when zero contracts satisfy the Options
+    profile's affordability, liquidity, spread, DTE, and buying-power rules.
+    """
+    await enforce_limit(limiter, rl.AI_AGENT_ANALYZE_USER, str(user.id))
+    orch.options_context_provider = opt_svcs.bridge().build
+    try:
+        agent = await orch.get_agent(user, body.agent_id)
+        if agent.agent_type != "options_trading":
+            raise ValueError("Selected agent is not an options_trading agent.")
+        outcome = await orch.run_agent_analysis(
+            user,
+            body.agent_id,
+            symbol=body.underlying,
+            trigger_type=body.trigger_type,
+            desired_right=_parse_right(body.desired_right),
+        )
+        await db.commit()
+        return AnalyzeAgentResponseOut(
+            run=_run_out(outcome.run),
+            decision=_decision_out(outcome.decision) if outcome.decision else None,
+            review=None,
+        )
+    except AIProviderError as exc:
         await db.commit()
         raise _translate_agent_error(exc) from None
     except Exception as exc:
@@ -811,8 +942,10 @@ async def validate_trading_decision(
     decision_id: uuid.UUID,
     user: VerifiedUser,
     gateway: GatewayDep,
+    opt_svcs: OptionsSvcsDep,
     db: DbSession,
 ) -> DecisionValidationResponseOut:
+    gateway.options_oms = opt_svcs.build_oms(user)
     try:
         row, assess = await gateway.revalidate_decision(user, decision_id)
         await db.commit()
@@ -833,9 +966,11 @@ async def approve_trading_decision(
     decision_id: uuid.UUID,
     user: VerifiedUser,
     gateway: GatewayDep,
+    opt_svcs: OptionsSvcsDep,
     db: DbSession,
     ctx: ReqCtx,
 ) -> DecisionApprovalResponseOut:
+    gateway.options_oms = opt_svcs.build_oms(user)
     try:
         res = await gateway.approve_decision(
             user,
