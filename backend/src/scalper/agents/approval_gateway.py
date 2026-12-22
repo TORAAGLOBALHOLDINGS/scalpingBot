@@ -33,6 +33,7 @@ from scalper.agents.risk_validator import (
 )
 from scalper.ai_providers.schemas import DecisionAction, TradeDecisionOutput
 from scalper.core.audit import record_audit
+from scalper.core.errors import AppError
 from scalper.core.ids import uuid7
 from scalper.db.models import Bot, BotConfig, ExchangeAccount, Strategy
 from scalper.db.models.ai_agents import AIAgent, AITradeDecision
@@ -58,6 +59,9 @@ from scalper.execution.order_manager import OrderManager, OrderSubmission
 from scalper.execution.preflight import decrypt_account_credentials
 from scalper.marketdata.models import BookLevel, BookSide
 from scalper.marketdata.orderbook import OrderBook
+from scalper.options.domain.enums import OptionsPositionStatus, OptionsTradingMode
+from scalper.options.oms.order_manager import OptionsOrderManager, OrderPreviewOutcome
+from scalper.options.persistence.models import OptionsPosition
 from scalper.paper.exchange import PaperExchange, PaperSlippageConfig
 from scalper.paper.session import PaperWallet, ensure_paper_session, persist_wallet
 from scalper.risk.models import IntentPurpose
@@ -89,12 +93,193 @@ class TradeApprovalGateway:
         keyring: KeyRing,
         *,
         live_trading_enabled: bool = False,
+        options_oms: OptionsOrderManager | None = None,
     ) -> None:
         self.db = db
         self.keyring = keyring
         self.live_trading_enabled = live_trading_enabled
+        # Options decisions always execute through the isolated Options OMS (13-check risk engine,
+        # HMAC preview token, idempotent client order ids, paper/sandbox/live routing).
+        self.options_oms = options_oms
         self.context_builder = MarketContextBuilder(db)
         self.risk_validator = AgentTradeRiskValidator(db)
+
+    async def _options_preview(
+        self, user: User, row: AITradeDecision, *, now: datetime
+    ) -> tuple[OrderPreviewOutcome, AgentRiskAssessment]:
+        """Re-run the Options OMS 13-check risk engine against the CURRENT quote."""
+        assert self.options_oms is not None
+        if not row.contract_identifier or row.entry_price is None or row.quantity is None:
+            raise ApprovalGatewayError(
+                "incomplete_options_decision",
+                "Options decision is missing contract, limit price, or quantity.",
+            )
+        payload = row.decision_payload or {}
+        exit_cond = payload.get("exit_conditions") or {}
+        stop_pct = exit_cond.get("stop_loss_percent")
+        try:
+            prev = await self.options_oms.preview_order(
+                user,
+                occ_symbol=row.contract_identifier,
+                action="buy_to_open",
+                quantity=int(row.quantity),
+                limit_price=row.entry_price,
+                planned_stop_loss_pct=Decimal(str(stop_pct)) if stop_pct is not None else None,
+                now=now,
+            )
+        except AppError as exc:
+            raise ApprovalGatewayError(exc.code, exc.message) from None
+        dec = prev.decision
+        assess = AgentRiskAssessment(
+            approved=dec.approved,
+            actionable=True,
+            rejection_reasons=[f"{c.name}: {c.message}" for c in dec.failures],
+            calculated_risk_usd=dec.max_possible_loss,
+            position_size=Decimal(prev.quantity),
+            estimated_exposure_usd=dec.estimated_debit,
+            estimated_transaction_cost_usd=dec.estimated_fees,
+            checks_run=[c.name for c in dec.checks],
+        )
+        return prev, assess
+
+    async def _approve_options_decision(
+        self,
+        user: User,
+        row: AITradeDecision,
+        *,
+        now: datetime,
+        ip_address: str | None,
+        request_id: str | None,
+    ) -> ApprovalExecutionResult:
+        if self.options_oms is None:
+            raise ApprovalGatewayError(
+                "options_oms_unavailable",
+                "Options Order Manager is not available for this request.",
+            )
+        row.decided_by_user_at = now
+
+        if row.decision == "CLOSE_POSITION":
+            pos = (
+                await self.db.execute(
+                    select(OptionsPosition)
+                    .where(
+                        OptionsPosition.user_id == user.id,
+                        OptionsPosition.status == OptionsPositionStatus.OPEN,
+                        (
+                            OptionsPosition.occ_symbol == row.contract_identifier
+                            if row.contract_identifier
+                            else OptionsPosition.underlying_symbol == row.symbol
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if pos is None:
+                row.approval_status = "risk_rejected"
+                row.rejection_reason = "no_open_options_position"
+                await self.db.flush()
+                raise ApprovalGatewayError(
+                    "no_open_options_position", "No open options position matches this decision."
+                )
+            try:
+                order = await self.options_oms.close_position(
+                    user, pos.id, close_reason="ai_agent_close", now=now
+                )
+            except AppError as exc:
+                row.approval_status = "execution_rejected"
+                row.rejection_reason = exc.message[:512]
+                await self.db.flush()
+                raise ApprovalGatewayError(exc.code, exc.message) from None
+            assess = AgentRiskAssessment(
+                approved=True, actionable=True, position_size=Decimal(order.quantity)
+            )
+        else:
+            prev, assess = await self._options_preview(user, row, now=now)
+            mode_ok = (
+                prev.trading_mode is OptionsTradingMode.LIVE
+                if row.operating_mode == "live"
+                else prev.trading_mode is OptionsTradingMode.PAPER
+            )
+            row.risk_assessment = {
+                **(row.risk_assessment or {}),
+                "oms_revalidation": assess.model_dump(mode="json"),
+            }
+            if not mode_ok:
+                row.approval_status = "risk_rejected"
+                row.rejection_reason = (
+                    f"mode_mismatch: agent mode {row.operating_mode!r} but Options account "
+                    f"resolves to {prev.trading_mode.value!r}"
+                )
+                await self.db.flush()
+                raise ApprovalGatewayError("options_mode_mismatch", row.rejection_reason)
+            if not assess.approved or prev.preview_token is None:
+                joined = "; ".join(assess.rejection_reasons)[:512] or "options_risk_rejected"
+                row.approval_status = "risk_rejected"
+                row.risk_approved = False
+                row.rejection_reason = joined
+                await self.db.flush()
+                raise ApprovalGatewayError(
+                    "revalidation_rejected", f"Options pre-submit risk rejection: {joined}"
+                )
+            exit_cond = (row.decision_payload or {}).get("exit_conditions") or {}
+            tp = exit_cond.get("profit_target_percent")
+            sl = exit_cond.get("stop_loss_percent")
+            try:
+                order, _replay = await self.options_oms.submit_order(
+                    user,
+                    occ_symbol=prev.occ_symbol,
+                    action="buy_to_open",
+                    quantity=prev.quantity,
+                    limit_price=prev.limit_price,
+                    idempotency_key=f"ai-decision-{row.id}",
+                    preview_token=prev.preview_token,
+                    confirmed=True,
+                    profit_target_pct=Decimal(str(tp)) if tp is not None else None,
+                    stop_threshold_pct=Decimal(str(sl)) if sl is not None else None,
+                    now=now,
+                )
+            except AppError as exc:
+                row.approval_status = "execution_rejected"
+                row.rejection_reason = exc.message[:512]
+                await self.db.flush()
+                raise ApprovalGatewayError(exc.code, exc.message) from None
+
+        row = await self.get_decision(user, row.id)
+        status_val = order.status.value
+        executed = order.filled_quantity > 0 or status_val in {
+            "filled",
+            "accepted",
+            "submitted",
+            "partially_filled",
+        }
+        row.executed_order_id = str(order.id)
+        row.approval_status = "executed" if executed else "execution_rejected"
+        if not executed:
+            row.rejection_reason = (order.rejection_reason or f"order_{status_val}")[:512]
+        record_audit(
+            self.db,
+            action="ai_trade_decision_approved",
+            user_id=user.id,
+            entity_type="ai_trade_decision",
+            entity_id=row.id,
+            ip_address=ip_address,
+            request_id=request_id,
+            details={
+                "domain": "options",
+                "symbol": row.symbol,
+                "contract": row.contract_identifier,
+                "operating_mode": row.operating_mode,
+                "order_id": str(order.id),
+                "order_status": status_val,
+            },
+        )
+        await self.db.flush()
+        return ApprovalExecutionResult(
+            decision=row,
+            risk_assessment=assess,
+            order_id=str(order.id),
+            order_state=status_val,
+        )
 
     async def list_decisions(
         self,
@@ -150,6 +335,19 @@ class TradeApprovalGateway:
         row = await self.get_decision(user, decision_id)
         if row.domain == "options":
             expired = ref_now >= row.expires_at.astimezone(UTC)
+            if (
+                self.options_oms is not None
+                and not expired
+                and row.decision in {"BUY_CALL", "BUY_PUT"}
+                and row.risk_approved
+            ):
+                _prev, oms_assess = await self._options_preview(user, row, now=ref_now)
+                row.risk_assessment = {
+                    **(row.risk_assessment or {}),
+                    "oms_revalidation": oms_assess.model_dump(mode="json"),
+                }
+                await self.db.flush()
+                return row, oms_assess
             reasons = ["decision_expired"] if expired else []
             if not row.risk_approved:
                 reasons.extend(row.risk_assessment.get("rejection_reasons") or ["risk_rejected"])
@@ -344,9 +542,12 @@ class TradeApprovalGateway:
             )
 
         if row.domain == "options":
-            raise ApprovalGatewayError(
-                "use_options_oms",
-                "Options decisions execute through the dedicated Options Order Manager.",
+            return await self._approve_options_decision(
+                user,
+                row,
+                now=ref_now,
+                ip_address=ip_address,
+                request_id=request_id,
             )
 
         parsed = TradeDecisionOutput.model_validate(row.decision_payload)

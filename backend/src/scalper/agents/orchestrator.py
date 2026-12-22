@@ -22,6 +22,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from scalper.agents.context_builder import ALL_GOLD_SETUPS, MarketContextBuilder
+from scalper.agents.options_bridge import OptionsContextProvider, validate_options_proposal
 from scalper.agents.risk_validator import AgentTradeRiskValidator
 from scalper.ai_providers.base import (
     AIProvider,
@@ -54,6 +55,7 @@ from scalper.db.models.ai_agents import (
 from scalper.db.models.identity import User
 from scalper.indicators.market_structure import SUPPORTED_GOLD_TIMEFRAMES
 from scalper.marketdata.models import Candle
+from scalper.options.domain.enums import OptionRight
 
 log = get_logger("agents.orchestrator")
 
@@ -144,6 +146,8 @@ class AgentOrchestrator:
         self.risk_validator = AgentTradeRiskValidator(db)
         self.live_trading_enabled = live_trading_enabled
         self.options_live_trading_enabled = options_live_trading_enabled
+        # Injected by the API layer when an Options brokerage + ContractSelector is available.
+        self.options_context_provider: OptionsContextProvider | None = None
 
     def _validate_agent_fields(
         self,
@@ -621,6 +625,7 @@ class AgentOrchestrator:
         trigger_type: str = "manual",
         candles_override: Sequence[Candle] | None = None,
         options_context_override: OptionsContext | None = None,
+        desired_right: OptionRight | None = None,
         trade_review_override: TradeReviewContext | None = None,
         scheduled_events: Sequence[dict[str, Any]] | None = None,
         now: datetime | None = None,
@@ -680,6 +685,7 @@ class AgentOrchestrator:
                 underlying=chosen_symbol,
                 trigger_type=trigger_type,
                 options_context_override=options_context_override,
+                desired_right=desired_right,
                 now=ref_now,
             )
         if agent.agent_type == "trade_review":
@@ -971,17 +977,38 @@ class AgentOrchestrator:
         underlying: str,
         trigger_type: str,
         options_context_override: OptionsContext | None,
+        desired_right: OptionRight | None = None,
         now: datetime,
     ) -> AgentRunOutcome:
-        if options_context_override is None:
-            raise ValueError(
-                "OptionsContext with deterministically filtered contracts is required for "
-                "options_trading agent runs."
+        selection_summary: dict[str, Any] = {}
+        limits: dict[str, Any]
+        if options_context_override is not None:
+            ctx = options_context_override
+            limits = dict(ctx.risk_limits)
+        elif self.options_context_provider is not None:
+            bundle = await self.options_context_provider(
+                user, str(agent.id), underlying, desired_right
             )
+            ctx = bundle.context
+            limits = dict(bundle.limits)
+            selection_summary = dict(bundle.selection_summary)
+        else:
+            raise ValueError(
+                "Options agent runs require a connected Options brokerage and the deterministic "
+                "ContractSelector context provider."
+            )
+
+        context_digest: dict[str, Any] = {
+            "underlying": ctx.underlying,
+            "underlying_price": str(ctx.underlying_price),
+            "eligible_contracts": len(ctx.eligible_contracts),
+            "buying_power_usd": str(ctx.available_buying_power_usd),
+            "selection": selection_summary,
+        }
 
         # Deterministic small-account safety rule: if zero contracts satisfy ContractSelector
         # & affordability constraints, return NO_TRADE without forcing an invalid contract.
-        if not options_context_override.eligible_contracts:
+        if not ctx.eligible_contracts:
             no_trade = OptionsDecisionOutput(
                 agent_id=str(agent.id),
                 underlying=underlying,
@@ -1006,7 +1033,7 @@ class AgentOrchestrator:
                 provider=agent.provider,
                 model=agent.model,
                 status="succeeded",
-                context_summary={"eligible_contracts": 0},
+                context_summary=context_digest,
                 output_payload=no_trade.model_dump(mode="json"),
             )
             self.db.add(run_row)
@@ -1026,13 +1053,21 @@ class AgentOrchestrator:
                 reasoning=list(no_trade.reasoning),
                 risk_flags=list(no_trade.risk_flags),
                 decision_payload=no_trade.model_dump(mode="json"),
-                risk_assessment={"approved": False, "reasons": ["no_eligible_contracts"]},
+                risk_assessment={
+                    "approved": False,
+                    "actionable": False,
+                    "rejection_reasons": ["no_eligible_contracts"],
+                    "selection": selection_summary,
+                },
                 risk_approved=False,
                 approval_status="non_actionable",
                 expires_at=no_trade.expires_at(),
             )
             self.db.add(dec_row)
             agent.last_run_at = now
+            perf = dict(agent.performance_summary or {})
+            perf["runs"] = int(perf.get("runs", 0)) + 1
+            agent.performance_summary = perf
             await self.db.flush()
             return AgentRunOutcome(run=run_row, decision=dec_row)
 
@@ -1040,44 +1075,49 @@ class AgentOrchestrator:
             prov: AIProvider, model: str, temp: float, max_tok: int
         ) -> ProviderCallResult[OptionsDecisionOutput]:
             return await prov.analyze_options(
-                options_context_override,
+                ctx,
                 model=model,
                 temperature=temp,
                 max_output_tokens=max_tok,
                 system_prompt=agent.system_prompt,
             )
 
-        call_res = await self.provider_service.execute_with_policy(
-            user,
-            operation="agent_analyze_options",
-            runner=_runner,
-            preferred_provider=agent.provider,
-            preferred_model=agent.model,
-            agent_id=agent.id,
-        )
-        out = call_res.output
-        allowed_ids = {c.contract_id for c in options_context_override.eligible_contracts}
-        actionable = out.decision in {"BUY_CALL", "BUY_PUT", "CLOSE_POSITION"}
-        contract_valid = (not actionable) or (
-            out.decision == "CLOSE_POSITION" or out.contract_id in allowed_ids
-        )
-        reasons: list[str] = []
-        if actionable and not contract_valid:
-            reasons.append(
-                f"contract_not_eligible: LLM selected {out.contract_id!r} outside "
-                "deterministic ContractSelector whitelist"
+        try:
+            call_res = await self.provider_service.execute_with_policy(
+                user,
+                operation="agent_analyze_options",
+                runner=_runner,
+                preferred_provider=agent.provider,
+                preferred_model=agent.model,
+                agent_id=agent.id,
             )
-        if (
-            out.decision in {"BUY_CALL", "BUY_PUT"}
-            and out.estimated_total_cost is not None
-            and out.estimated_total_cost > options_context_override.available_buying_power_usd
-        ):
-            reasons.append("exceeds_buying_power: estimated cost exceeds available buying power")
+        except AIProviderError as exc:
+            # Provider failure MUST NEVER synthesize an options trading signal.
+            self.db.add(
+                AIAgentRun(
+                    agent_id=agent.id,
+                    user_id=user.id,
+                    agent_version=agent.active_version,
+                    trigger_type=trigger_type,
+                    symbol=underlying,
+                    timeframe="5m",
+                    provider=agent.provider,
+                    model=agent.model,
+                    status="failed",
+                    context_summary=context_digest,
+                    output_payload={},
+                    error_message=sanitize_provider_message(str(exc)),
+                )
+            )
+            await self.db.flush()
+            raise
 
-        risk_ok = actionable and len(reasons) == 0
-        if not actionable:
+        out = call_res.output
+        validation = validate_options_proposal(out, context=ctx, limits=limits)
+
+        if not validation.actionable:
             app_status = "non_actionable"
-        elif not risk_ok:
+        elif not validation.approved:
             app_status = "risk_rejected"
         elif agent.operating_mode == "analysis_only":
             app_status = "analysis_only"
@@ -1094,7 +1134,7 @@ class AgentOrchestrator:
             provider=call_res.provider,
             model=call_res.model,
             status="succeeded",
-            context_summary={"eligible_contracts": len(allowed_ids)},
+            context_summary=context_digest,
             output_payload=out.model_dump(mode="json"),
             prompt_tokens=call_res.usage.prompt_tokens,
             completion_tokens=call_res.usage.completion_tokens,
@@ -1103,6 +1143,14 @@ class AgentOrchestrator:
         )
         self.db.add(run_row)
         await self.db.flush()
+
+        stop_pct = out.exit_conditions.stop_loss_percent if out.exit_conditions else None
+        tp_pct = out.exit_conditions.profit_target_percent if out.exit_conditions else None
+        entry_px = validation.limit_price
+        assessment_json = validation.to_json()
+        assessment_json["selection"] = selection_summary
+        assessment_json["calculated_risk_usd"] = str(validation.max_possible_loss_usd)
+        assessment_json["position_size"] = validation.quantity
 
         dec_row = AITradeDecision(
             user_id=user.id,
@@ -1117,19 +1165,40 @@ class AgentOrchestrator:
             decision=out.decision,
             strategy_name=out.strategy,
             confidence_raw=Decimal(str(round(out.confidence, 4))),
-            entry_price=out.limit_price,
-            quantity=Decimal(out.quantity) if out.quantity > 0 else None,
+            entry_price=entry_px,
+            stop_loss=(
+                (entry_px * (Decimal(1) - stop_pct / Decimal(100))).quantize(Decimal("0.01"))
+                if entry_px is not None and stop_pct is not None
+                else None
+            ),
+            take_profit=(
+                (entry_px * (Decimal(1) + tp_pct / Decimal(100))).quantize(Decimal("0.01"))
+                if entry_px is not None and tp_pct is not None
+                else None
+            ),
+            quantity=Decimal(validation.quantity) if validation.quantity > 0 else None,
             reasoning=list(out.reasoning),
             risk_flags=list(out.risk_flags),
             decision_payload=out.model_dump(mode="json"),
-            risk_assessment={"approved": risk_ok, "rejection_reasons": reasons},
-            risk_approved=risk_ok,
+            risk_assessment=assessment_json,
+            risk_approved=validation.approved,
             approval_status=app_status,
             expires_at=out.expires_at(),
-            rejection_reason="; ".join(reasons)[:512] if reasons else None,
+            rejection_reason=(
+                "; ".join(validation.rejection_reasons)[:512]
+                if validation.rejection_reasons and validation.actionable
+                else None
+            ),
         )
         self.db.add(dec_row)
         agent.last_run_at = now
+        perf = dict(agent.performance_summary or {})
+        perf["runs"] = int(perf.get("runs", 0)) + 1
+        if validation.actionable:
+            perf["proposals"] = int(perf.get("proposals", 0)) + 1
+        if validation.approved:
+            perf["risk_approved"] = int(perf.get("risk_approved", 0)) + 1
+        agent.performance_summary = perf
         await self.db.flush()
         return AgentRunOutcome(run=run_row, decision=dec_row)
 
