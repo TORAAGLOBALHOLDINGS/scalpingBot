@@ -293,3 +293,61 @@ class AITradeReview(UUIDPk, CreatedAt, Base):
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     observations: Mapped[list[Any]] = mapped_column(default=list, nullable=False)
     review_payload: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
+
+
+class TradeJournalEntry(UUIDPk, Timestamps, Base):
+    """Automatically synchronized per-trade journal across Spot/Gold and Options ledgers.
+
+    Rows are derived idempotently from closed ``trades`` / ``options_trades`` and enriched with
+    MFE/MAE (from stored candles/quotes only, never fabricated), entry slippage, the linked AI
+    decision (if any), and the post-trade AI review. Users may append free-text notes.
+    """
+
+    __tablename__ = "trade_journal_entries"
+    __table_args__ = (
+        UniqueConstraint("user_id", "domain", "trade_ref_id"),
+        Index("ix_trade_journal_entries_user_exit", "user_id", "exit_time"),
+    )
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    domain: Mapped[str] = mapped_column(String(24), nullable=False)
+    trade_ref_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    strategy_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("ai_agents.id", ondelete="SET NULL")
+    )
+    decision_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("ai_trade_decisions.id", ondelete="SET NULL")
+    )
+    review_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("ai_trade_reviews.id", ondelete="SET NULL")
+    )
+    provider: Mapped[str | None] = mapped_column(String(32))
+    model: Mapped[str | None] = mapped_column(String(120))
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    entry_time: Mapped[datetime] = mapped_column(nullable=False)
+    exit_time: Mapped[datetime] = mapped_column(nullable=False)
+    entry_price: Mapped[Decimal] = mapped_column(nullable=False)
+    exit_price: Mapped[Decimal] = mapped_column(nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(nullable=False)
+    stop_loss: Mapped[Decimal | None]
+    take_profit: Mapped[Decimal | None]
+    fees: Mapped[Decimal] = mapped_column(nullable=False)
+    gross_pnl: Mapped[Decimal] = mapped_column(nullable=False)
+    net_pnl: Mapped[Decimal] = mapped_column(nullable=False)
+    return_pct: Mapped[Decimal] = mapped_column(nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    exit_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    mfe_quote: Mapped[Decimal | None]
+    mae_quote: Mapped[Decimal | None]
+    slippage_bps: Mapped[Decimal | None]
+    market_regime: Mapped[str | None] = mapped_column(String(48))
+    entry_reasoning: Mapped[list[Any]] = mapped_column(default=list, nullable=False)
+    ai_recommendation: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
+    risk_assessment: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
+    data_quality: Mapped[dict[str, Any]] = mapped_column(default=dict, nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text)

@@ -17,12 +17,14 @@ from sqlalchemy import desc, select
 from sqlalchemy.orm.attributes import flag_modified
 
 from scalper.agents.approval_gateway import ApprovalGatewayError, TradeApprovalGateway
+from scalper.agents.comparison_service import AIStrategyComparisonService
 from scalper.agents.context_builder import (
     ALL_GOLD_SETUPS,
     MarketContextBuilder,
     MarketDataUnavailableError,
     build_economic_context,
 )
+from scalper.agents.journal_service import TradeJournalService
 from scalper.agents.options_bridge import OptionsAgentContextBridge
 from scalper.agents.orchestrator import (
     AGENT_TYPES,
@@ -59,6 +61,7 @@ from scalper.db.models.ai_agents import (
     AIAgentRun,
     AITradeDecision,
     AITradeReview,
+    TradeJournalEntry,
 )
 from scalper.db.models.identity import User
 from scalper.domain.enums import ExchangeAccountStatus, PositionStatus
@@ -349,9 +352,93 @@ class AITradeReviewOut(BaseModel):
     stop_appropriate: bool
     exit_appropriate: bool
     ai_value_added: bool
+    mfe_quote: DecimalStr | None = None
+    mae_quote: DecimalStr | None = None
+    slippage_bps: DecimalStr | None = None
     summary: str
+    contributing_factors: list[str] = Field(default_factory=list)
     observations: list[str]
+    advisory_only: bool = True
     created_at: datetime
+
+
+class UpdateJournalNotesRequest(StrictReq):
+    notes: str | None = Field(default=None, max_length=4000)
+
+
+class ReviewJournalEntryRequest(StrictReq):
+    agent_id: uuid.UUID | None = None
+
+
+class TradeJournalEntryOut(BaseModel):
+    id: uuid.UUID
+    domain: str
+    trade_ref_id: str
+    symbol: str
+    strategy_code: str
+    trading_mode: str
+    agent_id: uuid.UUID | None
+    decision_id: uuid.UUID | None
+    review_id: uuid.UUID | None
+    provider: str | None
+    model: str | None
+    side: str
+    entry_time: datetime
+    exit_time: datetime
+    entry_price: DecimalStr
+    exit_price: DecimalStr
+    quantity: DecimalStr
+    stop_loss: DecimalStr | None
+    take_profit: DecimalStr | None
+    fees: DecimalStr
+    gross_pnl: DecimalStr
+    net_pnl: DecimalStr
+    return_pct: DecimalStr
+    outcome: str
+    exit_reason: str
+    mfe_quote: DecimalStr | None
+    mae_quote: DecimalStr | None
+    slippage_bps: DecimalStr | None
+    market_regime: str | None
+    entry_reasoning: list[str]
+    ai_recommendation: dict[str, Any]
+    risk_assessment: dict[str, Any]
+    data_quality: dict[str, Any]
+    notes: str | None
+    review: AITradeReviewOut | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class TradeJournalListOut(BaseModel):
+    entries: list[TradeJournalEntryOut]
+    total_entries: int
+    reviewed_count: int
+    net_pnl_quote: DecimalStr
+
+
+class JournalReviewResponseOut(BaseModel):
+    entry: TradeJournalEntryOut
+    review: AITradeReviewOut
+    run: AIAgentRunOut
+
+
+class CompareStrategiesRequest(StrictReq):
+    symbol: str = Field(default="XAU/USD", min_length=1, max_length=32)
+    timeframe: str = Field(default="5m", pattern="^(1m|3m|5m|15m|30m|1h|4h|1d)$")
+    strategy_code: str = Field(default="gold_intraday", min_length=1, max_length=64)
+    strategy_params: dict[str, Any] | None = None
+    starting_capital: Decimal = Field(default=Decimal("10000"), gt=0, le=Decimal("10000000"))
+    assumed_spread_bps: Decimal = Field(default=Decimal("2"), ge=0, le=Decimal("100"))
+    slippage_bps: Decimal = Field(default=Decimal("2"), ge=0, le=Decimal("100"))
+    take_profit_pct: Decimal = Field(default=Decimal("0.60"), gt=0, le=Decimal("50"))
+    stop_loss_pct: Decimal = Field(default=Decimal("0.35"), gt=0, le=Decimal("50"))
+    min_ai_confidence: Decimal = Field(default=Decimal("0.60"), ge=0, le=Decimal("1"))
+    start: datetime | None = None
+    end: datetime | None = None
+    max_bars: int = Field(default=600, ge=35, le=2500)
+    agent_ids: list[uuid.UUID] = Field(default_factory=list, max_length=4)
+    max_ai_evaluations: int = Field(default=10, ge=1, le=30)
 
 
 class AnalyzeAgentResponseOut(BaseModel):
@@ -492,6 +579,9 @@ def _decision_out(d: AITradeDecision, *, now: datetime | None = None) -> AITrade
 
 
 def _review_out(rv: AITradeReview) -> AITradeReviewOut:
+    payload = dict(rv.review_payload or {})
+    contrib_raw = payload.get("contributing_factors")
+    contrib = [str(x) for x in contrib_raw] if isinstance(contrib_raw, list) else []
     return AITradeReviewOut(
         id=rv.id,
         agent_id=rv.agent_id,
@@ -506,9 +596,59 @@ def _review_out(rv: AITradeReview) -> AITradeReviewOut:
         stop_appropriate=rv.stop_appropriate,
         exit_appropriate=rv.exit_appropriate,
         ai_value_added=rv.ai_value_added,
+        mfe_quote=rv.mfe_quote,
+        mae_quote=rv.mae_quote,
+        slippage_bps=rv.slippage_bps,
         summary=rv.summary,
+        contributing_factors=contrib,
         observations=[str(x) for x in (rv.observations or [])],
+        advisory_only=True,
         created_at=rv.created_at,
+    )
+
+
+def _journal_entry_out(
+    e: TradeJournalEntry,
+    rev: AITradeReview | None = None,
+) -> TradeJournalEntryOut:
+    return TradeJournalEntryOut(
+        id=e.id,
+        domain=e.domain,
+        trade_ref_id=e.trade_ref_id,
+        symbol=e.symbol,
+        strategy_code=e.strategy_code,
+        trading_mode=e.trading_mode,
+        agent_id=e.agent_id,
+        decision_id=e.decision_id,
+        review_id=e.review_id,
+        provider=e.provider,
+        model=e.model,
+        side=e.side,
+        entry_time=e.entry_time,
+        exit_time=e.exit_time,
+        entry_price=e.entry_price,
+        exit_price=e.exit_price,
+        quantity=e.quantity,
+        stop_loss=e.stop_loss,
+        take_profit=e.take_profit,
+        fees=e.fees,
+        gross_pnl=e.gross_pnl,
+        net_pnl=e.net_pnl,
+        return_pct=e.return_pct,
+        outcome=e.outcome,
+        exit_reason=e.exit_reason,
+        mfe_quote=e.mfe_quote,
+        mae_quote=e.mae_quote,
+        slippage_bps=e.slippage_bps,
+        market_regime=e.market_regime,
+        entry_reasoning=[str(x) for x in (e.entry_reasoning or [])],
+        ai_recommendation=dict(e.ai_recommendation or {}),
+        risk_assessment=dict(e.risk_assessment or {}),
+        data_quality=dict(e.data_quality or {}),
+        notes=e.notes,
+        review=_review_out(rev) if rev is not None else None,
+        created_at=e.created_at,
+        updated_at=e.updated_at,
     )
 
 
@@ -1191,3 +1331,178 @@ async def get_gold_overview(
             recent_trades=recent_trades_out,
             recent_decisions=[_decision_out(d, now=now) for d in decisions],
         )
+
+
+# ---------------------------------------------------------------------------
+# Automatic Trade Journal, Post-Trade AI Reviews & Strategy Comparisons
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/journal", response_model=TradeJournalListOut)
+async def list_trade_journal(
+    user: CurrentUser,
+    db: DbSession,
+    domain: Annotated[Literal["gold", "spot", "options"] | None, Query()] = None,
+    symbol: Annotated[str | None, Query(max_length=32)] = None,
+    outcome: Annotated[Literal["win", "loss", "breakeven"] | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=300)] = 100,
+) -> TradeJournalListOut:
+    svc = TradeJournalService(db)
+    pairs = await svc.list_entries(
+        user,
+        domain=domain,
+        symbol=symbol,
+        outcome=outcome,
+        limit=limit,
+        sync=True,
+    )
+    await db.commit()
+    items = [_journal_entry_out(e, rev) for e, rev in pairs]
+    reviewed = sum(1 for _, rev in pairs if rev is not None)
+    net_sum = sum((e.net_pnl for e, _ in pairs), Decimal(0))
+    return TradeJournalListOut(
+        entries=items,
+        total_entries=len(items),
+        reviewed_count=reviewed,
+        net_pnl_quote=net_sum,
+    )
+
+
+@router.get("/api/journal/{entry_id}", response_model=TradeJournalEntryOut)
+async def get_trade_journal_entry(
+    entry_id: uuid.UUID,
+    user: CurrentUser,
+    db: DbSession,
+) -> TradeJournalEntryOut:
+    svc = TradeJournalService(db)
+    try:
+        entry, rev = await svc.get_entry(user, entry_id)
+    except Exception as exc:
+        raise _translate_agent_error(exc) from exc
+    return _journal_entry_out(entry, rev)
+
+
+@router.patch("/api/journal/{entry_id}", response_model=TradeJournalEntryOut)
+async def update_trade_journal_notes(
+    entry_id: uuid.UUID,
+    body: UpdateJournalNotesRequest,
+    user: VerifiedUser,
+    db: DbSession,
+    ctx: ReqCtx,
+    limiter: Limiter,
+) -> TradeJournalEntryOut:
+    await enforce_limit(limiter, rl.AI_AGENT_MUTATE_USER, str(user.id))
+    svc = TradeJournalService(db)
+    try:
+        entry, rev = await svc.update_notes(
+            user,
+            entry_id,
+            notes=body.notes,
+            ip_address=ctx.ip,
+            request_id=ctx.request_id,
+        )
+    except Exception as exc:
+        raise _translate_agent_error(exc) from exc
+    await db.commit()
+    return _journal_entry_out(entry, rev)
+
+
+@router.post("/api/journal/{entry_id}/review", response_model=JournalReviewResponseOut)
+async def generate_trade_journal_review(
+    entry_id: uuid.UUID,
+    user: VerifiedUser,
+    db: DbSession,
+    orch: OrchestratorDep,
+    limiter: Limiter,
+    body: ReviewJournalEntryRequest | None = None,
+) -> JournalReviewResponseOut:
+    await enforce_limit(limiter, rl.AI_AGENT_ANALYZE_USER, str(user.id))
+    svc = TradeJournalService(db)
+    try:
+        entry, rev, run = await svc.generate_review(
+            user,
+            entry_id,
+            orch,
+            agent_id=body.agent_id if body is not None else None,
+        )
+    except Exception as exc:
+        await db.commit()
+        raise _translate_agent_error(exc) from exc
+    await db.commit()
+    return JournalReviewResponseOut(
+        entry=_journal_entry_out(entry, rev),
+        review=_review_out(rev),
+        run=_run_out(run),
+    )
+
+
+@router.get("/api/ai/performance")
+async def get_ai_agent_performance(
+    user: CurrentUser,
+    db: DbSession,
+) -> dict[str, Any]:
+    svc = TradeJournalService(db)
+    report = await svc.compute_agent_performance(user)
+    await db.commit()
+    return {
+        "total_journaled_trades": report.total_journaled_trades,
+        "total_ai_attributed_trades": report.total_ai_attributed_trades,
+        "total_non_ai_trades": report.total_non_ai_trades,
+        "total_trading_net_pnl_usd": str(report.total_trading_net_pnl_usd),
+        "total_ai_spend_usd": str(report.total_ai_spend_usd),
+        "net_platform_pnl_after_ai_usd": str(report.net_platform_pnl_after_ai_usd),
+        "agents": [row.to_json() for row in report.agents],
+        "non_ai_baseline": report.non_ai_baseline.to_json(),
+    }
+
+
+@router.post("/api/ai/compare-strategies")
+async def compare_ai_strategies(
+    body: CompareStrategiesRequest,
+    user: VerifiedUser,
+    db: DbSession,
+    orch: OrchestratorDep,
+    limiter: Limiter,
+) -> dict[str, Any]:
+    await enforce_limit(limiter, rl.BACKTEST_USER, str(user.id))
+    if body.agent_ids:
+        await enforce_limit(limiter, rl.AI_AGENT_ANALYZE_USER, str(user.id))
+    svc = AIStrategyComparisonService(db)
+    try:
+        report = await svc.run_comparison(
+            user,
+            orch,
+            symbol=body.symbol,
+            timeframe=body.timeframe,
+            strategy_code=body.strategy_code,
+            strategy_params=body.strategy_params,
+            starting_capital=body.starting_capital,
+            assumed_spread_bps=body.assumed_spread_bps,
+            slippage_bps=body.slippage_bps,
+            take_profit_pct=body.take_profit_pct,
+            stop_loss_pct=body.stop_loss_pct,
+            min_ai_confidence=body.min_ai_confidence,
+            start=body.start,
+            end=body.end,
+            max_bars=body.max_bars,
+            agent_ids=body.agent_ids,
+            max_ai_evaluations=body.max_ai_evaluations,
+        )
+    except Exception as exc:
+        await db.commit()
+        raise _translate_agent_error(exc) from exc
+    await db.commit()
+    return {
+        "symbol": report.symbol,
+        "timeframe": report.timeframe,
+        "strategy_code": report.strategy_code,
+        "candles_evaluated": report.candles_evaluated,
+        "window_start": report.window_start.isoformat(),
+        "window_end": report.window_end.isoformat(),
+        "starting_capital_quote": str(report.starting_capital_quote),
+        "hypothetical": report.hypothetical,
+        "disclaimer": report.disclaimer,
+        "historical_llm_lookahead_disclosure": report.historical_llm_lookahead_disclosure,
+        "best_variant_by_net_after_costs": report.best_variant_by_net_after_costs,
+        "variants": [v.to_json() for v in report.variants],
+    }

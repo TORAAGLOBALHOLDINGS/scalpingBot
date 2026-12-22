@@ -159,7 +159,7 @@ class TradeReviewContext(StrictAIModel):
     entry_time: datetime
     exit_time: datetime
     entry_price: Decimal = Field(gt=0)
-    exit_price: Decimal = Field(gt=0)
+    exit_price: Decimal = Field(ge=0)
     quantity: Decimal = Field(gt=0)
     stop_loss: Decimal | None = None
     take_profit: Decimal | None = None

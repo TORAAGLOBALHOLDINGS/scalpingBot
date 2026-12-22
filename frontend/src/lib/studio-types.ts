@@ -2,6 +2,8 @@ export type StudioSectionId =
   | "overview"
   | "gold-trading"
   | "ai-agents"
+  | "trade-journal"
+  | "ai-comparison"
   | "strategy-lab"
   | "data-features"
   | "ml-studio"

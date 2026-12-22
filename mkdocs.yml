@@ -169,6 +169,7 @@ nav:
       - Grounded GenAI Studio: genai-studio-guide.md
       - AI Providers Vault & Budgets: ai-ml/ai-providers-and-settings.md
       - AI Agents & Approval Gateway: ai-ml/ai-agents-and-approval-gateway.md
+      - Trade Journal & AI Strategy Comparison: ai-ml/trade-journal-and-ai-comparison.md
       - Options AI/ML Research & Fallback: ai-ml/options-ml-and-genai.md
   - Reference:
       - REST & SSE API Reference: reference/api-reference.md

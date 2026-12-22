@@ -10,6 +10,7 @@ from scalper.db.models.ai_agents import (
     AITradeDecision,
     AITradeReview,
     AIUsageRecord,
+    TradeJournalEntry,
 )
 from scalper.db.models.bots import Bot, BotConfig, KillSwitch, Strategy
 from scalper.db.models.exchange import ApiCredential, ExchangeAccount, ExchangeBalanceSnapshot
@@ -82,6 +83,7 @@ __all__ = [
     "StudioRegisteredModel",
     "StudioStrategy",
     "Trade",
+    "TradeJournalEntry",
     "TradePerformance",
     "User",
     "UserSession",
