@@ -82,6 +82,7 @@ services:
     restart: unless-stopped
     volumes:
       - ml_artifacts:/app/artifacts
+      - mt5_bridge_tls:/tls:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -98,6 +99,7 @@ services:
     stop_grace_period: 20s
     volumes:
       - ml_artifacts:/app/artifacts:ro
+      - mt5_bridge_tls:/tls:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -165,7 +167,27 @@ services:
       api:
         condition: service_healthy
 
+  # Optional MetaTrader 5 Desktop UI (Wine + Xvfb + noVNC) & HTTPS/WSS Bridge Host (--profile mt5).
+  # Lets operators log into any MT5 broker via browser UI and link the session to Gold AI & bots.
+  mt5-bridge:
+    profiles: ["mt5"]
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: infra/mt5-bridge/Dockerfile
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      MT5_BRIDGE_TOKEN: ${MT5_BRIDGE_TOKEN:-}
+      MT5_VNC_PASSWORD: ${MT5_VNC_PASSWORD:-}
+      MT5_SCREEN_GEOMETRY: ${MT5_SCREEN_GEOMETRY:-1366x768x24}
+    volumes:
+      - mt5_bridge_data:/data
+      - mt5_bridge_tls:/tls
+
 volumes:
   pgdata:
   redisdata:
   ml_artifacts:
+  mt5_bridge_data:
+  mt5_bridge_tls:

@@ -24,13 +24,16 @@ import json
 import os
 import random
 import re
+import ssl
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
+from scalper.core.config import get_settings
 from scalper.domain.enums import ExchangeEnvironment
 from scalper.exchanges.base import (
     ExchangeAuthError,
@@ -183,6 +186,23 @@ def load_mt5_credentials(
     return Mt5Credentials(account_login=raw_key, bridge_token=token, bridge_url=None)
 
 
+def build_mt5_ssl_context(ca_cert_path: str | None = None) -> ssl.SSLContext | bool:
+    """Return an ``ssl.SSLContext`` trusting the internal ``mt5-bridge`` CA PEM when configured,
+    falling back to the system trust store (``True``) when absent."""
+    raw = (
+        ca_cert_path
+        or os.environ.get("SCALPER_MT5_BRIDGE_CA_CERT", "").strip()
+        or (get_settings().mt5_bridge_ca_cert or "").strip()
+    )
+    if raw:
+        p = Path(raw)
+        if p.is_file():
+            ctx = ssl.create_default_context()
+            ctx.load_verify_locations(cafile=str(p))
+            return ctx
+    return True
+
+
 def _resolve_bridge_base_url(
     environment: ExchangeEnvironment,
     credentials: Mt5Credentials | None,
@@ -196,7 +216,10 @@ def _resolve_bridge_base_url(
         )
     if credentials is not None and credentials.bridge_url:
         return credentials.bridge_url
-    env_url = os.environ.get("SCALPER_MT5_BRIDGE_URL", "").strip()
+    env_url = (
+        os.environ.get("SCALPER_MT5_BRIDGE_URL", "").strip()
+        or (get_settings().mt5_bridge_url or "").strip()
+    )
     if env_url:
         return validate_mt5_bridge_url(
             env_url,
@@ -228,6 +251,7 @@ class Mt5BridgeClient:
         *,
         base_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        ca_cert_path: str | None = None,
         rate_per_sec: float = 15.0,
         backoff_base: float = 0.25,
     ) -> None:
@@ -240,7 +264,8 @@ class Mt5BridgeClient:
             base_url=self.base_url,
             timeout=DEFAULT_TIMEOUT,
             transport=transport,
-            headers={"User-Agent": "scalper-mt5/0.8", "Accept": "application/json"},
+            verify=build_mt5_ssl_context(ca_cert_path),
+            headers={"User-Agent": "scalper-mt5/0.9", "Accept": "application/json"},
             follow_redirects=False,
         )
 

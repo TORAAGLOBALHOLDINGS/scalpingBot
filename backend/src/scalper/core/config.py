@@ -149,6 +149,12 @@ class Settings(BaseSettings):
     ai_agent_sweep_interval_s: float = Field(default=60.0, ge=15.0, le=3600.0)
     ai_agent_max_concurrency: int = Field(default=2, ge=1, le=10)
 
+    # Optional managed MetaTrader 5 Desktop UI (noVNC) & HTTPS/WSS Bridge container (--profile mt5)
+    mt5_bridge_url: str | None = None
+    mt5_bridge_token: SecretStr | None = None
+    mt5_bridge_ca_cert: str | None = None
+    mt5_bridge_novnc_url: str = "http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale"
+
     @model_validator(mode="after")
     def _enforce_safety(self) -> Settings:
         if self.postgres_host:

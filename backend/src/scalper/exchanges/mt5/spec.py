@@ -65,12 +65,14 @@ MT5 = ExchangeSpec(
         ),
     ),
     setup_instructions=(
-        "Run your Windows MetaTrader 5 terminal + HTTPS Bridge service on an isolated host "
-        "with TLS enabled and Expert Advisor trading permitted.",
+        "Managed Container Flow (--profile mt5): click 'Open MT5 Terminal UI (noVNC)' above, "
+        "log into your broker server inside MetaTrader 5, enable 'Algo Trading', and click "
+        "'Link Active MT5 Session'.",
+        "External Windows Host Flow: run your own TLS MT5 Bridge host and enter "
+        "'https://your-mt5-bridge-host|<mt5_account_login>' plus your Bridge Bearer token.",
         "Select 'Sandbox' for MT5 Demo accounts or 'Production' for live broker accounts.",
-        "Enter 'https://your-mt5-bridge-host|<mt5_account_login>' and your Bridge Bearer token.",
         "Scalper validates SSRF safety, confirms investor-only / withdrawal flags, and seals "
-        "credentials via KeyRing before saving.",
+        "credentials via KeyRing (AES-256-GCM) before saving.",
     ),
     normalize_credentials=normalize_mt5_credentials,
     account_adapter=_account_adapter,

@@ -111,3 +111,41 @@ class SupportedExchangeOut(BaseModel):
     setup_instructions: list[str]
     capabilities: dict[str, Any] | None = None
     security_notice: str = SECURITY_NOTICE
+
+
+class Mt5BridgeStatusResponse(BaseModel):
+    """Telemetry from the managed ``mt5-bridge`` container (zero secrets exposed)."""
+
+    configured: bool
+    reachable: bool = False
+    bridge_url: str | None = None
+    novnc_url: str | None = None
+    terminal_running: bool = False
+    ipc_connected: bool = False
+    novnc_ready: bool = False
+    logged_in: bool = False
+    account_login: str | None = None
+    broker_server: str | None = None
+    currency: str | None = None
+    balance: DecimalStr | None = None
+    free_margin: DecimalStr | None = None
+    leverage: int | None = None
+    trade_allowed: bool = False
+    trade_expert: bool = False
+    investor_mode: bool = False
+    is_demo: bool | None = None
+    recommended_environment: ExchangeEnvironment | None = None
+    error: str | None = None
+
+
+class LinkMt5BridgeRequest(BaseModel):
+    """1-click link request binding the active container MT5 login into the encrypted vault."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: Label = "mt5-gold-primary"
+    environment: ExchangeEnvironment | None = None
+    expected_account_login: Annotated[
+        str | None,
+        StringConstraints(strip_whitespace=True, min_length=4, max_length=32),
+    ] = None

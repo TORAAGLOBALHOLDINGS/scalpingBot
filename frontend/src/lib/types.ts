@@ -48,6 +48,29 @@ export interface ConnectExchangeResponse {
   security_notice: string;
 }
 
+export interface Mt5BridgeStatus {
+  configured: boolean;
+  reachable: boolean;
+  bridge_url: string | null;
+  novnc_url: string | null;
+  terminal_running: boolean;
+  ipc_connected: boolean;
+  novnc_ready: boolean;
+  logged_in: boolean;
+  account_login: string | null;
+  broker_server: string | null;
+  currency: string | null;
+  balance: string | null;
+  free_margin: string | null;
+  leverage: number | null;
+  trade_allowed: boolean;
+  trade_expert: boolean;
+  investor_mode: boolean;
+  is_demo: boolean | null;
+  recommended_environment: "sandbox" | "production" | null;
+  error: string | null;
+}
+
 export interface BalancesResponse {
   account_id: string;
   exchange: string;

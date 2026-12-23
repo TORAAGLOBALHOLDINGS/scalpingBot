@@ -33,6 +33,7 @@ import type {
   ExchangeAccount,
   MfaEnableResponse,
   MfaSetupResponse,
+  Mt5BridgeStatus,
   RiskProfile,
   SessionInfo,
   SupportedExchange,
@@ -64,6 +65,30 @@ const DEFAULT_EXCHANGES: SupportedExchange[] = [
       "Enable VIEW and TRADE permissions only. Keep TRANSFER disabled.",
     ],
   },
+  {
+    id: "mt5",
+    display_name: "MetaTrader 5 Bridge (Spot Gold XAU/USD)",
+    environments: ["sandbox", "production"],
+    default_symbol: "XAU/USD",
+    credential_fields: [
+      {
+        name: "api_key",
+        label: "Bridge URL & MT5 Login (https://bridge-host|login)",
+        help: "https://mt5-bridge:8443|50192834",
+        multiline: false,
+      },
+      {
+        name: "api_secret",
+        label: "MT5 Bridge Bearer API Token",
+        help: "High-entropy Bearer token (write-only)",
+        multiline: false,
+      },
+    ],
+    setup_instructions: [
+      "Managed Container Flow (--profile mt5): open the browser MT5 Terminal UI (noVNC), log into your broker, enable Algo Trading, and click Link Active MT5 Session.",
+      "External Host Flow: enter 'https://your-mt5-bridge-host|<mt5_account_login>' and your Bridge Bearer token.",
+    ],
+  },
 ];
 
 export default function SettingsPage() {
@@ -80,6 +105,10 @@ export default function SettingsPage() {
   const [apiKey, setApiKey] = useState("");
   const [apiSecret, setApiSecret] = useState("");
   const [pendingDisconnect, setPendingDisconnect] = useState<ExchangeAccount | null>(null);
+  const [mt5BridgeStatus, setMt5BridgeStatus] = useState<Mt5BridgeStatus | null>(null);
+  const [mt5StatusBusy, setMt5StatusBusy] = useState(false);
+  const [mt5LinkLabel, setMt5LinkLabel] = useState("mt5-gold-primary");
+  const [mt5LinkEnv, setMt5LinkEnv] = useState<"sandbox" | "production">("sandbox");
 
   // Account-wide risk profile
   const [riskProfile, setRiskProfile] = useState<RiskProfile | null>(null);
@@ -163,6 +192,61 @@ export default function SettingsPage() {
   useEffect(() => {
     void loadSettingsData();
   }, [loadSettingsData]);
+
+  const loadMt5BridgeStatus = useCallback(async (showErrors = false) => {
+    setMt5StatusBusy(true);
+    try {
+      const st = await apiFetch<Mt5BridgeStatus>("/api/exchanges/mt5-bridge/status");
+      setMt5BridgeStatus(st);
+      if (st.recommended_environment) {
+        setMt5LinkEnv(st.recommended_environment);
+      }
+    } catch (err) {
+      if (showErrors) {
+        setError(
+          err instanceof ApiClientError ? err.message : "Failed to inspect MT5 Bridge container."
+        );
+      }
+    } finally {
+      setMt5StatusBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (exchangeId === "mt5") {
+      void loadMt5BridgeStatus(false);
+    }
+  }, [exchangeId, loadMt5BridgeStatus]);
+
+  const handleLinkManagedMt5 = async () => {
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      const res = await apiFetch<ConnectExchangeResponse>("/api/exchanges/mt5-bridge/link", {
+        method: "POST",
+        body: JSON.stringify({
+          label: mt5LinkLabel.trim() || "mt5-gold-primary",
+          environment: mt5LinkEnv,
+          expected_account_login: mt5BridgeStatus?.account_login ?? undefined,
+        }),
+      });
+      const warnSuffix = res.warnings.length > 0 ? ` (${res.warnings.join("; ")})` : "";
+      setNotice(
+        `Linked MT5 Terminal session "${res.account.label}" (Account …${res.account.key_hint ?? "encrypted"}) for Spot Gold & AI Trading${warnSuffix}.`
+      );
+      await loadSettingsData();
+      await loadMt5BridgeStatus(false);
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError
+          ? err.message
+          : "Failed to link active MT5 Bridge container session."
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const activeExchangeSpec =
     supportedExchanges.find((ex) => ex.id === exchangeId) ?? DEFAULT_EXCHANGES[0];
@@ -614,9 +698,171 @@ export default function SettingsPage() {
             <KeyRound className="h-4 w-4 text-sky-400" />
             {activeExchangeSpec.display_name} API Connection (Non-Custodial)
           </CardTitle>
-          <Badge variant="emerald">AES-256-GCM Envelope Encrypted</Badge>
+          <div className="flex flex-wrap items-center gap-2">
+            {exchangeId !== "mt5" && supportedExchanges.some((ex) => ex.id === "mt5") && (
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setExchangeId("mt5");
+                  setEnv("sandbox");
+                  setLabel("mt5-gold-primary");
+                }}
+              >
+                <Laptop className="h-3.5 w-3.5 text-amber-300" />
+                MT5 Terminal UI &amp; Gold Bridge
+              </Button>
+            )}
+            <Badge variant="emerald">AES-256-GCM Envelope Encrypted</Badge>
+          </div>
         </CardHeader>
         <CardContent className="space-y-5 text-xs">
+          {activeExchangeSpec.id === "mt5" && (
+            <div
+              data-testid="mt5-bridge-launchpad"
+              className="space-y-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-4"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 font-semibold text-amber-200">
+                    <Laptop className="h-4 w-4 text-amber-300" />
+                    Managed MT5 Desktop UI (noVNC) &amp; Container Bridge Host
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-300">
+                    Sign into any MetaTrader 5 broker directly inside the browser-streamed MT5
+                    terminal, enable <strong>Algo Trading</strong>, and link the live session in
+                    one click for Spot Gold (<code>XAU/USD</code>) bots and the Gold AI Agent.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {mt5BridgeStatus?.novnc_url && (
+                    <a
+                      href={mt5BridgeStatus.novnc_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 transition hover:bg-amber-500/30"
+                    >
+                      Open MT5 Terminal UI (noVNC)
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </a>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={mt5StatusBusy}
+                    onClick={() => void loadMt5BridgeStatus(true)}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    {mt5StatusBusy ? "Probing…" : "Refresh Terminal Status"}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant={mt5BridgeStatus?.reachable ? "emerald" : "amber"}>
+                  Bridge:{" "}
+                  {mt5BridgeStatus?.reachable
+                    ? "Reachable"
+                    : mt5BridgeStatus?.configured
+                      ? "Offline (--profile mt5)"
+                      : "Unconfigured"}
+                </Badge>
+                <Badge variant={mt5BridgeStatus?.ipc_connected ? "emerald" : "neutral"}>
+                  Wine IPC: {mt5BridgeStatus?.ipc_connected ? "Connected" : "Waiting"}
+                </Badge>
+                <Badge variant={mt5BridgeStatus?.logged_in ? "sky" : "neutral"}>
+                  {mt5BridgeStatus?.logged_in
+                    ? `Account ${mt5BridgeStatus.account_login} @ ${mt5BridgeStatus.broker_server ?? "MT5"}`
+                    : "No Broker Logged In"}
+                </Badge>
+                {mt5BridgeStatus?.logged_in && (
+                  <Badge
+                    variant={
+                      mt5BridgeStatus.trade_allowed &&
+                      mt5BridgeStatus.trade_expert &&
+                      !mt5BridgeStatus.investor_mode
+                        ? "emerald"
+                        : "rose"
+                    }
+                  >
+                    {mt5BridgeStatus.investor_mode
+                      ? "Investor Read-Only"
+                      : mt5BridgeStatus.trade_allowed && mt5BridgeStatus.trade_expert
+                        ? "Algo Trading Enabled"
+                        : "Enable Algo Trading in MT5 Toolbar"}
+                  </Badge>
+                )}
+              </div>
+
+              {mt5BridgeStatus?.logged_in && (
+                <div className="grid gap-3 rounded-lg border border-border bg-surface/80 p-3 sm:grid-cols-4">
+                  <div>
+                    <div className="text-[11px] text-slate-400">Detected Balance / Margin</div>
+                    <div className="font-mono font-semibold text-white">
+                      {mt5BridgeStatus.balance ?? "0.00"} {mt5BridgeStatus.currency ?? "USD"}{" "}
+                      <span className="text-[11px] font-normal text-slate-400">
+                        (Free: {mt5BridgeStatus.free_margin ?? "0.00"} · 1:
+                        {mt5BridgeStatus.leverage ?? 1})
+                      </span>
+                    </div>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="mt5-link-label"
+                      className="block text-[11px] font-medium text-slate-300"
+                    >
+                      Vault Account Label
+                    </label>
+                    <Input
+                      id="mt5-link-label"
+                      value={mt5LinkLabel}
+                      onChange={(e) => setMt5LinkLabel(e.target.value)}
+                      placeholder="mt5-gold-primary"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="mt5-link-env"
+                      className="block text-[11px] font-medium text-slate-300"
+                    >
+                      Account Mode
+                    </label>
+                    <Select
+                      id="mt5-link-env"
+                      value={mt5LinkEnv}
+                      onChange={(e) =>
+                        setMt5LinkEnv(e.target.value as "sandbox" | "production")
+                      }
+                    >
+                      <option value="sandbox">Sandbox (MT5 Demo Server)</option>
+                      <option value="production">Production (Live Broker Server)</option>
+                    </Select>
+                  </div>
+                  <div className="flex items-end">
+                    <Button
+                      type="button"
+                      disabled={
+                        busy ||
+                        !mt5BridgeStatus.trade_allowed ||
+                        !mt5BridgeStatus.trade_expert ||
+                        mt5BridgeStatus.investor_mode
+                      }
+                      onClick={() => void handleLinkManagedMt5()}
+                      className="w-full"
+                    >
+                      Link Active MT5 Session
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {mt5BridgeStatus?.error && (
+                <p className="text-[11px] text-amber-200/90">{mt5BridgeStatus.error}</p>
+              )}
+            </div>
+          )}
           <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-3.5 leading-relaxed text-amber-100">
             <div className="mb-1 flex items-center gap-1.5 font-semibold text-amber-200">
               <ShieldCheck className="h-4 w-4 text-amber-400" />
@@ -704,7 +950,11 @@ export default function SettingsPage() {
                   autoComplete="off"
                   value={apiKey}
                   onChange={(e) => setApiKey(e.target.value)}
-                  placeholder="organizations/.../apiKeys/..."
+                  placeholder={
+                    activeExchangeSpec.id === "mt5"
+                      ? "https://mt5-bridge:8443|50192834"
+                      : "organizations/.../apiKeys/..."
+                  }
                   className="font-mono text-xs"
                 />
               </div>
@@ -717,10 +967,14 @@ export default function SettingsPage() {
               <textarea
                 id="cb-secret"
                 required
-                rows={4}
+                rows={activeExchangeSpec.id === "mt5" ? 2 : 4}
                 value={apiSecret}
                 onChange={(e) => setApiSecret(e.target.value)}
-                placeholder="-----BEGIN EC PRIVATE KEY-----&#10;...&#10;-----END EC PRIVATE KEY-----"
+                placeholder={
+                  activeExchangeSpec.id === "mt5"
+                    ? "Enter your MT5 Bridge Bearer API Token (sealed at rest with AES-256-GCM)"
+                    : "-----BEGIN EC PRIVATE KEY-----\n...\n-----END EC PRIVATE KEY-----"
+                }
                 className="w-full rounded-lg border border-border bg-elevated p-3 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
               />
             </div>
