@@ -32,7 +32,7 @@ All LLM integrations implement `AIProvider` in `backend/src/scalper/ai_providers
   2. Assemble numerical indicators and market structure programmatically in `MarketContextBuilder` (never ask an LLM to invent indicator values or executable market prices).
   3. Route any actionable proposal through `AgentTradeRiskValidator` (Spot/Gold) or `OptionsRiskEngine` (Options) and persist into `ai_trade_decisions` for `TradeApprovalGateway` confirmation.
 - **New Brokerage / Exchange Venue**:
-  - Spot / FX / Commodity venues implement `ExchangeSpec` under `backend/src/scalper/exchanges/` (see `exchanges/mt5/` for SSRF-hardened HTTPS bridge patterns) and register in `exchanges/registry.py`.
+  - Spot / FX / Commodity venues implement `ExchangeSpec` under `backend/src/scalper/exchanges/` (see `exchanges/mt5/` for SSRF-hardened HTTPS bridge patterns, `SCALPER_MT5_BRIDGE_CA_CERT` custom SAN-TLS verification, and `exchanges/mt5/bridge_server.py` + `infra/mt5-bridge/` for the managed `noVNC` Wine IPC bridge container) and register in `exchanges/registry.py`.
   - Options brokerages implement `OptionsBrokerAdapter` under `backend/src/scalper/options/brokers/` (see `tastytrade/`).
 
 ---

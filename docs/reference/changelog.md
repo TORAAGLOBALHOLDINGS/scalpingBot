@@ -1,6 +1,27 @@
-# Release Changelog (`v0.1.0` – `v0.8.0`)
+# Release Changelog (`v0.1.0` – `v0.9.0`)
 
 All notable architectural milestones, risk-engine enhancements, brokerage integrations, and MLOps upgrades across the Scalper platform.
+
+---
+
+## `v0.9.0` — Managed MT5 Desktop UI (`noVNC`) + TLS Bridge Host, Passive Maker Re-Pegging & Options OMS Resilience *(2026-12-22)*
+- **Managed MetaTrader 5 Desktop UI (`noVNC`) & TLS Bridge Container (`--profile mt5`, `scalper.exchanges.mt5.bridge_server`)**:
+  - Added optional 12th container `mt5-bridge` (`infra/mt5-bridge/Dockerfile`, `entrypoint.sh`, `wine_mt5_worker.py`) pairing browser-accessible MetaTrader 5 Desktop UI (`Xvfb` + `Fluxbox` + `Wine` + `x11vnc` + `noVNC` bound strictly to `127.0.0.1:6080`) with an auto-generated SAN TLS (`:8443`) FastAPI bridge host sharing a read-only `mt5_bridge_tls` CA volume with `api`, `engine`, and `worker`.
+  - Added custom CA trust (`build_mt5_ssl_context`, `SCALPER_MT5_BRIDGE_CA_CERT`) across `Mt5BridgeClient` and `Mt5BridgePollingFeed`, plus `GET /api/exchanges/mt5-bridge/status`, `POST /api/exchanges/mt5-bridge/link` (1-click `KeyRing` AES-256-GCM credential sealing without exposing tokens to the browser), and the **MT5 Terminal UI & Gold Bridge** launchpad on `/dashboard/settings`.
+- **Scalping Passive `post_only` Maker BUY Re-Pegging & Redis Connection Pool Hardening**:
+  - Added `BaseBotRunner.resolve_post_only_maker_buy_price` across `PaperBotRunner` and `LiveBotRunner`, clamping passive `post_only` maker BUY limits to `min(planned_limit_px, fresh_bid, fresh_ask - price_increment)` against the latest L2 order book and vetoing entries (`post_only_repeg_below_stop`) if flash drops push the passive quote at or below `stop_price`.
+  - Hardened `get_redis()` (`scalper.core.redis`) with `socket_timeout=10.0`, `max_connections=64`, `retry_on_timeout=True`, and bounded `Retry(ExponentialBackoff(cap=0.5, base=0.05), 2)`.
+- **Options OMS Savepoint Isolation, Orphaned `PENDING_SUBMIT` Auto-Recovery & RTH Exit Gating**:
+  - Handled `TimeoutError` cleanly on `dry_run_order` across sandbox and live paths and isolated staged `PENDING_SUBMIT` order persistence inside a nested SQLAlchemy savepoint (`db.begin_nested()`) so preflight failures never leave stranded rows or expire outer ORM state.
+  - Added self-healing orphaned `PENDING_SUBMIT` cleanup (`paper_orphaned_pending_canceled`) in `OptionsPaperBroker.reconcile_resting`, gated automated `SELL_TO_CLOSE` submissions strictly on `session_state == "open"` with active working-close deduplication, added next-open prior-session liquidation when `allow_overnight == False`, and introduced `PAPER_SOAK_PROFILE_TUNING` (`max_paper_trades_per_day=4`, `max_open_positions=2`, `max_quote_age_seconds=12`).
+
+---
+
+## `v0.8.1` — Dashboard Navigation, 4-Stage Options Sub-Nav & 3-Vault Hub UX Overhaul *(2026-12-22)*
+- **Streamlined 5-Domain Sidebar, Breadcrumbs & Mobile Bottom Dock (`DashboardShell`)**:
+  - Reorganized navigation around **Scalping & Gold**, **Options Trading** (single top-level entry with dedicated in-domain sub-navigation), **AI & Research Studio**, **Markets**, and **System**, adding contextual breadcrumbs, plain-English tooltips for financial acronyms (`DTE`, `0DTE`, `RVOL`, `VWAP`, `PSI`, `Greeks`, `MFE/MAE`), and a mobile bottom tab bar.
+- **4-Stage Options Workflow Bar, 5-Group Studio Switcher & 3-Vault Settings Cross-Switcher**:
+  - Grouped all 17 `/dashboard/options/*` pages into **Monitor** · **Analyze & Scan** · **Trade & Risk** · **Research & Review** (`OptionsSubNav`), grouped AI Trading Studio tabs into **Command** · **Data & Lab** · **Models** · **Deploy & Monitor** · **Copilot & Journal**, and linked the three isolated `KeyRing` vaults (**Spot & Gold Keys**, **Options Brokers**, **AI Providers**) via a unified `VaultSwitcher` bar.
 
 ---
 

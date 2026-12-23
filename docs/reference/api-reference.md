@@ -38,9 +38,11 @@ The Scalper FastAPI control plane (`scalper-api :8000`) exposes strictly typed R
 
 | Method & Path | Description |
 |---|---|
-| `GET /api/instruments` | Lists registered `Instrument` specs (tick/lot/notional/hours/live approval) across Coinbase & Alpaca |
+| `GET /api/instruments` | Lists registered `Instrument` specs (tick/lot/notional/hours/live approval) across Coinbase, Alpaca & MetaTrader 5 (`XAU/USD`) |
 | `GET /api/performance/by-instrument` | Cross-asset trade count, win rate, gross P&L, fees paid, and net P&L table |
-| `GET /api/exchanges`, `POST /api/exchanges/connect` | Connects non-custodial Coinbase CDP or Alpaca API keys (hard-rejects `can_transfer == true`) |
+| `GET /api/exchanges`, `POST /api/exchanges/connect` | Connects non-custodial Coinbase CDP, Alpaca, or custom MT5 HTTPS Bridge keys (hard-rejects `can_transfer == true`) |
+| `GET /api/exchanges/mt5-bridge/status` | Probes the managed `mt5-bridge` container (`--profile mt5`) for reachability, logged-in MT5 account metadata, and `noVNC` URL without exposing tokens (`v0.9.0`) |
+| `POST /api/exchanges/mt5-bridge/link` | 1-click seals `<bridge_url>|<account_login>` and the managed Bridge Bearer token into `KeyRing` (`AES-256-GCM`) and links or updates the user's `mt5` `ExchangeAccount` (`v0.9.0`) |
 | `POST /api/exchanges/{id}/validate`, `GET /{id}/balances`, `DELETE /{id}` | Re-verifies permissions, queries live venue balances & fee tier, or crypto-shreds credentials |
 | `GET /api/bots`, `POST /api/bots`, `PATCH /api/bots/{id}` | Creates/updates scalping bots (each edit appends an immutable `BotConfig` revision `vN`) |
 | `POST /api/bots/{id}/start`, `POST /api/bots/{id}/stop` | Starts or gracefully stops a bot under `BotSupervisor` |

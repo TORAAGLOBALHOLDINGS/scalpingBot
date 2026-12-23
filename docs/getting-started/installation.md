@@ -55,7 +55,7 @@ Edit `.env` and replace placeholder passwords with strong random alphanumeric st
     docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
     ```
 
-During startup, the one-shot `migrate` service automatically runs `alembic upgrade head` (migrations `0001` through `0018`) before `api`, `engine`, `worker`, and `options-engine` launch.
+During startup, the one-shot `migrate` service automatically runs `alembic upgrade head` (migrations `0001` through `0021`) before `api`, `engine`, `worker`, and `options-engine` launch.
 
 ### Step 3: Verify Service Health & Local Endpoints
 
@@ -74,13 +74,25 @@ curl -fsS http://localhost:8000/api/options/health
 | **Swagger / OpenAPI** | `scalper-api-1` | `http://localhost:8000/api/docs` | Interactive REST schema explorer (disabled in `production`) |
 | **Mailpit Web UI** | `scalper-mailpit-1` | `http://localhost:8025` | Local email inbox (verification links, MFA notices, `16:05 ET` Options RTH Digests) |
 | **Grafana** | `scalper-grafana-1` | `http://localhost:3001` | 3 pre-provisioned dashboards (Scalping, Studio MLOps, 12-panel Options) |
-| **Prometheus** | `scalper-prometheus-1` | `http://localhost:9090` | Metrics explorer & 21 automated safety/drift alert rules |
+| **Prometheus** | `scalper-prometheus-1` | `http://localhost:9090` | Metrics explorer & 22 automated safety/drift/AI alert rules |
 | **Alertmanager** | `scalper-alertmanager-1` | `http://localhost:9093` | Alert routing and silence management |
 | **TimescaleDB (PG 16)** | `scalper-postgres-1` | `127.0.0.1:5434` (`-> 5432`) | Relational ledger & compressed OHLCV/option-quote hypertables |
 | **Redis 7.4** | `scalper-redis-1` | `127.0.0.1:6379` | Streaming market cache, rate limiters, worker job queue |
-| **Scalping Engine** | `scalper-engine-1` | internal `:9101/metrics` | Crypto/Equities market feeds, 4 scalping strategies, 18-check `RiskEngine` |
-| **Maintenance Worker** | `scalper-worker-1` | internal `:9102/metrics` | Studio async training/HPO, 15m PSI drift sweeps, gap repair, retention |
+| **Scalping Engine** | `scalper-engine-1` | internal `:9101/metrics` | Crypto/Equities/MT5 market feeds, 5 scalping strategies, 18-check `RiskEngine` |
+| **Maintenance Worker** | `scalper-worker-1` | internal `:9102/metrics` | Studio async training/HPO, AI agent sweeps, 15m PSI drift sweeps, gap repair, retention |
 | **Options Engine** | `scalper-options-engine-1` | internal `:9103/metrics` | DXLink & Account Streamers, 4 options strategies, 13-check `OptionsRiskEngine`, `16:05 ET` Digest |
+| **MT5 Desktop & Bridge** *(opt-in)* | `scalper-mt5-bridge-1` | `http://127.0.0.1:6080` (`noVNC`) | Optional `--profile mt5` browser MT5 terminal + `:8443` SAN-TLS Gold Bridge |
+
+### Step 4 (Optional): Launch the Managed MetaTrader 5 Desktop UI & Gold Bridge (`--profile mt5`)
+
+To trade or stream live `24/5` Spot Gold (`XAU/USD`) from your own MetaTrader 5 broker without installing Windows software separately:
+
+1. Set `MT5_BRIDGE_TOKEN` (`>= 16` random chars) and `MT5_VNC_PASSWORD` (`>= 8` chars) in `.env`.
+2. Start the stack with `--profile mt5`:
+   ```bash
+   docker compose --profile mt5 -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+   ```
+3. Open `http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale`, log into your broker account inside the MetaTrader 5 Desktop UI, then navigate to **System -> Settings (`/dashboard/settings`)** and click **Link Bridge to Encrypted Vault** to seal the connection into `KeyRing` (`AES-256-GCM`).
 
 ---
 
