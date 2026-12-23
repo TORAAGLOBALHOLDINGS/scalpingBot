@@ -94,6 +94,18 @@ def evaluate_option_exit(
         )
 
     if not allow_overnight:
+        tz = ZoneInfo(timezone)
+        loc = now.astimezone(tz)
+        opened_loc = pos.opened_at.astimezone(tz)
+        if opened_loc.date() < loc.date():
+            return OptionsExitSignal(
+                pos.occ_symbol,
+                OptionsExitReason.EOD_LIQUIDATION,
+                pos.quantity,
+                current_bid,
+                ret_pct,
+                "prior-session position liquidated on market open (allow_overnight=False)",
+            )
         ny_loc = now.astimezone(NY_TZ)
         early, early_reason = is_us_options_early_close(ny_loc.date())
         if early and (ny_loc.hour * 60 + ny_loc.minute) >= EARLY_CLOSE_FORCE_EXIT_MINUTES:
@@ -105,7 +117,6 @@ def evaluate_option_exit(
                 ret_pct,
                 f"early-close EOD liquidation cutoff (12:45 ET, {early_reason})",
             )
-        loc = now.astimezone(ZoneInfo(timezone))
         eh, em = (int(x) for x in force_exit_time.split(":", 1))
         if loc.weekday() < 5 and (loc.hour * 60 + loc.minute) >= (eh * 60 + em):
             return OptionsExitSignal(

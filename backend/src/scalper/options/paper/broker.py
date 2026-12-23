@@ -38,6 +38,7 @@ from scalper.options.risk.engine import OptionsRiskLimits
 CENT = Decimal("0.01")
 BPS = Decimal(10000)
 HUNDRED = Decimal(100)
+ORPHANED_PENDING_MAX_AGE_SECONDS = 30.0
 
 
 def _q_cent(val: Decimal) -> Decimal:
@@ -706,7 +707,8 @@ class OptionsPaperBroker:
         *,
         now: datetime | None = None,
     ) -> int:
-        """Re-evaluate resting ``ACCEPTED``/``PARTIALLY_FILLED`` paper orders and expire lapsed."""
+        """Re-evaluate resting ``ACCEPTED``/``PARTIALLY_FILLED`` paper orders, cancel orphaned
+        ``PENDING_SUBMIT`` paper rows, and expire lapsed orders."""
         ts = now or datetime.now(UTC)
         limits = OptionsRiskLimits.from_profile_model(profile)
         acct = await self.get_or_create_account(db, user_id, profile, now=ts)
@@ -720,7 +722,11 @@ class OptionsPaperBroker:
                         OptionsOrder.user_id == user_id,
                         OptionsOrder.trading_mode == OptionsTradingMode.PAPER,
                         OptionsOrder.status.in_(
-                            [OptionsOrderStatus.ACCEPTED, OptionsOrderStatus.PARTIALLY_FILLED]
+                            [
+                                OptionsOrderStatus.PENDING_SUBMIT,
+                                OptionsOrderStatus.ACCEPTED,
+                                OptionsOrderStatus.PARTIALLY_FILLED,
+                            ]
                         ),
                     )
                 )
@@ -728,6 +734,31 @@ class OptionsPaperBroker:
         )
         progressed = 0
         for o in working:
+            if o.status is OptionsOrderStatus.PENDING_SUBMIT:
+                ref_ts = o.submitted_at or o.created_at
+                if ref_ts.tzinfo is None:
+                    ref_ts = ref_ts.replace(tzinfo=UTC)
+                age_s = (ts - ref_ts).total_seconds()
+                lapsed_session = o.expiration_date < local_date or (
+                    o.time_in_force is OptionsTimeInForce.DAY
+                    and ref_ts.astimezone(ZoneInfo(limits.timezone)).date() < local_date
+                )
+                if lapsed_session or (
+                    o.broker_order_id is None and age_s >= ORPHANED_PENDING_MAX_AGE_SECONDS
+                ):
+                    _record_event(
+                        db,
+                        o,
+                        OptionsOrderStatus.CANCELED,
+                        event_type="paper_orphaned_pending_canceled",
+                        message=(
+                            f"Canceled orphaned PENDING_SUBMIT paper order "
+                            f"(age={age_s:.1f}s, lapsed_session={lapsed_session})"
+                        ),
+                    )
+                    o.completed_at = ts
+                    progressed += 1
+                continue
             if o.expiration_date < local_date:
                 _record_event(
                     db,
@@ -761,6 +792,8 @@ class OptionsPaperBroker:
                 await self.execute_or_rest_order(db, acct, o, q, limits, now=ts)
                 if o.filled_quantity != prev_filled or o.status != prev_status:
                     progressed += 1
+        if progressed > 0:
+            await db.flush()
         return progressed
 
     async def expire_positions(

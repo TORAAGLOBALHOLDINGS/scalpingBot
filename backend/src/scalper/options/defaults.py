@@ -49,3 +49,11 @@ DEFAULT_RISK_PROFILE: dict[str, object] = {
     "max_spread_pct": Decimal("10"),
     "max_quote_age_seconds": 5,
 }
+
+# Recommended multi-strategy paper-soak profile overrides ($2,000 paper baseline, 7-symbol DXLink
+# rotation). Preserves live `max_trades_per_day = 1` while unblocking paper-soak sample velocity.
+PAPER_SOAK_PROFILE_TUNING: dict[str, object] = {
+    "max_paper_trades_per_day": 4,
+    "max_open_positions": 2,
+    "max_quote_age_seconds": 12,
+}
