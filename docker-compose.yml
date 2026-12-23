@@ -172,7 +172,6 @@ services:
   # Lets operators log into any MT5 broker via browser UI and link the session to Gold AI & bots.
   mt5-bridge:
     profiles: ["mt5"]
-    platform: linux/amd64
     init: true
     shm_size: "256m"
     build:

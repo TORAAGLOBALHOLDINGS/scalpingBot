@@ -14,8 +14,11 @@ fi
 export DISPLAY=":99"
 export WINEPREFIX="/data/wine"
 export WINEARCH="win64"
-export WINEDEBUG="${MT5_WINEDEBUG:-err+seh,err+module}"
-export WINEDLLOVERRIDES="mscoree,mshtml="
+export WINEDEBUG="${MT5_WINEDEBUG:--all}"
+export WINEDLLOVERRIDES="${MT5_WINEDLLOVERRIDES:-mscoree,mshtml=}"
+if [[ -n "${MT5_HODLL:-}" ]]; then
+  export HODLL="${MT5_HODLL}"
+fi
 export MT5_BOOTSTRAP_STATUS_FILE="/data/bridge/bootstrap_status.json"
 mkdir -p /data/wine /data/bridge /tls /tmp/.X11-unix 2>/dev/null || true
 
@@ -68,7 +71,7 @@ x11vnc -display :99 -rfbauth "${VNC_PASS_FILE}" -localhost -rfbport 5900 -foreve
 websockify --web=/usr/share/novnc 0.0.0.0:6080 127.0.0.1:5900 >/dev/null 2>&1 &
 export MT5_NOVNC_READY="1"
 
-# 3. Bootstrap Windows Python 3.11 (NuGet unpack) + MetaTrader5 IPC & MT5 Terminal inside /data/wine
+# 3. Bootstrap Windows Python 3.11 + MetaTrader5 IPC & MT5 Terminal inside /data/wine
 WIN_PY_DIR="${WINEPREFIX}/drive_c/Python311"
 MT5_EXE="${WINEPREFIX}/drive_c/Program Files/MetaTrader 5/terminal64.exe"
 export MT5_TERMINAL_PATH="C:\\Program Files\\MetaTrader 5\\terminal64.exe"
@@ -77,25 +80,40 @@ show_desktop_banner() {
   local msg="$1"
   pkill -f "xmessage" >/dev/null 2>&1 || true
   xmessage -display :99 -center -title "Scalper Managed MT5 Desktop" \
-    -bg "#1e293b" -fg "#f8fafc" -buttons "Dismiss:0" -timeout 120 "${msg}" >/dev/null 2>&1 &
+    -bg "#1e293b" -fg "#f8fafc" -buttons "Dismiss:0" -timeout 90 "${msg}" >/dev/null 2>&1 &
 }
 
 bootstrap_wine_stack() {
   set +e
-  local rosetta_blocked="0"
-  chmod -R u+rwX "${WINEPREFIX}" 2>/dev/null || true
-  if grep -qi "VirtualApple" /proc/cpuinfo 2>/dev/null && [[ -e /proc/1 ]]; then
-    echo "[mt5-bridge] NOTE: If running under Linux Rosetta 2 binfmt on Apple Silicon, switch x86_64 binfmt to QEMU via:"
-    echo "[mt5-bridge]   podman machine ssh 'echo -1 | sudo tee /proc/sys/fs/binfmt_misc/rosetta && sudo /usr/lib/systemd/systemd-binfmt /etc/binfmt.d/qemu-x86_64-static.conf'"
-  fi
+  local host_arch
+  host_arch="$(dpkg --print-architecture)"
+  local expected_flavor="${host_arch}-hangover10.18"
+  local flavor_file="${WINEPREFIX}/.scalper_wine_flavor"
 
-  write_bootstrap_status "wine_init" "Initializing 64-bit Wine prefix (/data/wine)..." "false"
-  show_desktop_banner "Scalper MT5 Desktop is initializing Wine, Windows Python 3.11, and MetaTrader 5. This window will close automatically once MetaTrader 5 launches (first boot takes ~1-3 minutes)."
-  wineboot --init || true
+  # Never mix an arm64 Hangover WoW64 prefix with an older amd64 Wine prefix
+  if [[ -d "${WINEPREFIX}/drive_c" ]]; then
+    local current_flavor=""
+    if [[ -f "${flavor_file}" ]]; then
+      current_flavor="$(cat "${flavor_file}" 2>/dev/null || true)"
+    fi
+    if [[ "${current_flavor}" != "${expected_flavor}" ]]; then
+      echo "[mt5-bridge] Resetting incompatible Wine prefix (was '${current_flavor:-legacy}', need '${expected_flavor}')..."
+      chmod -R u+rwX "${WINEPREFIX}" 2>/dev/null || true
+      rm -rf "${WINEPREFIX:?}/"* "${WINEPREFIX}"/.[!.]* 2>/dev/null || true
+    fi
+  fi
+  mkdir -p "${WINEPREFIX}"
+  chmod -R u+rwX "${WINEPREFIX}" 2>/dev/null || true
+
+  write_bootstrap_status "wine_init" "Initializing 64-bit Wine prefix (${expected_flavor})..." "false"
+  show_desktop_banner "Scalper MT5 Desktop (${expected_flavor}) is initializing Windows Python 3.11 and MetaTrader 5. This dialog closes automatically once MetaTrader 5 opens."
+  timeout -k 3 25 wineboot --init || true
+  pkill -f "Wow64Install" >/dev/null 2>&1 || true
+  printf '%s' "${expected_flavor}" > "${flavor_file}"
 
   if [[ ! -f "${WIN_PY_DIR}/python.exe" || ! -f "${WIN_PY_DIR}/python311.dll" ]] && [[ -f "/opt/installers/python-3.11.9-win64.nupkg" ]]; then
     echo "[mt5-bridge] Unpacking Windows Python 3.11.9 into ${WIN_PY_DIR}..."
-    write_bootstrap_status "python_install" "Unpacking Windows Python 3.11 and installing MetaTrader5 IPC package..." "false"
+    write_bootstrap_status "python_install" "Unpacking Windows Python 3.11 and pre-cached MetaTrader5 wheels..." "false"
     chmod -R u+rwX "${WIN_PY_DIR}" 2>/dev/null || true
     local py_stage="/data/bridge/.py_nuget_stage"
     rm -rf "${py_stage}" "${WIN_PY_DIR}"
@@ -108,16 +126,17 @@ bootstrap_wine_stack() {
   fi
 
   if [[ -f "${WIN_PY_DIR}/python.exe" && ! -d "${WIN_PY_DIR}/Lib/site-packages/MetaTrader5" ]]; then
-    echo "[mt5-bridge] Bootstrapping pip + numpy<2 + MetaTrader5 wheel under Wine..."
-    if [[ ! -d "${WIN_PY_DIR}/Lib/site-packages/pip" ]]; then
-      script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\installers\\\\get-pip.py\" --no-warn-script-location" /dev/null || true
-    fi
-    script -qfc "wine \"${WIN_PY_DIR}/python.exe\" -m pip install --no-cache-dir --prefer-binary --no-warn-script-location \"numpy<2\" MetaTrader5" /dev/null || true
+    echo "[mt5-bridge] Unpacking pre-cached numpy<2 + MetaTrader5 wheels into ${WIN_PY_DIR}/Lib/site-packages..."
+    for whl in /opt/installers/win_wheels/*.whl; do
+      if [[ -f "${whl}" ]]; then
+        unzip -qo "${whl}" -d "${WIN_PY_DIR}/Lib/site-packages"
+      fi
+    done
     chmod -R u+rwX "${WIN_PY_DIR}" 2>/dev/null || true
   fi
 
   if [[ ! -f "${MT5_EXE}" ]]; then
-    write_bootstrap_status "mt5_install" "Downloading and running official MetaTrader 5 installer (mt5setup.exe) inside noVNC (:99)..." "false"
+    write_bootstrap_status "mt5_install" "Running official MetaTrader 5 installer (mt5setup.exe) inside noVNC (:99)..." "false"
     if [[ ! -s /data/mt5setup.exe ]]; then
       echo "[mt5-bridge] Downloading official MetaTrader 5 installer (mt5setup.exe)..."
       curl -fsSL "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -o /data/mt5setup.exe || true
@@ -125,31 +144,29 @@ bootstrap_wine_stack() {
     if [[ -s /data/mt5setup.exe ]]; then
       echo "[mt5-bridge] Launching MetaTrader 5 installer (/data/mt5setup.exe /auto) on display :99..."
       pkill -f "xmessage" >/dev/null 2>&1 || true
-      if ! wine /data/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1; then
-        if grep -q "Got unexpected trap 0" /tmp/mt5setup.log 2>/dev/null; then
-          rosetta_blocked="1"
-          local rmsg="Apple Rosetta 2 binfmt trapped on MetaQuotes 64-bit Windows SEH packer (trap 0). Switch Podman VM x86_64 binfmt to QEMU via: podman machine ssh 'echo -1 | sudo tee /proc/sys/fs/binfmt_misc/rosetta && sudo /usr/lib/systemd/systemd-binfmt /etc/binfmt.d/qemu-x86_64-static.conf' and restart mt5-bridge (or deploy on an x86_64 Linux host)."
-          echo "[mt5-bridge] ERROR: ${rmsg}" >&2
-          write_bootstrap_status "emulator_trap" "${rmsg}" "false"
-          show_desktop_banner "${rmsg}"
-        else
-          echo "[mt5-bridge] WARNING: mt5setup.exe exited non-zero; tail of /tmp/mt5setup.log:" >&2
-          tail -n 20 /tmp/mt5setup.log >&2 || true
-        fi
-      fi
+      wine /data/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1 || true
     fi
   fi
 
+  local term_pid=""
   while true; do
     if [[ -f "${MT5_EXE}" ]]; then
       pkill -f "xmessage" >/dev/null 2>&1 || true
-      if ! pgrep -f "terminal64.exe" >/dev/null 2>&1; then
+      local term_alive="0"
+      if [[ -n "${term_pid}" ]] && kill -0 "${term_pid}" 2>/dev/null; then
+        term_alive="1"
+      elif pgrep -f "terminal64.exe" >/dev/null 2>&1; then
+        term_alive="1"
+      fi
+
+      if [[ "${term_alive}" == "0" ]]; then
         echo "[mt5-bridge] Starting MetaTrader 5 terminal64.exe on display :99..."
         wine "${MT5_EXE}" /portable >/tmp/mt5_terminal.log 2>&1 &
-        sleep 3
+        term_pid="$!"
+        sleep 5
       fi
       write_bootstrap_status "ready" "MetaTrader 5 terminal is running on noVNC (:6080)." "true"
-    elif [[ "${rosetta_blocked}" == "0" ]] && pgrep -f "mt5setup.exe" >/dev/null 2>&1; then
+    elif pgrep -f "mt5setup.exe" >/dev/null 2>&1; then
       write_bootstrap_status "mt5_installing" "MetaTrader 5 installer is downloading platform components inside noVNC (:6080)..." "false"
     fi
 
@@ -157,7 +174,7 @@ bootstrap_wine_stack() {
       echo "[mt5-bridge] Starting Wine MetaTrader5 IPC worker on 127.0.0.1:18861..."
       tail -f /dev/null | script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\mt5-bridge\\\\wine_mt5_worker.py\"" /tmp/wine_mt5_worker.log >/dev/null 2>&1 &
     fi
-    sleep 10
+    sleep 15
   done
 }
 
