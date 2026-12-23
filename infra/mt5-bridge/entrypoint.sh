@@ -81,7 +81,9 @@ show_desktop_banner() {
 }
 
 bootstrap_wine_stack() {
+  set +e
   local rosetta_blocked="0"
+  chmod -R u+rwX "${WINEPREFIX}" 2>/dev/null || true
   if grep -qi "VirtualApple" /proc/cpuinfo 2>/dev/null && [[ -e /proc/1 ]]; then
     echo "[mt5-bridge] NOTE: If running under Linux Rosetta 2 binfmt on Apple Silicon, switch x86_64 binfmt to QEMU via:"
     echo "[mt5-bridge]   podman machine ssh 'echo -1 | sudo tee /proc/sys/fs/binfmt_misc/rosetta && sudo /usr/lib/systemd/systemd-binfmt /etc/binfmt.d/qemu-x86_64-static.conf'"
@@ -97,7 +99,9 @@ bootstrap_wine_stack() {
     rm -rf /tmp/py_nuget "${WIN_PY_DIR}"
     mkdir -p /tmp/py_nuget "${WINEPREFIX}/drive_c"
     unzip -q /opt/installers/python-3.11.9-win64.nupkg "tools/*" -d /tmp/py_nuget
+    chmod -R u+rwX /tmp/py_nuget
     mv /tmp/py_nuget/tools "${WIN_PY_DIR}"
+    chmod -R u+rwX "${WIN_PY_DIR}"
     rm -rf /tmp/py_nuget
   fi
 
@@ -107,6 +111,7 @@ bootstrap_wine_stack() {
       script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\installers\\\\get-pip.py\" --no-warn-script-location" /dev/null || true
     fi
     script -qfc "wine \"${WIN_PY_DIR}/python.exe\" -m pip install --no-cache-dir --prefer-binary --no-warn-script-location \"numpy<2\" MetaTrader5" /dev/null || true
+    chmod -R u+rwX "${WIN_PY_DIR}" 2>/dev/null || true
   fi
 
   if [[ ! -f "${MT5_EXE}" ]]; then
