@@ -369,3 +369,43 @@ async def test_tcp_wine_ipc_backend_and_ssl_context_loader(tmp_path: Path) -> No
 
     # Non-existent CA path gracefully falls back to system trust store (True)
     assert build_mt5_ssl_context(str(tmp_path / "missing-ca.pem")) is True
+
+
+async def test_bridge_session_header_auth_and_bootstrap_status_propagation(tmp_path: Path) -> None:
+    class _StartingIpcBackend(FakeWineIpcBackend):
+        async def get_session(self) -> dict[str, Any]:
+            raise BridgeBackendError(503, "ipc_unreachable", "Wine MT5 IPC worker is starting.")
+
+    status_file = tmp_path / "mt5_bootstrap_status.json"
+    status_file.write_text(
+        json.dumps(
+            {
+                "stage": "mt5_install",
+                "message": "Downloading and running official MetaTrader 5 installer",
+                "terminal_running": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    app = create_mt5_bridge_app(
+        bridge_token=TEST_TOKEN,
+        backend=_StartingIpcBackend(),
+        bootstrap_status_file=str(status_file),
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://mt5-bridge:8443") as hc:
+        unauth = await hc.get("/v1/bridge/session")
+        assert unauth.status_code == 401
+
+        ok_resp = await hc.get(
+            "/v1/bridge/session",
+            headers={"Authorization": f"Bearer {TEST_TOKEN}"},
+        )
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert body["ipc_connected"] is False
+        assert "Downloading and running official MetaTrader 5 installer" in body["error"]
+
+        health_resp = await hc.get("/health")
+        assert health_resp.status_code == 200
+        assert health_resp.json()["bootstrap_stage"] == "mt5_install"

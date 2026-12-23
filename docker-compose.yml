@@ -19,6 +19,7 @@ x-backend-env: &backend-env
     SCALPER_REDIS_HOST: redis
     SCALPER_REDIS_PORT: "6379"
     SCALPER_ML_ARTIFACTS_DIR: /app/artifacts/models
+    SCALPER_MT5_BRIDGE_TOKEN: ${SCALPER_MT5_BRIDGE_TOKEN:-${MT5_BRIDGE_TOKEN:-}}
 
 x-hardening: &hardening
   read_only: true
@@ -172,6 +173,8 @@ services:
   mt5-bridge:
     profiles: ["mt5"]
     platform: linux/amd64
+    init: true
+    shm_size: "256m"
     build:
       context: .
       dockerfile: infra/mt5-bridge/Dockerfile
