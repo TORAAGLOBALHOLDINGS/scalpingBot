@@ -93,9 +93,10 @@ bootstrap_wine_stack() {
   show_desktop_banner "Scalper MT5 Desktop is initializing Wine, Windows Python 3.11, and MetaTrader 5. This window will close automatically once MetaTrader 5 launches (first boot takes ~1-3 minutes)."
   wineboot --init || true
 
-  if [[ ! -f "${WIN_PY_DIR}/python.exe" && -f "/opt/installers/python-3.11.9-win64.nupkg" ]]; then
+  if [[ ! -f "${WIN_PY_DIR}/python.exe" || ! -f "${WIN_PY_DIR}/python311.dll" ]] && [[ -f "/opt/installers/python-3.11.9-win64.nupkg" ]]; then
     echo "[mt5-bridge] Unpacking Windows Python 3.11.9 into ${WIN_PY_DIR}..."
     write_bootstrap_status "python_install" "Unpacking Windows Python 3.11 and installing MetaTrader5 IPC package..." "false"
+    chmod -R u+rwX "${WIN_PY_DIR}" 2>/dev/null || true
     rm -rf /tmp/py_nuget "${WIN_PY_DIR}"
     mkdir -p /tmp/py_nuget "${WINEPREFIX}/drive_c"
     unzip -q /opt/installers/python-3.11.9-win64.nupkg "tools/*" -d /tmp/py_nuget
@@ -153,7 +154,7 @@ bootstrap_wine_stack() {
 
     if [[ -f "${WIN_PY_DIR}/python.exe" && -f "${MT5_EXE}" ]] && ! pgrep -f "wine_mt5_worker.py" >/dev/null 2>&1; then
       echo "[mt5-bridge] Starting Wine MetaTrader5 IPC worker on 127.0.0.1:18861..."
-      script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\mt5-bridge\\\\wine_mt5_worker.py\"" /tmp/wine_mt5_worker.log </dev/null >/dev/null 2>&1 &
+      tail -f /dev/null | script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\mt5-bridge\\\\wine_mt5_worker.py\"" /tmp/wine_mt5_worker.log >/dev/null 2>&1 &
     fi
     sleep 10
   done

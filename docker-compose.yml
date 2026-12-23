@@ -83,7 +83,7 @@ services:
     restart: unless-stopped
     volumes:
       - ml_artifacts:/app/artifacts
-      - mt5_bridge_tls:/tls:ro
+      - mt5_bridge_tls:/tls:ro,z
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -100,7 +100,7 @@ services:
     stop_grace_period: 20s
     volumes:
       - ml_artifacts:/app/artifacts:ro
-      - mt5_bridge_tls:/tls:ro
+      - mt5_bridge_tls:/tls:ro,z
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -185,8 +185,8 @@ services:
       MT5_VNC_PASSWORD: ${MT5_VNC_PASSWORD:-}
       MT5_SCREEN_GEOMETRY: ${MT5_SCREEN_GEOMETRY:-1366x768x24}
     volumes:
-      - mt5_bridge_data:/data
-      - mt5_bridge_tls:/tls
+      - mt5_bridge_data:/data:z
+      - mt5_bridge_tls:/tls:z
 
 volumes:
   pgdata:
