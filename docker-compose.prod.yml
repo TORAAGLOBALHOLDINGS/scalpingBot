@@ -91,6 +91,17 @@ services:
           cpus: "0.50"
           memory: 512M
 
+  mt5-bridge:
+    <<: *json-logging
+    networks: [internal, egress]
+    ports:
+      - "127.0.0.1:${MT5_NOVNC_HOST_PORT:-6080}:6080" # Tunnel via SSH or authenticated VPN
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+
   caddy:
     image: docker.io/library/caddy:2.9-alpine
     <<: *json-logging

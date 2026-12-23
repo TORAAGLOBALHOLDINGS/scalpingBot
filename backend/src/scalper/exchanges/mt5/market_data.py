@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import random
+import ssl
 import time
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
@@ -24,6 +25,7 @@ from scalper.domain.enums import ExchangeEnvironment, Side
 from scalper.exchanges.alpaca.market_data import parse_alpaca_ts
 from scalper.exchanges.base import ExchangeError
 from scalper.exchanges.coinbase.ws import (
+    MAX_MESSAGE_BYTES,
     ConnectFn,
     FeedError,
     InvalidMessage,
@@ -34,6 +36,7 @@ from scalper.exchanges.mt5.adapter import from_mt5_symbol, to_mt5_symbol
 from scalper.exchanges.mt5.client import (
     Mt5BridgeClient,
     Mt5Credentials,
+    build_mt5_ssl_context,
     load_mt5_credentials,
 )
 from scalper.marketdata.models import (
@@ -314,7 +317,30 @@ class Mt5MarketData:
         ws_scheme = "wss://" if self._rest.base_url.startswith("https://") else "ws://"
         host_part = self._rest.base_url.split("://", 1)[-1]
         self._ws_url = f"{ws_scheme}{host_part}/v1/stream"
-        self._connect = connect
+        ssl_opt = build_mt5_ssl_context()
+        if (
+            connect is default_connect
+            and ws_scheme == "wss://"
+            and isinstance(ssl_opt, ssl.SSLContext)
+        ):
+            ssl_ctx = ssl_opt
+
+            async def _tls_connect(url: str) -> WsConnection:
+                import websockets
+
+                return await websockets.connect(
+                    url,
+                    ssl=ssl_ctx,
+                    max_size=MAX_MESSAGE_BYTES,
+                    ping_interval=20,
+                    ping_timeout=20,
+                    open_timeout=10,
+                    close_timeout=5,
+                )
+
+            self._connect: ConnectFn = _tls_connect
+        else:
+            self._connect = connect
         self._streams: list[Mt5MarketStream] = []
 
     def stream(self, symbols: Sequence[str]) -> Mt5MarketStream:

@@ -57,8 +57,51 @@ Seeded in Alembic migration `0020`, `gold_intraday` supports 8 configurable setu
 
 ## 4. MetaTrader 5 (`mt5`) HTTPS Bridge Architecture
 
-Because MetaQuotes' Python `MetaTrader5` C-extension only runs on Windows (`win_amd64`) talking over local IPC to `terminal64.exe`, Scalper's Linux container stack connects to an isolated Windows MT5 Bridge service over authenticated HTTPS + WebSocket (`scalper.exchanges.mt5`):
+Because MetaQuotes' Python `MetaTrader5` C-extension only runs on Windows (`win_amd64`) talking over local IPC to `terminal64.exe`, Scalper's Linux container stack connects to an isolated MT5 Bridge service over authenticated HTTPS + WebSocket (`scalper.exchanges.mt5`):
 
 - **Encrypted Credentials**: `api_key` (`https://your-bridge-host|<mt5_account_login>`) and `api_secret` (Bearer token) are envelope-encrypted at rest via `KeyRing` (AES-256-GCM).
 - **SSRF Protection**: Blocks embedded `user:pass@host` URLs, non-HTTP(S) schemes, cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`), link-local/unspecified IPs, and private RFC-1918 addresses in production.
 - **Write-Ahead OMS Safety**: `POST /v1/orders` is never retried automatically on timeout; uncertain submissions transition to `OrderState.UNKNOWN` and reconcile deterministically by `client_order_id`. Submission returns `OrderState.ACCEPTED` with `fills=()` until fills are confirmed by `get_order`.
+
+---
+
+## 5. Managed `mt5-bridge` Desktop UI (noVNC) + Container Bridge (`--profile mt5`)
+
+Scalper ships a self-contained `mt5-bridge` service (`infra/mt5-bridge/Dockerfile` + `scalper.exchanges.mt5.bridge_server`) so operators can sign into **any MT5 brokerage server** directly through the MetaTrader 5 desktop GUI in their browser and link that session to Spot Gold (`XAU/USD`) bots and the **Gold Day Trading AI Agent** in one click.
+
+### Internal Split-Process Design
+
+1. **Browser MT5 Desktop (`Xvfb` + `openbox` + `x11vnc` + `noVNC` on `127.0.0.1:6080`)**:
+   - Runs `terminal64.exe` under 64-bit Wine inside a persistent `/data/wine` volume (preserving broker server certificates and login state across restarts).
+   - Protected by mandatory `MT5_VNC_PASSWORD` (`>= 8` characters) and bound strictly to `127.0.0.1` so the VNC desktop is never exposed unauthenticated on public interfaces.
+2. **Wine IPC Worker (`infra/mt5-bridge/wine_mt5_worker.py` on container-local `127.0.0.1:18861`)**:
+   - Thin Windows Python 3.11 worker importing MetaQuotes' official `MetaTrader5` C-extension, handling broker symbol suffix resolution (`XAUUSD`, `XAUUSD.m`, `XAUUSDm`, `XAUUSD.raw`, `XAUUSD.pro`, `GOLD`), OHLCV candle extraction (`M1`–`D1`), live ticks, and order routing.
+3. **Native Linux TLS Bridge (`scalper.exchanges.mt5.bridge_server` on `:8443`)**:
+   - Runs FastAPI + Uvicorn on native Linux Python 3.12 with auto-provisioned ECDSA P-256 TLS (`/tls/mt5-bridge-ca.pem`, mounted read-only into `api` and `engine` via `SCALPER_MT5_BRIDGE_CA_CERT`).
+   - Enforces constant-time Bearer token auth, `X-MT5-Account` cross-account verification, and persistent SQLite `client_order_id <-> ticket` idempotency (`/data/bridge/bridge_orders.db`).
+
+### Starting & Linking the Container
+
+1. Generate strong secrets in `.env` and `env/local.env` (or `env/production.env`):
+   ```bash
+   # In .env (for docker compose)
+   MT5_BRIDGE_TOKEN=<32+ char random token>
+   MT5_VNC_PASSWORD=<strong VNC password>
+
+   # In env/local.env (so api & engine authenticate to mt5-bridge)
+   SCALPER_MT5_BRIDGE_URL=https://mt5-bridge:8443
+   SCALPER_MT5_BRIDGE_CA_CERT=/tls/mt5-bridge-ca.pem
+   SCALPER_MT5_BRIDGE_TOKEN=<same 32+ char random token>
+   ```
+2. Start the `mt5` Compose profile:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile mt5 up -d --build mt5-bridge api engine
+   ```
+3. Open **`/dashboard/settings`** -> click **MT5 Terminal UI & Gold Bridge** -> click **Open MT5 Terminal UI (noVNC)**.
+4. Inside MetaTrader 5, click *File -> Login to Trade Account*, sign into your broker server, ensure `XAUUSD` is visible in Market Watch, and toggle **Algo Trading** green on the top toolbar.
+5. Return to `/dashboard/settings`, click **Refresh Terminal Status**, verify your detected account login/server/balance, and click **Link Active MT5 Session** (`POST /api/exchanges/mt5-bridge/link`).
+
+### Operational Notes
+
+- **CPU Architecture (`linux/amd64`)**: `terminal64.exe` and the `MetaTrader5` Python C-extension are `x86_64` Windows binaries. Production `x86_64` Linux VPS hosts run the container natively; Apple Silicon (`arm64`) Macs require Rosetta 2 / `x86_64` emulation enabled in the Linux VM.
+- **Single Account per Terminal Instance**: One `terminal64.exe` instance holds one active MT5 broker login at a time. Multi-account deployments should run one isolated `mt5-bridge` container per MT5 account.

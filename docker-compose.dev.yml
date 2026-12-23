@@ -9,6 +9,10 @@ services:
     ports: ["127.0.0.1:${API_HOST_PORT:-8000}:8000"]
   frontend:
     ports: ["127.0.0.1:${FRONTEND_HOST_PORT:-3000}:3000"]
+  mt5-bridge:
+    ports:
+      - "127.0.0.1:${MT5_NOVNC_HOST_PORT:-6080}:6080"  # Browser MT5 UI (noVNC, loopback-only)
+      - "127.0.0.1:${MT5_BRIDGE_HOST_PORT:-8443}:8443" # HTTPS/WSS Bridge API (loopback-only)
   mailpit:
     image: docker.io/axllent/mailpit:v1.21
     restart: unless-stopped
