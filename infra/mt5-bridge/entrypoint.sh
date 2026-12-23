@@ -97,13 +97,14 @@ bootstrap_wine_stack() {
     echo "[mt5-bridge] Unpacking Windows Python 3.11.9 into ${WIN_PY_DIR}..."
     write_bootstrap_status "python_install" "Unpacking Windows Python 3.11 and installing MetaTrader5 IPC package..." "false"
     chmod -R u+rwX "${WIN_PY_DIR}" 2>/dev/null || true
-    rm -rf /tmp/py_nuget "${WIN_PY_DIR}"
-    mkdir -p /tmp/py_nuget "${WINEPREFIX}/drive_c"
-    unzip -q /opt/installers/python-3.11.9-win64.nupkg "tools/*" -d /tmp/py_nuget
-    chmod -R u+rwX /tmp/py_nuget
-    mv /tmp/py_nuget/tools "${WIN_PY_DIR}"
+    local py_stage="/data/bridge/.py_nuget_stage"
+    rm -rf "${py_stage}" "${WIN_PY_DIR}"
+    mkdir -p "${py_stage}" "${WINEPREFIX}/drive_c"
+    unzip -q /opt/installers/python-3.11.9-win64.nupkg "tools/*" -d "${py_stage}"
+    chmod -R u+rwX "${py_stage}"
+    mv "${py_stage}/tools" "${WIN_PY_DIR}"
     chmod -R u+rwX "${WIN_PY_DIR}"
-    rm -rf /tmp/py_nuget
+    rm -rf "${py_stage}"
   fi
 
   if [[ -f "${WIN_PY_DIR}/python.exe" && ! -d "${WIN_PY_DIR}/Lib/site-packages/MetaTrader5" ]]; then
