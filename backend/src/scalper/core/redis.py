@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialBackoff
 from redis.maint_notifications import MaintNotificationsConfig
 
 from scalper.core.config import get_settings
@@ -16,9 +18,11 @@ def get_redis() -> Redis:
         _client = Redis.from_url(
             get_settings().redis_url,
             decode_responses=True,
-            socket_timeout=5.0,
+            socket_timeout=10.0,
             socket_connect_timeout=5.0,
-            max_connections=32,
+            retry_on_timeout=True,
+            retry=Retry(ExponentialBackoff(cap=0.5, base=0.05), 2),
+            max_connections=64,
             health_check_interval=30,
             maint_notifications_config=MaintNotificationsConfig(enabled=False),
         )
