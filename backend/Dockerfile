@@ -21,7 +21,7 @@ RUN apt-get update \
  && groupadd --system --gid 10001 scalper \
  && useradd --system --uid 10001 --gid scalper --no-create-home --shell /usr/sbin/nologin scalper
 WORKDIR /app
-RUN mkdir -p /app/artifacts/models && chown -R scalper:scalper /app/artifacts
+RUN mkdir -p /app/artifacts/models /tls && chown -R scalper:scalper /app/artifacts /tls
 COPY --from=builder --chown=scalper:scalper /app/.venv /app/.venv
 COPY --chown=scalper:scalper src ./src
 COPY --chown=scalper:scalper alembic ./alembic

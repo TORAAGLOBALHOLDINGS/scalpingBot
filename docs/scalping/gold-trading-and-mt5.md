@@ -103,5 +103,6 @@ Scalper ships a self-contained `mt5-bridge` service (`infra/mt5-bridge/Dockerfil
 
 ### Operational Notes
 
-- **CPU Architecture (`linux/amd64`)**: `terminal64.exe` and the `MetaTrader5` Python C-extension are `x86_64` Windows binaries. Production `x86_64` Linux VPS hosts run the container natively; Apple Silicon (`arm64`) Macs require Rosetta 2 / `x86_64` emulation enabled in the Linux VM.
+- **CPU Architecture (`linux/amd64`) & Apple Silicon Note**: `terminal64.exe` and the `MetaTrader5` Python C-extension are `x86_64` Windows binaries. Production `x86_64` Linux VPS hosts run the container natively. On Apple Silicon (`arm64`) Macs using Podman Machine, switch `x86_64` `binfmt_misc` from Rosetta 2 to QEMU (`podman machine ssh 'echo -1 | sudo tee /proc/sys/fs/binfmt_misc/rosetta && sudo /usr/lib/systemd/systemd-binfmt /etc/binfmt.d/qemu-x86_64-static.conf'`) because MetaQuotes' 64-bit Windows SEH packer triggers `trap 0` under Linux Rosetta 2.
+- **Auto-Redirecting `noVNC` Desktop (`http://127.0.0.1:6080`)**: Opening either `http://127.0.0.1:6080` or the **Open MT5 Terminal UI (noVNC)** button in `/dashboard/settings` automatically redirects into `/vnc.html?autoconnect=true&resize=scale`.
 - **Single Account per Terminal Instance**: One `terminal64.exe` instance holds one active MT5 broker login at a time. Multi-account deployments should run one isolated `mt5-bridge` container per MT5 account.

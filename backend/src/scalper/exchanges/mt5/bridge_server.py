@@ -27,9 +27,9 @@ from typing import Annotated, Any, Protocol
 from fastapi import (
     Depends,
     FastAPI,
-    Header,
     HTTPException,
     Query,
+    Request,
     WebSocket,
     WebSocketDisconnect,
     status,
@@ -308,12 +308,27 @@ def _constant_time_bearer_ok(auth_header: str | None, expected_token: str) -> bo
     return hmac.compare_digest(provided.strip().encode("utf-8"), expected_token.encode("utf-8"))
 
 
+def _read_bootstrap_status(path_str: str | None = None) -> dict[str, Any]:
+    raw_path = (path_str or os.environ.get("MT5_BOOTSTRAP_STATUS_FILE", "")).strip()
+    if not raw_path:
+        return {}
+    p = Path(raw_path)
+    if not p.is_file():
+        return {}
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+        return dict(loaded) if isinstance(loaded, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def create_mt5_bridge_app(
     *,
     bridge_token: str | None = None,
     backend: Mt5IpcBackend | None = None,
     order_store: SqliteOrderIdempotencyStore | None = None,
     novnc_check: Callable[[], bool] | None = None,
+    bootstrap_status_file: str | None = None,
     stream_poll_interval_s: float = 0.25,
 ) -> FastAPI:
     """Create the FastAPI MT5 Bridge application implementing ``/health``, ``/v1/*``, and
@@ -347,9 +362,8 @@ def create_mt5_bridge_app(
             content={"code": exc.code, "message": exc.message},
         )
 
-    def _require_token(
-        authorization: Annotated[str | None, Header()] = None,
-    ) -> None:
+    def _require_token(request: Request) -> None:
+        authorization = request.headers.get("authorization")
         if not _constant_time_bearer_ok(authorization, resolved_token):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -357,9 +371,10 @@ def create_mt5_bridge_app(
             )
 
     async def _require_active_account(
+        request: Request,
         _auth: Annotated[None, Depends(_require_token)],
-        x_mt5_account: Annotated[str | None, Header(alias="X-MT5-Account")] = None,
     ) -> dict[str, Any]:
+        x_mt5_account = request.headers.get("x-mt5-account")
         sess = await ipc.get_session()
         if not sess.get("logged_in") or not sess.get("login"):
             raise BridgeBackendError(
@@ -382,6 +397,7 @@ def create_mt5_bridge_app(
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        boot = _read_bootstrap_status(bootstrap_status_file)
         try:
             sess = await ipc.get_session()
             return {
@@ -392,6 +408,7 @@ def create_mt5_bridge_app(
                 "logged_in": bool(sess.get("logged_in", False)),
                 "trade_allowed": bool(sess.get("trade_allowed", False)),
                 "novnc_ready": bool(check_novnc()),
+                "bootstrap_stage": boot.get("stage"),
             }
         except BridgeBackendError:
             return {
@@ -402,20 +419,24 @@ def create_mt5_bridge_app(
                 "logged_in": False,
                 "trade_allowed": False,
                 "novnc_ready": bool(check_novnc()),
+                "bootstrap_stage": boot.get("stage"),
+                "bootstrap_message": boot.get("message"),
             }
 
     @app.get("/v1/bridge/session", dependencies=[Depends(_require_token)])
     async def bridge_session() -> dict[str, Any]:
         """Authenticated session discovery for the Settings UI 1-click MT5 Link flow."""
+        boot = _read_bootstrap_status(bootstrap_status_file)
         try:
             sess = await ipc.get_session()
         except BridgeBackendError as exc:
+            boot_msg = str(boot.get("message") or "").strip()
             return {
-                "terminal_running": False,
+                "terminal_running": bool(boot.get("terminal_running", False)),
                 "ipc_connected": False,
                 "logged_in": False,
                 "novnc_ready": bool(check_novnc()),
-                "error": exc.message,
+                "error": f"{boot_msg} ({exc.message})" if boot_msg else exc.message,
             }
         server_name = str(sess.get("server") or "")
         trade_mode = str(sess.get("trade_mode") or "").lower()
