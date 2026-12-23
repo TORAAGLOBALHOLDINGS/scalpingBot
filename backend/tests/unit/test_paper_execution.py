@@ -262,3 +262,112 @@ async def test_fok_and_ioc_limit_orders() -> None:
     assert ioc.state is OrderState.CANCELED
     assert len(ioc.fills) == 1 and ioc.fills[0].quantity == D("0.01")
     assert wallet.held("USD") == D("0") and wallet.avail("BTC") == D("0.01")
+
+
+async def test_post_only_maker_buy_repeg_prevents_book_crossing_and_caps_notional() -> None:
+    import uuid
+
+    from scalper.core.redis import close_redis, get_redis
+    from scalper.exchanges.rules import default_product_rules
+    from scalper.marketdata.health import FeedHealth
+    from scalper.paper.runner import PaperBotRunner
+
+    eth_rules = default_product_rules("ETH/USD")
+    ob = OrderBook("ETH/USD")
+    ob.apply_snapshot(
+        [
+            BookLevel(BookSide.BID, D("1513.83"), D("2.0")),
+            BookLevel(BookSide.ASK, D("1513.85"), D("2.0")),
+        ],
+        NOW,
+    )
+    runner = PaperBotRunner(
+        bot_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        symbol="ETH/USD",
+        rules=eth_rules,
+        book=ob,
+        health=FeedHealth("ETH/USD"),
+        fees=FEES,
+    )
+
+    # 1. Book shifts down 1 tick during async DB awaits so best_ask == planned 1513.83
+    ob.apply_snapshot(
+        [
+            BookLevel(BookSide.BID, D("1513.82"), D("2.0")),
+            BookLevel(BookSide.ASK, D("1513.83"), D("2.0")),
+        ],
+        NOW + timedelta(milliseconds=35),
+    )
+    pegged = runner.resolve_post_only_maker_buy_price(D("1513.83"))
+    assert pegged == D("1513.82")
+
+    wallet = PaperWallet(available={"USD": D("2000"), "ETH": D("0")})
+    ex = PaperExchange(
+        rules=eth_rules,
+        fees=FEES,
+        wallet=wallet,
+        book_provider=lambda: ob,
+    )
+    # Submitting un-re-pegged 1513.83 crosses best_ask (1513.83) -> rejected
+    with pytest.raises(ExchangeRejected, match="post-only limit order would cross"):
+        await ex.submit_order(
+            ExchangeOrderRequest(
+                client_order_id="eth_stale_cross",
+                symbol="ETH/USD",
+                side=Side.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=D("0.10"),
+                price=D("1513.83"),
+                post_only=True,
+            )
+        )
+    # Submitting re-pegged 1513.82 rests passively as ACCEPTED
+    ok_upd = await ex.submit_order(
+        ExchangeOrderRequest(
+            client_order_id="eth_repegged_ok",
+            symbol="ETH/USD",
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=D("0.10"),
+            price=pegged,
+            post_only=True,
+        )
+    )
+    assert ok_upd.state is OrderState.ACCEPTED
+
+    # 2. Transiently locked/crossed update burst (MarketDataService max_crossed_updates=3)
+    # still clamps strictly 1 increment below best_ask!
+    burst_ob = OrderBook("ETH/USD", max_crossed_updates=3)
+    burst_ob.apply_snapshot(
+        [
+            BookLevel(BookSide.BID, D("1513.83"), D("2.0")),
+            BookLevel(BookSide.ASK, D("1513.83"), D("2.0")),
+        ],
+        NOW + timedelta(milliseconds=50),
+    )
+    runner.book = burst_ob
+    assert runner.resolve_post_only_maker_buy_price(D("1513.83")) == D("1513.82")
+    runner.book = ob
+
+    # 3. Upward book shift never exceeds planned_limit_px (protects approved sizing notional)
+    ob.apply_snapshot(
+        [
+            BookLevel(BookSide.BID, D("1514.20"), D("2.0")),
+            BookLevel(BookSide.ASK, D("1514.25"), D("2.0")),
+        ],
+        NOW + timedelta(milliseconds=70),
+    )
+    assert runner.resolve_post_only_maker_buy_price(D("1513.83")) == D("1513.83")
+
+    # 4. Verify Redis client pool hardening parameters
+    await close_redis()
+    client = get_redis()
+    try:
+        assert client.connection_pool.max_connections == 64
+        conn_kwargs = client.connection_pool.connection_kwargs
+        assert conn_kwargs.get("socket_timeout") == 10.0
+        assert conn_kwargs.get("retry_on_timeout") is True
+        assert conn_kwargs.get("retry") is not None
+    finally:
+        await close_redis()

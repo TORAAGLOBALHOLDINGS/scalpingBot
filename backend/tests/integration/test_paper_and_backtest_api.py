@@ -611,3 +611,151 @@ async def test_backtests_api_execution_persistence_and_isolation(api: ApiHarness
     await api.signup_verified("intruder@example.com")
     assert (await api.client.get(f"/api/backtests/{run_id}")).status_code == 404
     assert (await api.client.get("/api/backtests")).json() == []
+
+
+async def test_paper_runner_maker_entry_repegs_on_mid_await_book_shift_and_guards_stop_breach(
+    api: ApiHarness,
+) -> None:
+    from scalper.db.models import RiskEvent, StrategySignal
+    from scalper.domain.enums import SignalOutcome
+
+    await api.signup_verified("maker-repeg@example.com")
+    r_create = await api.client.post(
+        "/api/bots",
+        json={
+            "name": "maker-repeg-paper",
+            "mode": "paper",
+            "take_profit_pct": "0.60",
+            "stop_loss_pct": "0.25",
+            "capital_per_trade_pct": "10",
+            "max_position_quote": "1500",
+            "use_ai_filter": False,
+            "strategy_params": {"entry_liquidity": "maker", "maker_entry_ttl_bars": 2},
+        },
+    )
+    assert r_create.status_code == 201, r_create.text
+    bot_id = uuid.UUID(r_create.json()["id"])
+
+    r_start = await api.client.post(
+        f"/api/bots/{bot_id}/start",
+        json={
+            "initial_quote_balance": "10000",
+            "maker_fee_rate": "0.0000",
+            "taker_fee_rate": "0.0004",
+            "extra_slippage_bps": "0",
+        },
+    )
+    assert r_start.status_code == 200, r_start.text
+    uid = uuid.UUID((await api.client.get("/api/users/me")).json()["id"])
+
+    ob = OrderBook("BTC/USD")
+    health = FeedHealth("BTC/USD")
+    bars = synthetic_trend_series(80)
+
+    runner = PaperBotRunner(
+        bot_id=bot_id,
+        user_id=uid,
+        symbol="BTC/USD",
+        rules=RULES,
+        book=ob,
+        health=health,
+        fees=FeeModel(D("0.0000"), D("0.0004")),
+    )
+    await runner.recover(api.session, warmup_candles=bars[:60])
+
+    orig_refresh = runner._refresh_predictor
+
+    # 1. Simulate L2 best_ask dropping onto initial best_bid during pre-submit async DB await
+    shifted_target_ask: Decimal | None = None
+
+    async def _shift_book_down_1_tick(db_sess: object) -> None:
+        nonlocal shifted_target_ask
+        await orig_refresh(db_sess)  # type: ignore[arg-type]
+        cur_top = ob.top()
+        if cur_top is not None and cur_top.best_bid is not None:
+            shifted_target_ask = cur_top.best_bid
+            ob.apply_snapshot(
+                [
+                    BookLevel(BookSide.BID, cur_top.best_bid - D("0.50"), D("5.0")),
+                    BookLevel(BookSide.ASK, cur_top.best_bid, D("5.0")),
+                ],
+                ob.last_update or NOW,
+            )
+
+    runner._refresh_predictor = _shift_book_down_1_tick  # type: ignore[method-assign]
+
+    submitted = None
+    next_idx = 60
+    for idx in range(60, len(bars)):
+        b = bars[idx]
+        ts = b.open_time + timedelta(minutes=1)
+        ob.apply_snapshot(
+            [
+                BookLevel(BookSide.BID, b.close - D("0.50"), D("5.0")),
+                BookLevel(BookSide.ASK, b.close + D("0.50"), D("5.0")),
+            ],
+            ts,
+        )
+        health.on_connected(ts)
+        health.on_live(ts)
+        health.on_message(ts, ts)
+        health.last_book_update_at = ts
+        health.last_trade_at = ts
+        submitted = await runner.on_candle(api.session, b, now=ts)
+        next_idx = idx + 1
+        if submitted is not None:
+            break
+
+    assert submitted is not None
+    assert submitted.order.state is OrderState.ACCEPTED
+    assert submitted.order.price is not None and shifted_target_ask is not None
+    assert submitted.order.price < shifted_target_ask
+
+    # Cancel resting order so we can test the flash-crash-below-stop safety guard on next signal
+    await runner.cancel_all_open_orders(api.session, reason="reset for crash guard check")
+
+    async def _crash_book_below_stop(db_sess: object) -> None:
+        await orig_refresh(db_sess)  # type: ignore[arg-type]
+        cur_top = ob.top()
+        if cur_top is not None and cur_top.best_bid is not None:
+            crashed = cur_top.best_bid * D("0.95")
+            ob.apply_snapshot(
+                [
+                    BookLevel(BookSide.BID, crashed - D("1.00"), D("5.0")),
+                    BookLevel(BookSide.ASK, crashed, D("5.0")),
+                ],
+                ob.last_update or NOW,
+            )
+
+    runner._refresh_predictor = _crash_book_below_stop  # type: ignore[method-assign]
+    for idx in range(next_idx, len(bars)):
+        b = bars[idx]
+        ts = b.open_time + timedelta(minutes=1)
+        ob.apply_snapshot(
+            [
+                BookLevel(BookSide.BID, b.close - D("0.50"), D("5.0")),
+                BookLevel(BookSide.ASK, b.close + D("0.50"), D("5.0")),
+            ],
+            ts,
+        )
+        health.on_connected(ts)
+        health.on_live(ts)
+        health.on_message(ts, ts)
+        health.last_book_update_at = ts
+        health.last_trade_at = ts
+        res_crash = await runner.on_candle(api.session, b, now=ts)
+        guard_ev = (
+            await api.session.execute(
+                select(RiskEvent).where(
+                    RiskEvent.bot_id == bot_id,
+                    RiskEvent.check_name == "post_only_repeg_below_stop",
+                )
+            )
+        ).scalar_one_or_none()
+        if guard_ev is not None:
+            assert res_crash is None
+            sig_chk = await api.session.get(StrategySignal, guard_ev.signal_id)
+            assert sig_chk is not None and sig_chk.outcome is SignalOutcome.RISK_REJECTED
+            break
+    else:
+        pytest.fail("Expected post_only_repeg_below_stop guard to fire on flash book crash")

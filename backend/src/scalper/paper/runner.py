@@ -448,6 +448,29 @@ class PaperBotRunner(BaseBotRunner):
             await db.commit()
             return None
 
+        if is_maker_entry:
+            limit_px = self.resolve_post_only_maker_buy_price(limit_px)
+            if limit_px is not None and sig.stop_price is not None and limit_px <= sig.stop_price:
+                sig_row.outcome = SignalOutcome.RISK_REJECTED
+                db.add(
+                    RiskEvent(
+                        bot_id=self.bot_id,
+                        user_id=self.user_id,
+                        signal_id=sig_row.id,
+                        check_name="post_only_repeg_below_stop",
+                        result=RiskResult.REJECT,
+                        message=(
+                            f"Re-pegged maker limit {limit_px} fell at or below "
+                            f"stop_price {sig.stop_price}"
+                        ),
+                        details={"mode": self.mode.value},
+                    )
+                )
+                await db.commit()
+                return None
+            if limit_px is not None:
+                ref_px = limit_px
+
         sig_row.outcome = SignalOutcome.ACTED
         await db.flush()
         try:

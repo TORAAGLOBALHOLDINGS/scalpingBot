@@ -46,6 +46,7 @@ from scalper.domain.enums import (
     TradingMode,
 )
 from scalper.exchanges.base import ExchangeError, ProductRules
+from scalper.exchanges.rules import round_limit_price
 from scalper.execution.order_manager import OrderManager
 from scalper.execution.state_machine import OPEN_STATES
 from scalper.instruments.models import Instrument
@@ -159,6 +160,30 @@ class BaseBotRunner:
         self.instrument: Instrument | None = get_instrument_registry().get_by_symbol(
             self.symbol, exchange=get_settings().md_exchange
         )
+
+    def resolve_post_only_maker_buy_price(self, planned_limit_px: Decimal | None) -> Decimal | None:
+        """Re-peg a ``post_only`` maker BUY limit price against the latest in-memory L2 top-of-book
+        immediately prior to order submission.
+
+        Clamps to ``min(planned_limit_px, fresh_bid, fresh_ask - price_increment)`` so a 1-tick
+        downward L2 micro-shift during pre-trade async DB awaits re-pegs passively below
+        ``best_ask`` (avoiding ``post-only limit order would cross the order book`` rejections)
+        while guaranteeing ``qty * final_limit_px <= qty * planned_limit_px``.
+        """
+        if planned_limit_px is None or planned_limit_px <= 0:
+            return planned_limit_px
+        fresh_top = self.book.top()
+        if fresh_top is None:
+            return planned_limit_px
+
+        candidates: list[Decimal] = [planned_limit_px]
+        if fresh_top.best_bid is not None and fresh_top.best_bid > 0:
+            candidates.append(fresh_top.best_bid)
+        if fresh_top.best_ask is not None and fresh_top.best_ask > self.rules.price_increment:
+            candidates.append(fresh_top.best_ask - self.rules.price_increment)
+
+        pegged = round_limit_price(min(candidates), Side.BUY, self.rules)
+        return pegged if pegged > 0 else planned_limit_px
 
     async def _after_orders_canceled(self, db: AsyncSession, count: int) -> None:
         """Hook for subclasses (e.g. PaperBotRunner) to persist simulated wallet updates."""
