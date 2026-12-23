@@ -46,7 +46,12 @@ def _ensure_initialized() -> bool:
     if mt5 is None:
         return False
     term_path = os.environ.get("MT5_TERMINAL_PATH", "").strip()
-    ok = mt5.initialize(path=term_path) if term_path else mt5.initialize()
+    timeout_ms = int(os.environ.get("MT5_INIT_TIMEOUT_MS", "3000"))
+    ok = (
+        mt5.initialize(path=term_path, timeout=timeout_ms)
+        if term_path
+        else mt5.initialize(timeout=timeout_ms)
+    )
     return bool(ok)
 
 
@@ -88,7 +93,12 @@ def _timeframe_const(tf: str) -> int:
 def _dispatch(method: str, params: dict[str, Any]) -> Any:
     if not _ensure_initialized():
         if method == "get_session":
-            return {"terminal_running": False, "logged_in": False}
+            term_path = os.environ.get("MT5_TERMINAL_PATH", "").strip()
+            return {
+                "terminal_running": bool(term_path and os.path.exists(term_path)),
+                "logged_in": False,
+                "trade_allowed": False,
+            }
         raise RuntimeError("MetaTrader 5 terminal is not initialized or no account is logged in.")
 
     term = mt5.terminal_info()

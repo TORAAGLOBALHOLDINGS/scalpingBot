@@ -81,7 +81,9 @@ show_desktop_banner() {
 }
 
 bootstrap_wine_stack() {
+  set +e
   local rosetta_blocked="0"
+  chmod -R u+rwX "${WINEPREFIX}" 2>/dev/null || true
   if grep -qi "VirtualApple" /proc/cpuinfo 2>/dev/null && [[ -e /proc/1 ]]; then
     echo "[mt5-bridge] NOTE: If running under Linux Rosetta 2 binfmt on Apple Silicon, switch x86_64 binfmt to QEMU via:"
     echo "[mt5-bridge]   podman machine ssh 'echo -1 | sudo tee /proc/sys/fs/binfmt_misc/rosetta && sudo /usr/lib/systemd/systemd-binfmt /etc/binfmt.d/qemu-x86_64-static.conf'"
@@ -91,22 +93,27 @@ bootstrap_wine_stack() {
   show_desktop_banner "Scalper MT5 Desktop is initializing Wine, Windows Python 3.11, and MetaTrader 5. This window will close automatically once MetaTrader 5 launches (first boot takes ~1-3 minutes)."
   wineboot --init || true
 
-  if [[ ! -f "${WIN_PY_DIR}/python.exe" && -f "/opt/installers/python-3.11.9-win64.nupkg" ]]; then
+  if [[ ! -f "${WIN_PY_DIR}/python.exe" || ! -f "${WIN_PY_DIR}/python311.dll" ]] && [[ -f "/opt/installers/python-3.11.9-win64.nupkg" ]]; then
     echo "[mt5-bridge] Unpacking Windows Python 3.11.9 into ${WIN_PY_DIR}..."
     write_bootstrap_status "python_install" "Unpacking Windows Python 3.11 and installing MetaTrader5 IPC package..." "false"
-    rm -rf /tmp/py_nuget "${WIN_PY_DIR}"
-    mkdir -p /tmp/py_nuget "${WINEPREFIX}/drive_c"
-    unzip -q /opt/installers/python-3.11.9-win64.nupkg "tools/*" -d /tmp/py_nuget
-    mv /tmp/py_nuget/tools "${WIN_PY_DIR}"
-    rm -rf /tmp/py_nuget
+    chmod -R u+rwX "${WIN_PY_DIR}" 2>/dev/null || true
+    local py_stage="/data/bridge/.py_nuget_stage"
+    rm -rf "${py_stage}" "${WIN_PY_DIR}"
+    mkdir -p "${py_stage}" "${WINEPREFIX}/drive_c"
+    unzip -q /opt/installers/python-3.11.9-win64.nupkg "tools/*" -d "${py_stage}"
+    chmod -R u+rwX "${py_stage}"
+    mv "${py_stage}/tools" "${WIN_PY_DIR}"
+    chmod -R u+rwX "${WIN_PY_DIR}"
+    rm -rf "${py_stage}"
   fi
 
   if [[ -f "${WIN_PY_DIR}/python.exe" && ! -d "${WIN_PY_DIR}/Lib/site-packages/MetaTrader5" ]]; then
-    echo "[mt5-bridge] Bootstrapping pip + MetaTrader5 wheel under Wine..."
-    if ! wine "${WIN_PY_DIR}/python.exe" -m pip --version >/dev/null 2>&1; then
-      wine "${WIN_PY_DIR}/python.exe" "Z:\\opt\\installers\\get-pip.py" --no-warn-script-location || true
+    echo "[mt5-bridge] Bootstrapping pip + numpy<2 + MetaTrader5 wheel under Wine..."
+    if [[ ! -d "${WIN_PY_DIR}/Lib/site-packages/pip" ]]; then
+      script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\installers\\\\get-pip.py\" --no-warn-script-location" /dev/null || true
     fi
-    wine "${WIN_PY_DIR}/python.exe" -m pip install --no-cache-dir --prefer-binary --no-warn-script-location MetaTrader5 || true
+    script -qfc "wine \"${WIN_PY_DIR}/python.exe\" -m pip install --no-cache-dir --prefer-binary --no-warn-script-location \"numpy<2\" MetaTrader5" /dev/null || true
+    chmod -R u+rwX "${WIN_PY_DIR}" 2>/dev/null || true
   fi
 
   if [[ ! -f "${MT5_EXE}" ]]; then
@@ -148,7 +155,7 @@ bootstrap_wine_stack() {
 
     if [[ -f "${WIN_PY_DIR}/python.exe" && -f "${MT5_EXE}" ]] && ! pgrep -f "wine_mt5_worker.py" >/dev/null 2>&1; then
       echo "[mt5-bridge] Starting Wine MetaTrader5 IPC worker on 127.0.0.1:18861..."
-      wine "${WIN_PY_DIR}/python.exe" "Z:\\opt\\mt5-bridge\\wine_mt5_worker.py" >/tmp/wine_mt5_worker.log 2>&1 &
+      tail -f /dev/null | script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\mt5-bridge\\\\wine_mt5_worker.py\"" /tmp/wine_mt5_worker.log >/dev/null 2>&1 &
     fi
     sleep 10
   done
