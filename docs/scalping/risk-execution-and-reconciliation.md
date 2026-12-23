@@ -58,6 +58,10 @@ sequenceDiagram
 
 - **Deterministic `client_order_id`**: Generated and committed to PostgreSQL **before** any network socket write.
 - **Zero Blind Retries**: `POST /orders` is never retried on network timeout; timed-out submissions move to `UNKNOWN` and wait for authoritative reconciliation.
+- **Passive `post_only` Maker BUY Re-Pegging (`v0.9.0`, `BaseBotRunner.resolve_post_only_maker_buy_price`)**:
+  - When a strategy plans a passive `maker` (`post_only`) BUY entry at candle close, fast downward ticks before order placement can cause the planned limit price to cross the live `ask`, triggering `post_only` venue rejections.
+  - Both `PaperBotRunner` and `LiveBotRunner` re-read the live L2 order book immediately prior to submission and clamp the maker BUY limit to `min(planned_limit_px, fresh_bid, fresh_ask - price_increment)` quantized to the instrument's `price_increment`.
+  - **Flash-Drop Safety Guard (`post_only_repeg_below_stop`)**: If a flash drop pushes the re-pegged passive quote at or below the planned `stop_price`, the entry is safely vetoed rather than placing an inverted-risk order.
 
 ---
 

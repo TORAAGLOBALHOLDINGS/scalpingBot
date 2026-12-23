@@ -1,6 +1,6 @@
 # CLI Utilities & Automated Test Suite
 
-Scalper includes command-line tools for historical candle backfilling, data-gap repair, walk-forward model training, bulk OPRA options quote ingestion, and verified PostgreSQL backups, backed by **650+ automated unit, integration, contract, and UI tests**.
+Scalper includes command-line tools for historical candle backfilling, data-gap repair, walk-forward model training, bulk OPRA options quote ingestion, and verified PostgreSQL backups, backed by **700+ automated unit, integration, contract, and UI tests**.
 
 ---
 
@@ -70,7 +70,7 @@ uv run mypy
 ### Backend Unit, AST Firewall & Integration Tests (`pytest`)
 
 ```bash
-# Fast Unit & AST Boundary Suite (~480 unit tests, no external network required)
+# Fast Unit & AST Boundary Suite (515+ unit tests, no external network required)
 cd backend
 uv run pytest tests/unit -q
 
@@ -79,6 +79,8 @@ uv run pytest \
   tests/unit/test_options_domain_boundary.py \
   tests/unit/test_options_m5_oms_paper.py \
   tests/unit/test_options_m8_research_genai.py \
+  tests/unit/test_paper_execution.py \
+  tests/unit/test_mt5_bridge_server.py \
   tests/unit/test_high_beta_breakout.py -q
 
 # Full PostgreSQL 16 + TimescaleDB Integration & Alembic Downgrade/Upgrade Suite

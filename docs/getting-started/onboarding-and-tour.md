@@ -1,6 +1,6 @@
 # Account Onboarding & 5-Domain UI Navigation Tour
 
-This guide walks through first-time operator registration, email verification, TOTP two-factor authentication (2FA), and the complete **25-page, 5-domain workspace layout**.
+This guide walks through first-time operator registration, email verification, TOTP two-factor authentication (2FA), and the streamlined **5-domain workspace layout** (`v0.8.1` – `v0.9.0`) featuring contextual breadcrumbs, mobile bottom dock navigation, a 4-stage Options workflow bar, a 5-group AI Studio switcher, and a unified 3-Vault credential hub.
 
 ---
 
@@ -49,15 +49,16 @@ Every `/dashboard/*` page exposes domain-appropriate emergency controls:
 
 ---
 
-## 3. Complete 5-Domain Navigation Map (25 Pages)
+## 3. Complete 5-Domain Navigation Map
 
-### Domain 1 — Scalping Trading
+### Domain 1 — Scalping & Gold
 
 | Page | Route | Key Capabilities |
 |---|---|---|
 | **Overview** | `/dashboard` | Mode switcher (`PAPER` \| `SANDBOX` \| `LIVE`), wallet balances, daily/total net-after-fee P&L, active bots table, UTC daily ledger |
 | **Live Trading** | `/dashboard/live` | Real-time SSE stream (`/api/stream`), TradingView candlestick chart (`1m`/`5m`/`15m`/`1h`), Level-2 order book imbalance, live signal & AI filter feed |
-| **Bots & Backtest** | `/dashboard/bots` | Multi-instrument bot builder (`ema_scalper`, `crypto_momentum`, `high_beta_breakout`, `equity_session_momentum`), immutable config versions, net-after-cost backtester, 8-check live preflight |
+| **Gold Trading (`XAU/USD`)** | `/dashboard/gold` | Multi-timeframe (`1m`–`1d`) Spot Gold cockpit, programmatic Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, 10-state regime), London/NY session status, Gold AI proposals |
+| **Bots & Backtest** | `/dashboard/bots` | Multi-instrument bot builder (`ema_scalper`, `crypto_momentum`, `high_beta_breakout`, `equity_session_momentum`, `gold_intraday`), passive maker re-pegging, net-after-cost backtester, 8-check live preflight |
 | **Trade History** | `/dashboard/trades` | Confirmed round-trip fills, exact `Decimal` fee & slippage attribution, exit-reason breakdown (`take_profit`, `stop_loss`, `breakeven`, `timeout`, `signal`), CSV/JSON export |
 
 ### Domain 2 — OPTIONS TRADING (15 Dedicated Pages)
@@ -80,13 +81,18 @@ Every `/dashboard/*` page exposes domain-appropriate emergency controls:
 | **Trade Journal** | `/dashboard/options/journal` | Setup/emotion tags, plan-adherence checkboxes, 1–5 execution score, post-trade notes linked to `options_trades` |
 | **Performance Analytics** | `/dashboard/options/performance` | Equity curve, win rate, profit factor, expectancy, Sharpe, **Small-Account Fee-Drag Attribution**, per-strategy & exit-reason breakdown, daily `16:05 ET` snapshots |
 | **Brokerage Settings** | `/dashboard/options/brokerage` | Connect/validate/disconnect **tastytrade**, **Tradier**, and **Interactive Brokers** (Sandbox & Production), account selector, triple-gated Live authorization & 1-click Revert to PAPER |
+| **Options AI Agent** | `/dashboard/options/ai-agent` | Whitelist-gated `OptionsTradingAgent` evaluating strictly `ContractSelector`-eligible contracts (zero-LLM-cost `NO_TRADE` when empty) |
 
-### Domains 3, 4 & 5 — AI/ML Lab, Market Intelligence & Administration
+### Domains 3, 4 & 5 — AI & Research Studio, Markets & System
 
 | Domain | Page | Route | Key Capabilities |
 |---|---|---|---|
-| **3. AI/ML Research Lab** | **AI Trading Studio** | `/dashboard/studio` | 10-tab MLOps workbench: Overview, Strategy Lab, Data & Features, ML Studio, Experiments, GenAI Studio, Model Registry, Deployment Center (maker-default), 15m PSI Monitoring, Config |
+| **3. AI & Research Studio** | **AI Command Center** | `/dashboard/ai-overview` | Unified active mode, Gold `XAU/USD` snapshot, Options watchlist, OpenAI/Gemini daily spend, risk utilization, candle-close sweep & emergency stop |
+| | **AI Trading Studio** | `/dashboard/studio` | 5-group MLOps & AI Studio (**Command**, **Data & Lab**, **Models**, **Deploy & Monitor**, **Copilot & Journal**) |
+| | **AI Agents & Approvals** | `/dashboard/agents` | Versioned 5-Agent CRUD (`gold_day_trading`, `options_trading`, `market_intelligence`, `strategy_evaluation`, `trade_review`) & 3-Mode Trade Approval Gateway |
+| | **Trade Journal & Reviews** | `/dashboard/journal` | Auto-synced Spot/Gold/Options ledger (stored-data MFE/MAE & slippage), advisory `TradeReviewAgent` critiques & Without-AI vs. AI strategy comparison |
+| | **AI Provider Settings** | `/dashboard/ai-providers` | Encrypted OpenAI & Google Gemini API key vault (`KeyRing`), live `/models` discovery, RPM/daily/monthly USD spend caps & opt-in fallback |
 | | **AI Insights** | `/dashboard/ai` | Live market regime strip, active vs. latest calibrated meta-label models, calibration reliability metrics, ex-post triple-barrier outcome log |
-| **4. Market Intelligence** | **Instruments & Markets** | `/dashboard/instruments` | Venue-hydrated tick/lot/notional specs, cross-asset net-after-fee P&L comparison, read-only Options Underlying Regime & Breakout Intelligence |
-| **5. System Administration** | **Settings** | `/dashboard/settings` | Non-custodial Coinbase/Alpaca credential vault (`KeyRing`), TOTP 2FA & recovery codes, password rotation, active browser session revocation |
+| **4. Markets** | **Instruments & Markets** | `/dashboard/instruments` | Venue-hydrated tick/lot/notional specs (Coinbase, Alpaca, MT5 `XAU/USD`), cross-asset net-after-fee P&L comparison, Options Underlying Regime & Breakout Intelligence |
+| **5. System** | **Settings & 3-Vault Hub** | `/dashboard/settings` | Unified `VaultSwitcher` (**Spot & Gold Keys**, **Options Brokers**, **AI Providers**), **Managed MT5 Terminal UI (`noVNC`) & 1-Click Gold Bridge Launchpad** (`v0.9.0`), TOTP 2FA & recovery codes |
 | | **Admin Ops** | `/dashboard/admin` | Role-gated (`admin`) operator console, global kill switch, background worker job monitor & reconciliation diagnostics |

@@ -4,8 +4,8 @@
 > - **Substantial Risk of Loss:** Cryptocurrency spot scalping, equity momentum trading, and options day trading carry a high risk of rapid financial loss. Commissions, regulatory/clearing fees, bid-ask spreads, implied volatility crush, theta decay, and execution slippage frequently exceed gross price movement. Nothing in this software promises, implies, or guarantees profitability.
 > - **Options Stop-Loss Disclaimer:** Options stop-loss thresholds trigger a `sell_to_close` limit order when observed market bids breach a threshold—they are **never** guaranteed execution prices. Maximum contractual loss on a long option is 100% of total debit paid plus transaction fees.
 > - **Honest Simulation & Data Qualification:** All paper trading, brokerage `dry-run` / `preview` checks, and backtests are **HYPOTHETICAL**. Options backtests executed without archived two-sided historical option chain quotes are explicitly labeled `approximation_synthetic` (`is_approximation = true`) and are never presented as realistic options performance.
-> - **Non-Custodial Security Architecture:** Funds remain 100% inside your own brokerage/exchange accounts (Coinbase, Alpaca, tastytrade, Tradier, Interactive Brokers). Scalper never holds custody, collects withdrawal keys/seed phrases, or transfers funds—and hard-rejects any exchange API key with transfer/withdrawal permission (`can_transfer == true`).
-> - **Dual Independent Live-Trading Master Switches (OFF by Default):** Real-money order submission is disabled by default across code and every environment template via two independent flags: `SCALPER_LIVE_TRADING_ENABLED=false` (Scalping) and `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=false` (Options).
+> - **Non-Custodial Security Architecture:** Funds remain 100% inside your own brokerage/exchange accounts (Coinbase, Alpaca, MetaTrader 5 brokers, tastytrade, Tradier, Interactive Brokers). Scalper never holds custody, collects withdrawal keys/seed phrases, or transfers funds—and hard-rejects any exchange API key with transfer/withdrawal permission (`can_transfer == true`).
+> - **Dual Independent Live-Trading Master Switches (OFF by Default):** Real-money order submission is disabled by default across code and every environment template via two independent flags: `SCALPER_LIVE_TRADING_ENABLED=false` (Scalping & Gold) and `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=false` (Options).
 
 ---
 
@@ -78,12 +78,12 @@ flowchart TB
   end
 
   subgraph DATA["Persistence & In-Memory Bus"]
-    PG[("PostgreSQL 16 + TimescaleDB<br/>Scalping & Studio Tables (0001–0013)<br/>27 Isolated options_* Tables (0014–0018)")]
+    PG[("PostgreSQL 16 + TimescaleDB<br/>Scalping & Studio (0001–0013) · Options (0014–0018)<br/>AI Vault, Agents, Gold & Journal (0019–0021)")]
     RD[("Redis 7.4 (AOF)<br/>md:* (Scalping) | options:* (Options)<br/>SSE Leases · Rate Limits · Worker Queue")]
   end
 
-  subgraph VENUES["External Exchanges & Brokerages"]
-    CB_ALP["Coinbase Advanced Trade<br/>& Alpaca Markets"]
+  subgraph VENUES["External Exchanges, Brokerages & MT5 Bridge"]
+    CB_ALP["Coinbase · Alpaca<br/>& Managed mt5-bridge (noVNC :6080 / TLS :8443)"]
     OPT_BRK["tastytrade · Tradier<br/>& Interactive Brokers (IBKR)"]
   end
 
@@ -117,13 +117,19 @@ flowchart TB
   - Streams live `ticker`, `market_trades`, `candles`, and `level2` order books over Coinbase Public WebSocket plus real-time order/fill updates over the authenticated `user` WebSocket.
 - **Alpaca Markets (`scalper.exchanges.alpaca`):**
   - Supports U.S. Equities (`SPY`, `QQQ`, `AAPL`, `NVDA`, `MSFT`, etc.) across Paper (`paper-api.alpaca.markets`) and Live environments with regular-session market-hours gating and asset tradability checks.
-- **Spot Gold (`XAU/USD`) & MetaTrader 5 HTTPS Bridge (`scalper.exchanges.mt5` + `gold_intraday`):**
+- **Spot Gold (`XAU/USD`) & Managed MetaTrader 5 Desktop UI + TLS Bridge (`scalper.exchanges.mt5` + `gold_intraday`):**
   - Registers `mt5:XAU/USD` on a `24/5` FX/Commodity schedule across 8 timeframes (`1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`) with programmatic indicators (`EMA`, `SMA`, `RSI`, `MACD`, `ATR`, `VWAP`, `Bollinger Bands`, `ADX`, `Stochastic`) and Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, supply/demand zones, 10-state market regime, London/NY session breakouts) plus full `PaperExchange` simulation and SSRF-hardened MT5 HTTPS bridge connectivity.
+  - **Managed `mt5-bridge` Container (`--profile mt5`, `v0.9.0`):** Ships an optional self-hosted container pairing a browser-accessible **MetaTrader 5 Desktop UI** (`noVNC` on `127.0.0.1:6080`) with a SAN-TLS FastAPI Bridge Host (`:8443`) and a 1-click **Link Bridge to Encrypted Vault** workflow in `/dashboard/settings`.
 
-### Built-In Scalping Strategies
-1. **`ema_scalper` (v1):** `EMA 9/21` trend alignment, `RSI 14` exhaustion filter, `ATR 14` volatility scaling, rolling 60-bar `VWAP`, short-horizon momentum, volume surge ratio, Level-2 order-book bid/ask imbalance, and a mandatory **net-edge gate** requiring expected take-profit to exceed `1.5x` round-trip maker/taker fees + spread + slippage.
+### Built-In Scalping & Intraday Strategies
+1. **`ema_scalper` (v1):** `EMA 9/21` + macro `EMA 50` trend alignment, `RSI 14` exhaustion filter, `ATR 14` volatility scaling, rolling 60-bar `VWAP`, short-horizon momentum, volume surge ratio, Level-2 order-book bid/ask imbalance, breakeven stop ratchet, and a mandatory **net-edge gate** requiring expected take-profit to exceed `1.5x` round-trip maker/taker fees + spread + slippage.
 2. **`crypto_momentum`:** Multi-instrument breakout and volume-expansion momentum engine tailored for liquid 24/7 crypto spot pairs (`BTC/USD`, `ETH/USD`, `SOL/USD`).
-3. **`equity_session_momentum`:** U.S. regular-trading-hours (`09:30–16:00 ET`) opening drive and intraday VWAP/EMA continuation strategy with intraday flatten rules.
+3. **`high_beta_breakout`:** Asymmetric range-expansion + `RVOL` breakout strategy with macro `EMA 50` trend gating and breakeven fee-coverage ratchets for high-beta pairs (`SOL/USD`, `ETH/USD`, `BTC/USD`).
+4. **`equity_session_momentum`:** U.S. regular-trading-hours (`09:30–16:00 ET`) opening drive and intraday VWAP/EMA continuation strategy with intraday flatten rules.
+5. **`gold_intraday` (`XAU/USD`):** Multi-timeframe (`15m`/`1h` HTF confirmation + `5m`/`1m` execution) 8-setup Gold engine combining EMA trend following, breakout/retest, liquidity-sweep reversals, VWAP mean reversion, and London/New York session breakouts.
+
+### Passive `post_only` Maker BUY Re-Pegging (`v0.9.0`)
+- To prevent `post_only` maker BUY rejections when fast-moving markets tick down between candle close and submission, `BaseBotRunner.resolve_post_only_maker_buy_price` dynamically clamps resting maker BUY limits to `min(planned_limit_px, fresh_bid, fresh_ask - price_increment)` against the live L2 book and vetoes entries (`post_only_repeg_below_stop`) if a flash drop pushes the passive quote at or below `stop_price`.
 
 ### Synchronous 18-Check `RiskEngine` & Three-Stage Rollout
 - **18-Check Pre-Trade `RiskEngine`:** Evaluates global/user/bot kill switches, live market-data freshness (`<= 15s`), maximum bid-ask spread (bps), slippage budget, per-trade capital % and notional caps, open-position concurrency, daily realized loss cap, peak-to-trough high-water-mark drawdown (`peak_equity_quote`), daily trade count cap, minimum calibrated AI confidence, fee-coverage viability, and unresolved `UNKNOWN` order holds.
@@ -206,11 +212,12 @@ Independent of scalping `RiskEngine`, synchronous, pure (zero I/O—cannot fail 
 13. `position_trade_limits_and_session` — Enforces `max_open_positions`, duplicate working-order prevention, `effective_max_trades_per_day` (optional `max_paper_trades_per_day` in `PAPER` soak; `LIVE` strictly enforces `max_trades_per_day`), NYSE/OPRA holiday & early-close (`12:45 ET`) calendar rules, and session entry/force-exit cutoffs.
 
 **Automated Exit Evaluator (`scalper.options.risk.exits`):**
-- Continuously evaluates open positions on every `options-engine` tick—even if all strategies are disabled—across **% Profit Target**, **% Stop Threshold**, **Underlying Price Invalidation**, **Max Hold Duration**, **Forced EOD Liquidation** (`15:45 ET` regular / `12:45 ET` early-close; overnight positions disabled by default), and **Manual Emergency Close / Close-All**.
+- Continuously evaluates open positions during open RTH market sessions (`session_state == "open"`, deduplicating active working close orders as of `v0.9.0`)—even if all strategies are disabled—across **% Profit Target**, **% Stop Threshold**, **Underlying Price Invalidation**, **Max Hold Duration**, **Forced EOD & Prior-Session Open Liquidation** (`15:45 ET` regular / `12:45 ET` early-close, plus immediate next-open flatten when `allow_overnight == false`), and **Manual Emergency Close / Close-All**.
 
 ### 4.6 Options Order Management System (OMS) & Real-Time Reconciler
 
 - **Strict Order State Machine:** `pending_submit -> submitted -> accepted -> partially_filled -> filled | canceled | rejected | expired | unknown`.
+- **Savepoint-Isolated Submissions & Connected Sandbox Routing (`v0.7.8`–`v0.9.0`):** `PAPER` orders automatically route to active connected `SANDBOX` broker accounts (`api.cert.tastyworks.com`) after mandatory `dry_run_order` (with resilient `TimeoutError` handling), while `db.begin_nested()` savepoints and `OptionsPaperBroker` orphan cleanup (`paper_orphaned_pending_canceled`) guarantee zero stranded `PENDING_SUBMIT` orders. Connected `PRODUCTION` accounts remain 100% blocked in `PAPER` mode.
 - **HMAC-Signed Preview Gate:** Every manual and live order requires a recent `POST /api/options/orders/preview` token binding contract, action, quantity, limit price, risk verdict, and broker dry-run fees.
 - **Pre-Persisted Idempotency:** Deterministic `client_order_id` persisted to PostgreSQL **before** any network socket call prevents duplicate submissions.
 - **Event-Driven + 60s `OptionsReconciler`:** Combines tastytrade Account Streamer WebSocket push wakeups with 60-second REST sweeps to resolve `UNKNOWN` orders, sync partial fills, and set `scalper_options_position_discrepancies` / `scalper_options_unresolved_unknown_orders` gauges.
@@ -326,9 +333,9 @@ All state-changing endpoints enforce cookie session auth, email verification, do
 | Prefix | Representative Endpoints |
 |---|---|
 | `/api/auth/*` | `GET /csrf`, `POST /register`, `POST /verify-email`, `POST /login`, `POST /refresh`, `POST /logout`, `POST /mfa/setup`, `POST /mfa/enable`, `POST /mfa/disable` |
-| `/api/exchanges/*` & `/api/instruments/*` | Exchange onboarding (`can_transfer` guard), balance snapshots, multi-asset contract registry, `/api/performance/by-instrument` |
+| `/api/exchanges/*` & `/api/instruments/*` | Exchange onboarding (`can_transfer` guard), **`GET/POST /api/exchanges/mt5-bridge/{status,link}`**, balance snapshots, multi-asset contract registry, `/api/performance/by-instrument` |
 | `/api/bots/*`, `/api/orders/*`, `/api/risk/*` | Scalping bot CRUD, config versioning, backtests, 8-check `/preflight`, `/confirm-live`, global/user/bot kill switches, `/api/stream` (SSE) |
-| `/api/ai/*` & `/api/studio/*` | Model registry, async worker retrain queue, 10-domain Studio CRUD, deployments, 15m PSI drift evaluations, Studio GenAI |
+| `/api/ai/*`, `/api/trading/*`, `/api/journal/*` & `/api/studio/*` | Encrypted OpenAI/Gemini vault, versioned 5-Agent CRUD & candle-close sweeps, 3-Mode Trade Approval Gateway, cross-domain MFE/MAE Trade Journal, 10-domain Studio MLOps & 15m PSI drift |
 | `/api/options/brokers/*` | `GET /supported`, `POST /connect` (`tastytrade`, `tradier`, `ibkr`), `POST /{id}/validate`, `POST /{id}/select-account`, `GET /{id}/balances`, `positions`, `transactions`, `POST /{id}/enable-live`, `disable-live` |
 | `/api/options/scanner` & `/chains/*` | `GET /overview`, `GET/PUT /risk-profile`, `GET/PUT /watchlist`, `GET /scanner`, `GET /chains/{sym}/expirations`, `GET /chains/{sym}`, `POST /contracts/rank`, `GET/PUT /selection/weights`, `POST /selection/weights/calibrate` |
 | `/api/options/strategies/*` & `/signals/*` | Strategy CRUD, `/clone`, `/enable`, `/disable`, `/promote`, `/promote-paper`, `/evaluate`, `GET /signals`, `GET /signals/diagnostics` |
@@ -352,9 +359,9 @@ All state-changing endpoints enforce cookie session auth, email verification, do
 ## 10. Observability, Prometheus Alerts & Grafana Dashboards
 
 - **4 Prometheus Scrape Targets (`infra/prometheus/prometheus.yml`):** `api:8000`, `engine:9101`, `worker:9102`, and `options-engine:9103`.
-- **21 Automated Alert Rules (`infra/prometheus/alerts.yml`):**
+- **22 Automated Alert Rules (`infra/prometheus/alerts.yml`):**
   - *Core & Scalping (10 rules):* `ScalperEngineDown`, `ScalperApiDown`, `ScalperWorkerDown`, `MarketDataFeedStale`, `EmergencyKillSwitchActivated`, `BalanceReconciliationDriftHalt`, `ExchangeReconciliationUnreachable`, `UncertainOrderSubmissionDetected`, `ApiHigh5xxRate`, `WorkerMaintenanceJobFailing`.
-  - *AI Trading Studio MLOps (4 rules):* `StudioModelFeatureDriftHigh`, `StudioModelPredictionDriftHigh`, `StudioModelInferenceErrorCritical`, `StudioMonitoringSweepFailing`.
+  - *AI Trading Studio & LLM Provider Governance (5 rules):* `StudioModelFeatureDriftHigh`, `StudioModelPredictionDriftHigh`, `StudioModelInferenceErrorCritical`, `StudioMonitoringSweepFailing`, `AIProviderHighFailureRate`.
   - *Options Trading & ML Drift (7 rules):* `OptionsEngineDown`, `OptionsRiskHaltTriggered`, `OptionsBrokerErrorSpike`, `OptionsPositionDiscrepancyDetected`, `OptionsUnresolvedUnknownOrder`, `OptionsMlDriftRuleOnlyFallbackActive`, `OptionsMlBrierCalibrationDegraded`.
 - **3 Provisioned Grafana Dashboards (`infra/grafana/dashboards/`):**
   1. `scalper-overview.json` — Scalping engine, market-data latency, risk rejections, and Coinbase reconciliation.
@@ -376,17 +383,22 @@ podman compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 
 # Or with Docker Compose:
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+
+# Optional: include the Managed MetaTrader 5 Desktop UI (noVNC) + TLS Gold Bridge container:
+# (Set MT5_BRIDGE_TOKEN and MT5_VNC_PASSWORD in .env first)
+docker compose --profile mt5 -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
 
 | Local Endpoint | URL / Port | Purpose |
 |---|---|---|
-| **Web Application** | http://localhost:3000 | All 5 domains (Scalping, Options Trading, AI/ML Lab, Market Intel, Admin) |
+| **Web Application** | http://localhost:3000 | All 5 domains (Scalping & Gold, Options Trading, AI/ML Studio, Markets, Admin) |
 | **FastAPI Readiness** | http://localhost:8000/health/ready | TimescaleDB + Redis readiness probe |
 | **Options Subsystem Health** | http://localhost:8000/api/options/health | Live flags, market session, DXLink cache, Account Streamer & Reconciler status |
 | **OpenAPI / Swagger** | http://localhost:8000/api/docs | Interactive REST schema explorer (non-production environments) |
+| **MT5 Desktop UI (`noVNC`)** | http://127.0.0.1:6080 | Browser-based MetaTrader 5 terminal when launched with `--profile mt5` |
 | **Mailpit Web UI** | http://localhost:8025 | Local email inbox (verification links, MFA notices, `16:05 ET` Options RTH Digests) |
 | **Grafana** | http://localhost:3001 | Pre-provisioned Scalping, Studio MLOps, and 12-panel Options dashboards |
-| **Prometheus** | http://localhost:9090 | Scrape targets & 21 safety/drift alert rules |
+| **Prometheus** | http://localhost:9090 | Scrape targets & 22 safety/drift/AI alert rules |
 
 ### Option B — Bare-Metal Local Development (`uv` + `pnpm`)
 
@@ -427,11 +439,11 @@ python -m scalper.cli train-model --days 30 --algorithm xgboost --calibration au
 python -m scalper.options.backtest.importer --file /path/to/opra_quotes.csv --format csv --source opra_csv
 ```
 
-### Automated Test & Security Suite (`650+` Automated Tests)
+### Automated Test & Security Suite (`700+` Automated Tests)
 
 ```bash
-# Backend: Ruff lint/format, strict mypy, 471 unit tests (incl. AST domain boundary),
-# and 143 PostgreSQL/TimescaleDB integration + Alembic downgrade/upgrade tests
+# Backend: Ruff lint/format, strict mypy, 515+ unit tests (incl. AST domain boundary & MT5 bridge),
+# and 150+ PostgreSQL/TimescaleDB integration + Alembic downgrade/upgrade tests
 cd backend
 uv run ruff check src tests alembic
 uv run ruff format --check src tests alembic
@@ -439,7 +451,7 @@ uv run mypy
 TEST_DATABASE_URL=postgresql+asyncpg://scalper:scalper@localhost:5434/scalper_options_test uv run pytest -q
 COINBASE_CONTRACT_TESTS=1 uv run pytest tests/contract
 
-# Frontend: TypeScript typecheck, 36 Vitest UI & security tests, Next.js standalone build, and dependency audit
+# Frontend: TypeScript typecheck, 49 Vitest UI & security tests (17 files), Next.js standalone build, and dependency audit
 cd ../frontend
 pnpm typecheck && pnpm test && pnpm build && pnpm audit
 ```
@@ -469,11 +481,11 @@ mkdocs build --strict            # Static HTML build into ./site
 
 - **Getting Started & Architecture:**
   - **[Documentation Home](docs/index.md)** · **[Installation & Quick Start](docs/getting-started/installation.md)** · **[Environment & Configuration](docs/getting-started/configuration.md)** · **[Onboarding & 5-Domain UI Tour](docs/getting-started/onboarding-and-tour.md)** · **[Comprehensive User & Operator Guide](docs/USER_GUIDE.md)**
-  - **[System Overview & 4-Layer Domain Isolation](docs/architecture/system-overview.md)** · **[Database Schema & Migrations (`0001`–`0018`)](docs/architecture/database-schema.md)** · **[Multi-Instrument Spot & Equities Architecture](docs/multi-instrument-architecture.md)** · **[ADR-001: Exchange Selection](docs/adr/ADR-001-exchange-selection.md)**
+  - **[System Overview & 4-Layer Domain Isolation](docs/architecture/system-overview.md)** · **[Database Schema & Migrations (`0001`–`0021`)](docs/architecture/database-schema.md)** · **[Multi-Instrument Spot & Equities Architecture](docs/multi-instrument-architecture.md)** · **[ADR-001: Exchange Selection](docs/adr/ADR-001-exchange-selection.md)**
 - **Domain Deep Dives (Scalping, Options & AI/ML):**
   - **[Scalping Venues & Market Data](docs/scalping/venues-and-market-data.md)** · **[Scalping Strategies, Indicators & Regime Filters](docs/scalping/strategies-and-indicators.md)** · **[18-Check Risk Engine, OMS & 30s Reconcilers](docs/scalping/risk-execution-and-reconciliation.md)**
   - **[Options Trading Module Architecture](docs/options-trading-architecture.md)** · **[Multi-Broker Adapters & Connected Sandbox Routing](docs/options/brokers-and-sandbox-routing.md)** · **[Scanner, Chains & 6-Factor Contract Selection](docs/options/scanner-chains-and-selection.md)** · **[Options Strategies, 13-Check Risk & OMS](docs/options/strategies-risk-and-oms.md)** · **[Paper Broker, Qualified Backtesting & 8-Gate Readiness](docs/options/paper-backtesting-and-readiness.md)**
   - **[AI Trading Studio Architecture](docs/ai-trading-studio-architecture.md)** · **[ML Experimentation](docs/ml-experimentation-guide.md)** · **[Model Training](docs/model-training-guide.md)** · **[Strategy Lab](docs/strategy-development-guide.md)** · **[Model Deployment](docs/model-deployment-guide.md)** · **[Model Monitoring](docs/model-monitoring-guide.md)** · **[GenAI Studio Guide](docs/genai-studio-guide.md)** · **[AI Providers Vault & Budgets](docs/ai-ml/ai-providers-and-settings.md)** · **[AI Agents & Approval Gateway](docs/ai-ml/ai-agents-and-approval-gateway.md)** · **[Trade Journal & AI Strategy Comparison](docs/ai-ml/trade-journal-and-ai-comparison.md)** · **[Spot Gold (XAU/USD) & MT5 Bridge](docs/scalping/gold-trading-and-mt5.md)** · **[Options AI/ML Research & Drift Fallback](docs/ai-ml/options-ml-and-genai.md)** · **[Developer Guide](docs/DEVELOPER_GUIDE.md)**
 - **API, CLI, Observability & Production Runbooks:**
-  - **[REST & SSE API Reference](docs/reference/api-reference.md)** · **[CLI Utilities & Automated Test Suite](docs/reference/cli-and-testing.md)** · **[Observability, Metrics & 21 Alerts](docs/reference/observability-and-metrics.md)** · **[Release Changelog (`v0.1.0`–`v0.7.8`)](docs/reference/changelog.md)**
+  - **[REST & SSE API Reference](docs/reference/api-reference.md)** · **[CLI Utilities & Automated Test Suite](docs/reference/cli-and-testing.md)** · **[Observability, Metrics & 22 Alerts](docs/reference/observability-and-metrics.md)** · **[Release Changelog (`v0.1.0`–`v0.9.0`)](docs/reference/changelog.md)**
   - **[Linux VPS / Cloud Deployment Guide](docs/operations/DEPLOYMENT.md)** · **[Options Operations, Deployment & Rollback Runbook](docs/options-operations-runbook.md)** · **[Security Architecture & Key Rotation](docs/operations/SECURITY_AND_KEY_ROTATION.md)** · **[Tenant Isolation & Python Sandbox](docs/security-and-code-execution.md)** · **[Backup & Verified Disaster Recovery](docs/operations/BACKUP_AND_RECOVERY.md)** · **[Incident Runbooks & Live Go-Live Checklist](docs/operations/RUNBOOKS_AND_LIVE_CHECKLIST.md)** · **[Risk Disclosure](docs/RISK_DISCLOSURE.md)**

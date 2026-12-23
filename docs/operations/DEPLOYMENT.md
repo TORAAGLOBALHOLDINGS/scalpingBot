@@ -1,6 +1,6 @@
 # Production Deployment Guide (Linux VPS / Cloud)
 
-> **Safety Invariant:** Live trading is **disabled by default** (`SCALPER_LIVE_TRADING_ENABLED=false`) across every environment template and container configuration. Deploying to production keeps the platform in paper and Coinbase sandbox order-preview modes until an operator deliberately enables the environment flag AND a user completes the 8-check live preflight + explicit risk confirmation.
+> **Safety Invariant:** Live trading is **disabled by default** via two independent server flags (`SCALPER_LIVE_TRADING_ENABLED=false` for Scalping/Gold and `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=false` for Options) across every environment template and container configuration. Deploying to production keeps the platform in paper and sandbox order-preview modes until an operator deliberately enables the domain environment flag AND a user completes the 8-check live preflight (or 8-Gate Options Readiness Scorecard), TOTP MFA, and explicit typed risk confirmation.
 
 ---
 
@@ -16,7 +16,7 @@
   ```
 - **Firewall (UFW / Cloud Security Group):**
   - Inbound: `22/tcp` (SSH, restricted to operator IPs), `80/tcp` (HTTP ACME redirect), `443/tcp` & `443/udp` (HTTPS / HTTP/3 via Caddy).
-  - Block all external inbound traffic to `5432`, `6379`, `8000`, `3000`, `3001`, `9090`, `9101`, `9102`. (In `docker-compose.prod.yml`, Prometheus and Grafana bind strictly to `127.0.0.1` for SSH-tunneled operator access.)
+  - Block all external inbound traffic to `5432`, `6080`, `6379`, `8000`, `8443`, `3000`, `3001`, `9090`, `9101`, `9102`, `9103`. (In `docker-compose.prod.yml`, Prometheus, Grafana, and the optional `mt5-bridge` `noVNC` port `6080` bind strictly to `127.0.0.1` for SSH-tunneled operator access.)
 
 ---
 
@@ -100,7 +100,26 @@ Scalper ships separate templates under `env/` for each rollout stage:
    git fetch --tags && git checkout <release-tag>
    docker compose -f docker-compose.yml -f docker-compose.prod.yml build
    ```
-3. Apply migrations and roll containers (`engine` drains gracefully within `stop_grace_period: 20s` and reconciles open orders from Coinbase on startup before evaluating strategies):
+3. Apply migrations and roll containers (`engine` and `options-engine` drain gracefully within `stop_grace_period: 20s` and reconcile open orders on startup before evaluating strategies):
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
    ```
+
+---
+
+## 5. Optional Managed MetaTrader 5 Desktop UI & Gold Bridge (`--profile mt5`, `v0.9.0`)
+
+For live `24/5` Spot Gold (`XAU/USD`) streaming and execution against an MT5 broker, provision an **`x86_64` (`amd64`)** Linux VPS so Wine executes `terminal64.exe` natively without emulation overhead:
+
+1. Generate strong secrets in `.env`:
+   - `MT5_BRIDGE_TOKEN` (`>= 16` random chars via `openssl rand -hex 32`)
+   - `MT5_VNC_PASSWORD` (`>= 8` chars)
+2. Launch with `--profile mt5`:
+   ```bash
+   docker compose --profile mt5 -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+   ```
+3. Tunnel `noVNC` over SSH (`127.0.0.1:6080` is never exposed on `0.0.0.0` or Caddy):
+   ```bash
+   ssh -L 6080:127.0.0.1:6080 operator@app.yourdomain.com
+   ```
+   Open `http://127.0.0.1:6080/vnc.html?autoconnect=true&resize=scale` locally, authenticate your broker inside the MT5 Desktop UI, and click **Link Bridge to Encrypted Vault** in `https://app.yourdomain.com/dashboard/settings`.

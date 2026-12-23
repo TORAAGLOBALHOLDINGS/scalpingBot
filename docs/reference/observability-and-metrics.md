@@ -1,4 +1,4 @@
-# Observability, Prometheus Metrics & 21 Alert Rules
+# Observability, Prometheus Metrics & 22 Alert Rules
 
 Scalper ships a complete, pre-wired observability stack using **Structured JSON Logging (`structlog`)**, **Prometheus**, **Alertmanager**, and **Grafana**—with public `/metrics` strictly blocked (`HTTP 403`) at the Caddy reverse proxy edge.
 
@@ -15,7 +15,7 @@ Scalper ships a complete, pre-wired observability stack using **Structured JSON 
 
 ---
 
-## 2. All 21 Automated Prometheus Alert Rules (`infra/prometheus/alerts.yml`)
+## 2. All 22 Automated Prometheus Alert Rules (`infra/prometheus/alerts.yml`)
 
 ### Group A — Core Infrastructure & Scalping Safety (10 Rules)
 
@@ -32,14 +32,15 @@ Scalper ships a complete, pre-wired observability stack using **Structured JSON 
 | `ApiHigh5xxRate` | `warning` | HTTP `5xx` ratio `> 2%` over `5m` | Inspect `scalper-api` structured error logs |
 | `WorkerMaintenanceJobFailing` | `warning` | Background maintenance failure increase | Check TimescaleDB/venue REST reachability in `scalper-worker` |
 
-### Group B — AI Trading Studio MLOps Drift (4 Rules)
+### Group B — AI Trading Studio MLOps & LLM Provider Governance (5 Rules)
 
 | Alert Name | Severity | Trigger Condition | Operational Meaning & Action |
 |---|---|---|---|
-| `StudioModelFeatureDriftHigh` | `warning` | `scalper_studio_max_feature_psi >= 0.25` | Input feature distribution shifted vs. training quintiles |
-| `StudioModelPredictionDriftHigh` | `warning` | `scalper_studio_prediction_psi >= 0.25` | Calibrated output probability distribution shifted |
-| `StudioModelInferenceErrorCritical` | `critical` | Studio inference error rate `> 5%` | Inspect pure-JSON artifact or auto-suspended deployment |
-| `StudioMonitoringSweepFailing` | `warning` | 15-minute Studio monitoring job error | Inspect `scalper-worker` monitoring logs |
+| `StudioModelFeatureDriftHigh` | `warning` | `scalper_studio_deployment_max_feature_psi > 0.25` for `5m` | Input feature distribution shifted vs. training quintiles |
+| `StudioModelPredictionDriftHigh` | `warning` | `scalper_studio_deployment_prediction_psi > 0.25` for `5m` | Calibrated output probability distribution shifted |
+| `StudioModelInferenceErrorCritical` | `critical` | `scalper_studio_monitoring_breaches_total{code="inference_error_rate_high"}` increase | Inspect pure-JSON artifact or auto-suspended deployment |
+| `StudioMonitoringSweepFailing` | `warning` | 15-minute Studio monitoring job error in `30m` | Inspect `scalper-worker` monitoring logs |
+| `AIProviderHighFailureRate` | `warning` | `increase(scalper_ai_provider_failures_total[15m]) > 3` for `1m` | OpenAI/Gemini API failure spike (`timeout`, `rate_limited`, `auth_failed`); deterministic engines & `RiskEngine` remain unaffected |
 
 ### Group C — Dedicated Options Trading & ML Fallback (7 Rules)
 

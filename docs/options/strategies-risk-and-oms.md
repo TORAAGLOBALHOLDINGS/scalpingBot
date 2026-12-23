@@ -53,13 +53,20 @@ Evaluated on every `options-engine` tick across all open positions (`PAPER` and 
 2. **Percentage Stop Threshold** (`mark_bid <= entry * (1 - stop_loss_pct / 100)` — submits a marketable `sell_to_close` limit order against live `bid`; never presented as a guaranteed fill price)
 3. **Underlying Price Invalidation** (spot breaches strategy's `0.25 * ATR`-buffered invalidation level)
 4. **Time-Based Max Hold Exit** (`minutes_held >= max_hold_minutes`)
-5. **Mandatory End-of-Day Liquidation** (`15:45 ET` regular session / `12:45 ET` early-close when `allow_overnight == false`)
+5. **Mandatory End-of-Day & Prior-Session Open Liquidation** (`15:45 ET` regular session / `12:45 ET` early-close when `allow_overnight == false`, plus immediate liquidation at the next market open if a prior-session position remained open across an outage or session boundary as of `v0.9.0`)
 6. **Manual 1-Click Close & Emergency Close-All** (`/dashboard/options/positions`)
+
+!!! note "RTH Open-Session Exit Gating & Working-Close Deduplication (`v0.9.0`)"
+    Automated `SELL_TO_CLOSE` submissions inside `scalper-options-engine` execute strictly when `session_state == "open"` and automatically skip any position that already has an active working `SELL_TO_CLOSE` order—eliminating off-hours quote-rejection churn and duplicate close attempts.
 
 ---
 
 ## 4. Options OMS & Real-Time `OptionsReconciler`
 
 - **Lifecycle State Machine**: `pending_submit -> submitted -> accepted -> partially_filled -> filled | canceled | rejected | expired | unknown`.
+- **Savepoint-Isolated Submissions & Orphaned `PENDING_SUBMIT` Auto-Recovery (`v0.9.0`)**:
+  - `OptionsOrderManager.submit_order` stages new `PENDING_SUBMIT` orders inside a nested SQLAlchemy savepoint (`db.begin_nested()`) and handles `TimeoutError` cleanly on preflight `dry_run_order` across both connected sandbox and live paths—preventing stranded `PENDING_SUBMIT` rows without expiring outer ORM instances.
+  - `OptionsPaperBroker.reconcile_resting` automatically cancels any historical orphaned `PENDING_SUBMIT` paper orders (`paper_orphaned_pending_canceled`) so duplicate-working-order checks can never deadlock future entries.
+- **Paper-Soak Profile Defaults (`PAPER_SOAK_PROFILE_TUNING`, `v0.9.0`)**: Supports higher-throughput paper evaluation (`max_paper_trades_per_day = 4`, `max_open_positions = 2`, `max_quote_age_seconds = 12`) while keeping `LIVE` mode strictly bound to conservative `max_trades_per_day`.
 - **HMAC-Signed Preview Token**: Manual & live submissions require a fresh cryptographic preview token (`POST /api/options/orders/preview`) binding contract, side, quantity, limit price, 13-check verdict, and broker dry-run fees.
 - **Dual Event-Driven + 60s Reconciliation**: Combines tastytrade **Account Streamer WebSocket** push events (`Order`, `CurrentPosition`, `AccountBalance`) with 60-second REST reconciliation sweeps (`POST /api/options/orders/reconcile`), automatically resolving `UNKNOWN` orders and raising `OptionsPositionDiscrepancyDetected` if broker vs. local contract counts ever diverge.

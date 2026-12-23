@@ -1,4 +1,4 @@
-# Database Schema & Alembic Migrations (`0001`–`0018`)
+# Database Schema & Alembic Migrations (`0001`–`0021`)
 
 Scalper uses **PostgreSQL 16 + TimescaleDB** managed via **SQLAlchemy 2.0 Async (`asyncpg`)** and **Alembic**. Every migration is continuously verified in CI for:
 
@@ -7,7 +7,7 @@ Scalper uses **PostgreSQL 16 + TimescaleDB** managed via **SQLAlchemy 2.0 Async 
 
 ---
 
-## 1. Migration Lineage Overview (`0001`–`0018`)
+## 1. Migration Lineage Overview (`0001`–`0021`)
 
 | Revision | Domain | Summary of Schema Additions |
 |---|---|---|
@@ -20,6 +20,9 @@ Scalper uses **PostgreSQL 16 + TimescaleDB** managed via **SQLAlchemy 2.0 Async 
 | `0016_options_trading` | Options Trading — OMS, Paper & Ledger | `options_paper_accounts`, `options_strategies`, `options_strategy_versions`, `options_signals`, `options_orders`, `options_order_events`, `options_fills`, `options_positions`, `options_trades`, `options_risk_events`, `options_trade_journals`, `options_performance_snapshots` |
 | `0017_options_research` | Options Trading — Backtest & ML | `options_backtest_runs`, `options_backtest_results`, `options_ml_experiments`, `options_ml_models`, `options_model_deployments` |
 | `0018_options_underlying_bars` | Options Trading — Durable 5m RTH Bars | `options_underlying_bars` (TimescaleDB hypertable archiving intraday underlying OHLCV + traded volume + VWAP bars) |
+| `0019_ai_providers_and_agents` | AI Providers Vault & Versioned 5-Agent Orchestrator | `ai_provider_credentials` (`KeyRing` AES-256-GCM), `ai_provider_settings`, `ai_usage_records`, `ai_agents`, `ai_agent_versions`, `ai_agent_runs`, `ai_trade_decisions`, `ai_trade_reviews` |
+| `0020_seed_gold_intraday` | Spot Gold (`XAU/USD`) Strategy Seed | Idempotently seeds the 8-setup multi-timeframe `gold_intraday` strategy row into `strategies` |
+| `0021_trade_journal_entries` | Cross-Domain Automatic Trade Journal | `trade_journal_entries` unifying closed Spot, Gold, and Options trades with stored-data MFE/MAE excursions, entry slippage (bps), trader notes, and advisory `TradeReviewAgent` linkage |
 
 ---
 
@@ -112,3 +115,19 @@ erDiagram
 | **Strategies & Signal Funnel (`0016`)** | `options_strategies`, `options_strategy_versions`, `options_signals` | 4 canonical + cloned experimental strategies (`is_experimental` hard-blocks live enablement), immutable version history, and full signal funnel attribution (`paper_order_submitted`, `portfolio_limit_reached`, `no_eligible_contract`, `ml_vetoed`, `risk_rejected`, `fallback_rules_only`) |
 | **OMS, Paper & Ledger (`0016`)** | `options_paper_accounts`, `options_orders`, `options_order_events`, `options_fills`, `options_positions`, `options_trades`, `options_risk_events`, `options_trade_journals`, `options_performance_snapshots` | Pre-persisted `client_order_id`, connected sandbox/live `brokerage_account_id` + `broker_order_id` (`v0.7.8`), `T+1` paper cash settlement queue, mark-to-bid open positions, exit-reason attribution, trade journal entries, and daily `16:05 ET` rollups |
 | **Backtesting & Options ML (`0017`)** | `options_backtest_runs`, `options_backtest_results`, `options_ml_experiments`, `options_ml_models`, `options_model_deployments` | Explicit `data_quality` (`qualified_historical_chains` vs. `approximation_synthetic`) and `is_approximation` flags; pure-JSON purged walk-forward RTH ML models with reference PSI quantiles and Champion/Challenger lineage |
+
+---
+
+## 6. AI Provider Vault, Versioned Agents & Cross-Domain Trade Journal Tables (`0019`–`0021`)
+
+All 9 tables added in migrations `0019`–`0021` enforce per-user tenant ownership (`user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE`) and fixed-point `NUMERIC(38, 18)` financial/cost columns:
+
+| Table | Purpose & Key Invariants |
+|---|---|
+| `ai_provider_credentials` | Per-user `KeyRing` AES-256-GCM encrypted API keys for `openai` and `gemini` (`aad = ai_provider:{user_id}:{provider}`, masked prefix/last-4 display, never decrypted back to the browser) |
+| `ai_provider_settings` | Default & opt-in fallback provider/model, `max_tokens_per_request`, `max_requests_per_minute`, `daily_spend_limit_usd`, `monthly_spend_limit_usd`, and `request_timeout_seconds` |
+| `ai_usage_records` | Metered `prompt_tokens`, `completion_tokens`, `estimated_cost_usd`, `latency_ms`, and sanitized error codes per LLM invocation |
+| `ai_agents` & `ai_agent_versions` | Reusable 5-type AI agent definitions (`gold_day_trading`, `options_trading`, `market_intelligence`, `strategy_evaluation`, `trade_review`), operating mode (`analysis_only`, `paper`, `live`), per-agent budget caps, and immutable version snapshots (`v1`, `v2`, …) |
+| `ai_agent_runs` | Execution log capturing trigger type (`manual`, `candle_close`, `trade_close`), compact input context hash, structured output JSON, token usage, and cost |
+| `ai_trade_decisions` | Validated structured trade proposals with `expires_at`, independent deterministic risk assessment verdict (`approved` / `rejected` + reasons), and 3-mode approval lifecycle (`pending_approval`, `approved`, `rejected`, `executed`, `expired`) |
+| `trade_journal_entries` & `ai_trade_reviews` | Auto-synchronized closed Spot, Gold, and Options trades (`unique (user_id, source_domain, source_trade_id)`) storing stored-bar MFE/MAE, entry slippage (bps), user notes/tags, and read-only advisory post-trade critiques |
