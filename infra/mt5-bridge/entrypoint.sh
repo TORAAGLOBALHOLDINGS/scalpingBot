@@ -102,11 +102,11 @@ bootstrap_wine_stack() {
   fi
 
   if [[ -f "${WIN_PY_DIR}/python.exe" && ! -d "${WIN_PY_DIR}/Lib/site-packages/MetaTrader5" ]]; then
-    echo "[mt5-bridge] Bootstrapping pip + MetaTrader5 wheel under Wine..."
-    if ! wine "${WIN_PY_DIR}/python.exe" -m pip --version >/dev/null 2>&1; then
-      wine "${WIN_PY_DIR}/python.exe" "Z:\\opt\\installers\\get-pip.py" --no-warn-script-location || true
+    echo "[mt5-bridge] Bootstrapping pip + numpy<2 + MetaTrader5 wheel under Wine..."
+    if [[ ! -d "${WIN_PY_DIR}/Lib/site-packages/pip" ]]; then
+      script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\installers\\\\get-pip.py\" --no-warn-script-location" /dev/null || true
     fi
-    wine "${WIN_PY_DIR}/python.exe" -m pip install --no-cache-dir --prefer-binary --no-warn-script-location MetaTrader5 || true
+    script -qfc "wine \"${WIN_PY_DIR}/python.exe\" -m pip install --no-cache-dir --prefer-binary --no-warn-script-location \"numpy<2\" MetaTrader5" /dev/null || true
   fi
 
   if [[ ! -f "${MT5_EXE}" ]]; then
@@ -148,7 +148,7 @@ bootstrap_wine_stack() {
 
     if [[ -f "${WIN_PY_DIR}/python.exe" && -f "${MT5_EXE}" ]] && ! pgrep -f "wine_mt5_worker.py" >/dev/null 2>&1; then
       echo "[mt5-bridge] Starting Wine MetaTrader5 IPC worker on 127.0.0.1:18861..."
-      wine "${WIN_PY_DIR}/python.exe" "Z:\\opt\\mt5-bridge\\wine_mt5_worker.py" >/tmp/wine_mt5_worker.log 2>&1 &
+      script -qfc "wine \"${WIN_PY_DIR}/python.exe\" \"Z:\\\\opt\\\\mt5-bridge\\\\wine_mt5_worker.py\"" /tmp/wine_mt5_worker.log </dev/null >/dev/null 2>&1 &
     fi
     sleep 10
   done
