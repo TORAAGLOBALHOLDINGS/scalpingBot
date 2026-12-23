@@ -623,102 +623,109 @@ class OptionsOrderManager:
         sandbox_routed = (
             pf.trading_mode is OptionsTradingMode.PAPER and self._is_sandbox_broker_routed(acct)
         )
-        # Persist order in PENDING_SUBMIT BEFORE any paper/broker execution call!
-        order = OptionsOrder(
-            user_id=user.id,
-            trading_mode=pf.trading_mode,
-            brokerage_account_id=(
-                acct.id
-                if (
-                    acct is not None
-                    and (pf.trading_mode is OptionsTradingMode.LIVE or sandbox_routed)
-                )
-                else None
-            ),
-            paper_account_id=(
-                paper_acct.id
-                if pf.trading_mode is OptionsTradingMode.PAPER and paper_acct
-                else None
-            ),
-            strategy_id=strategy_id,
-            client_order_id=client_order_id,
-            preview_token_hash=tok_hash,
-            occ_symbol=occ.padded(),
-            underlying_symbol=occ.root,
-            option_right=occ.right,
-            strike=occ.strike,
-            expiration_date=occ.expiration,
-            multiplier=100,
-            action=parsed_action,
-            order_type=parsed_type,
-            time_in_force=parsed_tif,
-            quantity=quantity,
-            filled_quantity=0,
-            limit_price=limit_price,
-            estimated_fees=decision.estimated_fees,
-            realized_fees=Decimal(0),
-            status=OptionsOrderStatus.PENDING_SUBMIT,
-            profit_target_pct=profit_target_pct,
-            stop_threshold_pct=stop_threshold_pct,
-            underlying_invalidation_price=underlying_invalidation_price,
-            max_hold_minutes=max_hold_minutes,
-            submitted_at=ts,
-            raw_broker={"close_reason": close_reason} if close_reason else {},
-        )
-        self.db.add(order)
-        await self.db.flush()
-
-        self.db.add(
-            OptionsOrderEvent(
+        # Persist order in PENDING_SUBMIT inside a SAVEPOINT so any unhandled exception rolls back
+        # ONLY the half-submitted order/events without expiring outer ORM objects in engine loops!
+        async with self.db.begin_nested():
+            order = OptionsOrder(
                 user_id=user.id,
-                order_id=order.id,
-                from_status=None,
-                to_status=OptionsOrderStatus.PENDING_SUBMIT.value,
-                event_type="order_created",
-                message=(
-                    f"Persisted {pf.trading_mode.value} {parsed_action.value} "
-                    f"{quantity}x {occ.padded()} @ {limit_price}"
+                trading_mode=pf.trading_mode,
+                brokerage_account_id=(
+                    acct.id
+                    if (
+                        acct is not None
+                        and (pf.trading_mode is OptionsTradingMode.LIVE or sandbox_routed)
+                    )
+                    else None
                 ),
-                payload={"client_order_id": client_order_id},
+                paper_account_id=(
+                    paper_acct.id
+                    if pf.trading_mode is OptionsTradingMode.PAPER and paper_acct
+                    else None
+                ),
+                strategy_id=strategy_id,
+                client_order_id=client_order_id,
+                preview_token_hash=tok_hash,
+                occ_symbol=occ.padded(),
+                underlying_symbol=occ.root,
+                option_right=occ.right,
+                strike=occ.strike,
+                expiration_date=occ.expiration,
+                multiplier=100,
+                action=parsed_action,
+                order_type=parsed_type,
+                time_in_force=parsed_tif,
+                quantity=quantity,
+                filled_quantity=0,
+                limit_price=limit_price,
+                estimated_fees=decision.estimated_fees,
+                realized_fees=Decimal(0),
+                status=OptionsOrderStatus.PENDING_SUBMIT,
+                profit_target_pct=profit_target_pct,
+                stop_threshold_pct=stop_threshold_pct,
+                underlying_invalidation_price=underlying_invalidation_price,
+                max_hold_minutes=max_hold_minutes,
+                submitted_at=ts,
+                raw_broker={"close_reason": close_reason} if close_reason else {},
             )
-        )
-        await self._record_risk_event(
-            user, pf.trading_mode, occ.padded(), parsed_action.value, decision, order_id=order.id
-        )
-        await self.db.flush()
+            self.db.add(order)
+            await self.db.flush()
 
-        if pf.trading_mode is OptionsTradingMode.PAPER:
-            assert paper_acct is not None
-            proceed_paper = True
-            if sandbox_routed and acct is not None:
-                proceed_paper = await self._execute_sandbox_broker_order(
-                    user, acct, order, parsed_tif, ts
+            self.db.add(
+                OptionsOrderEvent(
+                    user_id=user.id,
+                    order_id=order.id,
+                    from_status=None,
+                    to_status=OptionsOrderStatus.PENDING_SUBMIT.value,
+                    event_type="order_created",
+                    message=(
+                        f"Persisted {pf.trading_mode.value} {parsed_action.value} "
+                        f"{quantity}x {occ.padded()} @ {limit_price}"
+                    ),
+                    payload={"client_order_id": client_order_id},
                 )
-            if proceed_paper:
-                await self.paper_broker.execute_or_rest_order(
-                    self.db, paper_acct, order, quote, limits, now=ts
-                )
-        else:
-            await self._execute_live_order(user, acct, order, parsed_tif, ts)
+            )
+            await self._record_risk_event(
+                user,
+                pf.trading_mode,
+                occ.padded(),
+                parsed_action.value,
+                decision,
+                order_id=order.id,
+            )
+            await self.db.flush()
 
-        record_audit(
-            self.db,
-            action="options.order.submit",
-            user_id=user.id,
-            entity_type="options_order",
-            entity_id=order.id,
-            ip_address=self.ip,
-            request_id=self.request_id,
-            details={
-                "trading_mode": pf.trading_mode.value,
-                "occ_symbol": occ.padded(),
-                "action": parsed_action.value,
-                "quantity": quantity,
-                "limit_price": str(limit_price),
-                "status": order.status.value,
-                "broker_order_id": order.broker_order_id,
-            },
-        )
+            if pf.trading_mode is OptionsTradingMode.PAPER:
+                assert paper_acct is not None
+                proceed_paper = True
+                if sandbox_routed and acct is not None:
+                    proceed_paper = await self._execute_sandbox_broker_order(
+                        user, acct, order, parsed_tif, ts
+                    )
+                if proceed_paper:
+                    await self.paper_broker.execute_or_rest_order(
+                        self.db, paper_acct, order, quote, limits, now=ts
+                    )
+            else:
+                await self._execute_live_order(user, acct, order, parsed_tif, ts)
+
+            record_audit(
+                self.db,
+                action="options.order.submit",
+                user_id=user.id,
+                entity_type="options_order",
+                entity_id=order.id,
+                ip_address=self.ip,
+                request_id=self.request_id,
+                details={
+                    "trading_mode": pf.trading_mode.value,
+                    "occ_symbol": occ.padded(),
+                    "action": parsed_action.value,
+                    "quantity": quantity,
+                    "limit_price": str(limit_price),
+                    "status": order.status.value,
+                    "broker_order_id": order.broker_order_id,
+                },
+            )
         await self.db.commit()
         await self.db.refresh(order)
         return order, False
@@ -755,7 +762,7 @@ class OptionsOrderManager:
                     time_in_force=tif,
                 )
                 can_submit_close = dry_close.approved
-            except BrokerError:
+            except (TimeoutError, BrokerError):
                 can_submit_close = False
 
             if can_submit_close:
@@ -844,7 +851,7 @@ class OptionsOrderManager:
                 limit_price=order.limit_price,
                 time_in_force=tif,
             )
-        except BrokerError as exc:
+        except (TimeoutError, BrokerError) as exc:
             prev = order.status
             order.status = OptionsOrderStatus.REJECTED
             order.rejection_reason = f"sandbox_dry_run_failed:{str(exc)[:180]}"
@@ -1023,7 +1030,7 @@ class OptionsOrderManager:
                 limit_price=order.limit_price,
                 time_in_force=tif,
             )
-        except BrokerError as exc:
+        except (TimeoutError, BrokerError) as exc:
             prev = order.status
             order.status = OptionsOrderStatus.REJECTED
             order.rejection_reason = f"dry_run_failed:{str(exc)[:180]}"
@@ -1241,7 +1248,7 @@ class OptionsOrderManager:
                     time_in_force=order.time_in_force,
                 )
                 order.broker_order_id = snap.broker_order_id
-            except BrokerError:
+            except (TimeoutError, BrokerError):
                 pass
             order.limit_price = new_limit_price
         else:
@@ -1318,7 +1325,7 @@ class OptionsOrderManager:
                 await self.live_executor.cancel_order(
                     acct_for_cancel.broker_account_number, order.broker_order_id
                 )
-            except BrokerError:
+            except (TimeoutError, BrokerError):
                 pass
 
         prev = order.status

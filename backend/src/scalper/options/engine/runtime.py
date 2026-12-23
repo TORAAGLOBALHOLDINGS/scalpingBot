@@ -55,11 +55,13 @@ from scalper.options.marketdata.redis_bus import (
     read_options_reconcile_status_from_redis,
 )
 from scalper.options.oms.order_manager import OptionsOrderManager, derive_preview_secret
+from scalper.options.oms.state_machine import WORKING_ORDER_STATUSES
 from scalper.options.persistence.models import (
     OptionsBrokerageAccount,
     OptionsContract,
     OptionsMlModel,
     OptionsModelDeployment,
+    OptionsOrder,
     OptionsPerformanceSnapshot,
     OptionsPosition,
     OptionsSignal,
@@ -463,63 +465,90 @@ async def run_options_engine_cycle(
                     )
 
         # Progress working paper orders & contract expirations
-        await oms.paper_broker.evaluate_working_orders(db, user.id, prof, cache, now=ts)
-        await oms.paper_broker.expire_positions(db, user.id, prof, cache, now=ts)
-
-        # 1. Exit management on open positions (always active regardless of strategy toggle!)
-        open_positions = list(
-            (
-                await db.execute(
-                    select(OptionsPosition).where(
-                        OptionsPosition.user_id == user.id,
-                        OptionsPosition.status == OptionsPositionStatus.OPEN,
-                    )
-                )
-            ).scalars()
+        progressed_orders = await oms.paper_broker.evaluate_working_orders(
+            db, user.id, prof, cache, now=ts
         )
-        for pos in open_positions:
-            oq = cache.get_option_quote(pos.occ_symbol)
-            uq = cache.get_underlying_quote(pos.underlying_symbol)
-            view = OpenOptionPositionView(
-                occ_symbol=pos.occ_symbol,
-                underlying_symbol=pos.underlying_symbol,
-                right=pos.option_right,
-                quantity=pos.quantity,
-                entry_price=pos.avg_entry_price,
-                opened_at=pos.opened_at,
-                profit_target_pct=pos.profit_target_pct,
-                stop_threshold_pct=pos.stop_threshold_pct,
-                underlying_invalidation_price=pos.underlying_invalidation_price,
-                max_hold_minutes=pos.max_hold_minutes,
+        expired_positions = await oms.paper_broker.expire_positions(
+            db, user.id, prof, cache, now=ts
+        )
+        if progressed_orders > 0 or expired_positions > 0:
+            await db.commit()
+            stats["working_orders_progressed"] = (
+                stats.get("working_orders_progressed", 0) + progressed_orders
             )
-            exit_sig = evaluate_option_exit(
-                view,
-                current_bid=oq.bid if oq is not None else None,
-                underlying_price=uq.mark if uq is not None else None,
-                now=ts,
-                allow_overnight=prof.allow_overnight,
-                force_exit_time=prof.force_exit_time,
-                timezone=prof.timezone,
+
+        # 1. Exit management on open positions (active during RTH open regardless of strategy
+        # toggle; skipped when exchange session is closed so stale post-close OPRA quotes never
+        # spam rejected exit orders overnight)
+        if session_state == "open":
+            open_positions = list(
+                (
+                    await db.execute(
+                        select(OptionsPosition).where(
+                            OptionsPosition.user_id == user.id,
+                            OptionsPosition.status == OptionsPositionStatus.OPEN,
+                        )
+                    )
+                ).scalars()
             )
-            if exit_sig is not None:
-                try:
-                    await oms.close_position(
-                        user,
-                        pos.id,
-                        limit_price=exit_sig.limit_price,
-                        quantity=exit_sig.quantity,
-                        close_reason=exit_sig.reason.value,
-                        now=ts,
+            working_close_symbols = set(
+                (
+                    await db.execute(
+                        select(OptionsOrder.occ_symbol).where(
+                            OptionsOrder.user_id == user.id,
+                            OptionsOrder.action == OptionsOrderAction.SELL_TO_CLOSE,
+                            OptionsOrder.status.in_(tuple(WORKING_ORDER_STATUSES)),
+                        )
                     )
-                    OPTIONS_ENGINE_EXITS.labels(reason=exit_sig.reason.value).inc()
-                    stats["exits_submitted"] += 1
-                except Exception as exc:
-                    log.warning(
-                        "options_engine_exit_failed",
-                        occ=pos.occ_symbol,
-                        reason=exit_sig.reason.value,
-                        error=str(exc)[:160],
-                    )
+                ).scalars()
+            )
+            for pos in open_positions:
+                if pos.occ_symbol in working_close_symbols:
+                    stats["exits_already_working"] = stats.get("exits_already_working", 0) + 1
+                    continue
+                oq = cache.get_option_quote(pos.occ_symbol)
+                uq = cache.get_underlying_quote(pos.underlying_symbol)
+                view = OpenOptionPositionView(
+                    occ_symbol=pos.occ_symbol,
+                    underlying_symbol=pos.underlying_symbol,
+                    right=pos.option_right,
+                    quantity=pos.quantity,
+                    entry_price=pos.avg_entry_price,
+                    opened_at=pos.opened_at,
+                    profit_target_pct=pos.profit_target_pct,
+                    stop_threshold_pct=pos.stop_threshold_pct,
+                    underlying_invalidation_price=pos.underlying_invalidation_price,
+                    max_hold_minutes=pos.max_hold_minutes,
+                )
+                exit_sig = evaluate_option_exit(
+                    view,
+                    current_bid=oq.bid if oq is not None else None,
+                    underlying_price=uq.mark if uq is not None else None,
+                    now=ts,
+                    allow_overnight=prof.allow_overnight,
+                    force_exit_time=prof.force_exit_time,
+                    timezone=prof.timezone,
+                )
+                if exit_sig is not None:
+                    try:
+                        await oms.close_position(
+                            user,
+                            pos.id,
+                            limit_price=exit_sig.limit_price,
+                            quantity=exit_sig.quantity,
+                            close_reason=exit_sig.reason.value,
+                            now=ts,
+                        )
+                        working_close_symbols.add(pos.occ_symbol)
+                        OPTIONS_ENGINE_EXITS.labels(reason=exit_sig.reason.value).inc()
+                        stats["exits_submitted"] += 1
+                    except Exception as exc:
+                        log.warning(
+                            "options_engine_exit_failed",
+                            occ=pos.occ_symbol,
+                            reason=exit_sig.reason.value,
+                            error=str(exc)[:160],
+                        )
 
         # 1b. Automated 16:05 ET (or 13:05 ET early-close) daily performance snapshot & RTH digest
         due_rollup, snap_date = should_run_post_market_rollup(ts)
