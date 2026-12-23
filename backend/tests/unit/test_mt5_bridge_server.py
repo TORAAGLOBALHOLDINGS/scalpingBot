@@ -409,3 +409,25 @@ async def test_bridge_session_header_auth_and_bootstrap_status_propagation(tmp_p
         health_resp = await hc.get("/health")
         assert health_resp.status_code == 200
         assert health_resp.json()["bootstrap_stage"] == "mt5_install"
+
+    # Slow / modal-blocked IPC must NOT block /health beyond 1.5s
+    class _SlowIpcBackend(FakeWineIpcBackend):
+        async def get_session(self) -> dict[str, Any]:
+            await asyncio.sleep(5.0)
+            return {}
+
+    slow_app = create_mt5_bridge_app(
+        bridge_token=TEST_TOKEN,
+        backend=_SlowIpcBackend(),
+        bootstrap_status_file=str(status_file),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=slow_app),
+        base_url="https://mt5-bridge:8443",
+    ) as slow_hc:
+        t0 = asyncio.get_running_loop().time()
+        slow_health = await slow_hc.get("/health")
+        elapsed = asyncio.get_running_loop().time() - t0
+        assert slow_health.status_code == 200
+        assert slow_health.json()["status"] == "degraded"
+        assert elapsed < 2.5

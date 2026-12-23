@@ -399,7 +399,7 @@ def create_mt5_bridge_app(
     async def health() -> dict[str, Any]:
         boot = _read_bootstrap_status(bootstrap_status_file)
         try:
-            sess = await ipc.get_session()
+            sess = await asyncio.wait_for(ipc.get_session(), timeout=1.5)
             return {
                 "status": "ok",
                 "bridge_version": BRIDGE_VERSION,
@@ -410,11 +410,11 @@ def create_mt5_bridge_app(
                 "novnc_ready": bool(check_novnc()),
                 "bootstrap_stage": boot.get("stage"),
             }
-        except BridgeBackendError:
+        except (BridgeBackendError, TimeoutError):
             return {
                 "status": "degraded",
                 "bridge_version": BRIDGE_VERSION,
-                "terminal_running": False,
+                "terminal_running": bool(boot.get("terminal_running", False)),
                 "ipc_connected": False,
                 "logged_in": False,
                 "trade_allowed": False,
