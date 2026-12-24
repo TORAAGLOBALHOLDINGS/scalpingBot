@@ -67,6 +67,10 @@ from scalper.strategies.gold_intraday import (
     GoldIntradayStrategy,
     GoldSetupStyle,
 )
+from scalper.strategies.gold_velocity_scalper import (
+    GoldVelocityScalperParams,
+    GoldVelocityScalperStrategy,
+)
 from scalper.strategies.smc_pro_gold import SmcProGoldParams, SmcProGoldStrategy
 
 log = get_logger("agents.context_builder")
@@ -630,6 +634,69 @@ class MarketContextBuilder:
                         "strategy": f"smc_pro_v3 [{grade} · {conf}%]",
                         "triggered": False,
                         "blocked_reasons": [str(x) for x in raw_blocks[:4]],
+                    },
+                )
+
+            # Evaluate Gold Velocity & Squeeze Impulse Scalper on the live Gold bars
+            vel_params = GoldVelocityScalperParams(
+                session_filter="any_open",
+                history_bars=max(120, len(candles)),
+            )
+            vel_strat = GoldVelocityScalperStrategy(vel_params, settings)
+            vel_eng = FeatureEngine(symbol=candles[-1].symbol, cfg=vel_params.feature_config())
+            for c in candles:
+                vel_eng.update(c)
+            vel_ctx = vel_eng.context(
+                None,
+                feed_live=(quote.freshness_seconds <= 120.0),
+                now=candles[-1].close_time,
+            )
+            vel_ctx = StrategyMarketContext(
+                symbol=vel_ctx.symbol,
+                ts=vel_ctx.ts,
+                bars=vel_ctx.bars,
+                close=vel_ctx.close,
+                candle_complete=True,
+                feed_live=vel_ctx.feed_live,
+                ema_fast=vel_ctx.ema_fast,
+                ema_slow=vel_ctx.ema_slow,
+                rsi=vel_ctx.rsi,
+                atr=vel_ctx.atr,
+                vwap=vel_ctx.vwap,
+                momentum=vel_ctx.momentum,
+                volume_ratio=vel_ctx.volume_ratio,
+                best_bid=quote.bid,
+                best_ask=quote.ask,
+                spread_bps=quote.spread_bps,
+                imbalance=Decimal(0),
+                book_age_seconds=min(quote.freshness_seconds, 10.0),
+                ema_trend=htf_ema_trend,
+                ema_slow_slope=vel_ctx.ema_slow_slope,
+                recent_candles=vel_ctx.recent_candles,
+            )
+            vel_dec = vel_strat.evaluate_entry(vel_ctx)
+            vel_kz = vel_dec.features.get("vel_killzone", "open")
+            vel_sq = "SQZ" if vel_dec.features.get("vel_squeeze_active") else "FLOW"
+            if vel_dec.signal is not None:
+                signals.insert(
+                    1,
+                    {
+                        "strategy": f"gold_velocity_scalper [{vel_sq} · {vel_kz}]",
+                        "triggered": True,
+                        "side": vel_dec.signal.side.value.upper(),
+                        "price_ref": str(quantize_db(vel_dec.signal.price_ref)),
+                        "stop_price": str(quantize_db(vel_dec.signal.stop_price)),
+                        "take_profit_price": str(quantize_db(vel_dec.signal.take_profit_price)),
+                        "reasons": list(vel_dec.signal.reasons),
+                    },
+                )
+            else:
+                signals.insert(
+                    1,
+                    {
+                        "strategy": f"gold_velocity_scalper [{vel_sq} · {vel_kz}]",
+                        "triggered": False,
+                        "blocked_reasons": [r.value for r in vel_dec.no_trade[:4]],
                     },
                 )
         return signals

@@ -144,9 +144,9 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
   const [selectedAgentId, setSelectedAgentId] = useState("");
   const [mt5Accounts, setMt5Accounts] = useState<ExchangeAccount[]>([]);
   const [goldBots, setGoldBots] = useState<BotSummary[]>([]);
-  const [deployStrategy, setDeployStrategy] = useState<"smc_pro_v3" | "gold_intraday">(
-    "smc_pro_v3"
-  );
+  const [deployStrategy, setDeployStrategy] = useState<
+    "smc_pro_v3" | "gold_velocity_scalper" | "gold_intraday"
+  >("smc_pro_v3");
   const [deployBotName, setDeployBotName] = useState("Gold SMC Pro v3.3 MT5");
   const [deployMode, setDeployMode] = useState<"sandbox" | "paper">("paper");
   const [deployAccountId, setDeployAccountId] = useState("");
@@ -158,6 +158,16 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
   const [smcSessionOnly, setSmcSessionOnly] = useState(true);
   const [smcSilverBullet, setSmcSilverBullet] = useState(true);
   const [smcWalls, setSmcWalls] = useState(true);
+  const [velMode, setVelMode] = useState<
+    "hybrid" | "squeeze_breakout" | "vwap_pullback" | "range_box_breakout"
+  >("hybrid");
+  const [velSessionFilter, setVelSessionFilter] = useState<
+    "london_ny" | "killzones_only" | "any_open"
+  >("london_ny");
+  const [velSlAtrMult, setVelSlAtrMult] = useState("1.1");
+  const [velRrRatio, setVelRrRatio] = useState("2.15");
+  const [velUseBe, setVelUseBe] = useState(true);
+  const [velUseTrail, setVelUseTrail] = useState(true);
   const [deployDailyLossUsd, setDeployDailyLossUsd] = useState("50");
   const [botBusy, setBotBusy] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -268,15 +278,32 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
               use_trail: true,
               entry_liquidity: "taker",
             }
-          : {
-              setup_style: "london_session_breakout",
-              entry_liquidity: "taker",
-            };
+          : deployStrategy === "gold_velocity_scalper"
+            ? {
+                scalp_mode: velMode,
+                session_filter: velSessionFilter,
+                sl_atr_mult: Number(velSlAtrMult) || 1.1,
+                tp_atr_mult: Math.max(
+                  (Number(velSlAtrMult) || 1.1) + 0.5,
+                  (Number(velSlAtrMult) || 1.1) * (Number(velRrRatio) || 2.15)
+                ),
+                rr_ratio: Number(velRrRatio) || 2.15,
+                use_breakeven: velUseBe,
+                use_velocity_trail: velUseTrail,
+                entry_liquidity: "taker",
+              }
+            : {
+                setup_style: "london_session_breakout",
+                entry_liquidity: "taker",
+              };
 
+      const isVelocity = deployStrategy === "gold_velocity_scalper";
       const created = await apiFetch<BotDetail>("/api/bots", {
         method: "POST",
         body: JSON.stringify({
-          name: deployBotName.trim() || "Gold SMC Pro v3.3 MT5",
+          name:
+            deployBotName.trim() ||
+            (isVelocity ? "Gold Velocity Scalper MT5" : "Gold SMC Pro v3.3 MT5"),
           exchange: "mt5",
           symbol: "XAU/USD",
           strategy_code: deployStrategy,
@@ -287,16 +314,16 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
           capital_per_trade_pct: "45",
           max_position_quote: "10000",
           max_open_positions: 1,
-          take_profit_pct: "0.65",
-          stop_loss_pct: "0.30",
+          take_profit_pct: isVelocity ? "0.35" : "0.65",
+          stop_loss_pct: isVelocity ? "0.15" : "0.30",
           max_daily_loss_quote: deployDailyLossUsd || "50",
           max_drawdown_pct: "15",
           max_spread_bps: "25",
           max_slippage_bps: "15",
           use_ai_filter: false,
           min_ai_confidence: "0.60",
-          max_trades_per_day: 12,
-          max_hold_minutes: 240,
+          max_trades_per_day: isVelocity ? 20 : 12,
+          max_hold_minutes: isVelocity ? 90 : 240,
         }),
       });
 
@@ -597,11 +624,41 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
               <Select
                 id="gold-bot-strategy"
                 value={deployStrategy}
-                onChange={(e) =>
-                  setDeployStrategy(e.target.value as "smc_pro_v3" | "gold_intraday")
-                }
+                onChange={(e) => {
+                  const next = e.target.value as
+                    | "smc_pro_v3"
+                    | "gold_velocity_scalper"
+                    | "gold_intraday";
+                  setDeployStrategy(next);
+                  if (next === "gold_velocity_scalper") {
+                    setDeployInterval("1m");
+                    if (
+                      deployBotName === "Gold SMC Pro v3.3 MT5" ||
+                      deployBotName === "Gold Intraday MT5"
+                    ) {
+                      setDeployBotName("Gold Velocity Scalper MT5");
+                    }
+                  } else if (next === "smc_pro_v3") {
+                    setDeployInterval("5m");
+                    if (
+                      deployBotName === "Gold Velocity Scalper MT5" ||
+                      deployBotName === "Gold Intraday MT5"
+                    ) {
+                      setDeployBotName("Gold SMC Pro v3.3 MT5");
+                    }
+                  } else if (
+                    deployBotName === "Gold SMC Pro v3.3 MT5" ||
+                    deployBotName === "Gold Velocity Scalper MT5"
+                  ) {
+                    setDeployInterval("5m");
+                    setDeployBotName("Gold Intraday MT5");
+                  }
+                }}
               >
                 <option value="smc_pro_v3">SMC Pro v3.3 Institutional Confluence</option>
+                <option value="gold_velocity_scalper">
+                  Gold Velocity &amp; Squeeze Impulse Scalper (1m / 5m)
+                </option>
                 <option value="gold_intraday">Gold Intraday Multi-Session Scalper</option>
               </Select>
             </div>
@@ -772,6 +829,118 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
                     onChange={(e) => setSmcWalls(e.target.checked)}
                   />
                   <span>Liquidity Wall Resistance Filter</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {deployStrategy === "gold_velocity_scalper" && (
+            <div
+              data-testid="gold-velocity-params"
+              className="grid gap-3 rounded-lg border border-border/60 bg-elevated/30 p-3.5 sm:grid-cols-2 lg:grid-cols-5"
+            >
+              <div className="space-y-1">
+                <label htmlFor="vel-scalp-mode" className="text-[11px] text-slate-400">
+                  Scalp Trigger Mode
+                </label>
+                <Select
+                  id="vel-scalp-mode"
+                  value={velMode}
+                  onChange={(e) =>
+                    setVelMode(
+                      e.target.value as
+                        | "hybrid"
+                        | "squeeze_breakout"
+                        | "vwap_pullback"
+                        | "range_box_breakout"
+                    )
+                  }
+                >
+                  <option value="hybrid">Hybrid (Squeeze + Pullback + Box)</option>
+                  <option value="squeeze_breakout">BB-Keltner Squeeze Ignition</option>
+                  <option value="vwap_pullback">Fast-EMA / VWAP Micro-Pullback</option>
+                  <option value="range_box_breakout">Micro-Box Range Breakout</option>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="vel-session-filter" className="text-[11px] text-slate-400">
+                  Session / Killzone Filter
+                </label>
+                <Select
+                  id="vel-session-filter"
+                  value={velSessionFilter}
+                  onChange={(e) =>
+                    setVelSessionFilter(
+                      e.target.value as "london_ny" | "killzones_only" | "any_open"
+                    )
+                  }
+                >
+                  <option value="london_ny">London + NY Core (02:00–16:00 ET)</option>
+                  <option value="killzones_only">Peak Killzones Only (LDN / COMEX / PM)</option>
+                  <option value="any_open">All 24/5 Open Metals Hours</option>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="vel-sl-atr" className="text-[11px] text-slate-400">
+                  SL ATR Multiplier
+                </label>
+                <Input
+                  id="vel-sl-atr"
+                  type="number"
+                  step="0.05"
+                  min="0.40"
+                  max="4.0"
+                  value={velSlAtrMult}
+                  onChange={(e) => setVelSlAtrMult(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="vel-rr-ratio" className="text-[11px] text-slate-400">
+                  Target Risk:Reward (R)
+                </label>
+                <Input
+                  id="vel-rr-ratio"
+                  type="number"
+                  step="0.05"
+                  min="1.10"
+                  max="8.0"
+                  value={velRrRatio}
+                  onChange={(e) => setVelRrRatio(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="vel-daily-loss" className="text-[11px] text-slate-400">
+                  Daily Loss Cap (USD)
+                </label>
+                <Input
+                  id="vel-daily-loss"
+                  type="number"
+                  min="10"
+                  step="5"
+                  value={deployDailyLossUsd}
+                  onChange={(e) => setDeployDailyLossUsd(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300 sm:col-span-2 lg:col-span-5">
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={velUseBe}
+                    onChange={(e) => setVelUseBe(e.target.checked)}
+                  />
+                  <span>Fast +0.85R Breakeven + Fee Shield</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={velUseTrail}
+                    onChange={(e) => setVelUseTrail(e.target.checked)}
+                  />
+                  <span>+1.35R Velocity Chandelier ATR Trail</span>
                 </label>
               </div>
             </div>

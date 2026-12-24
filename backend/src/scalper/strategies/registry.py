@@ -23,6 +23,10 @@ from scalper.strategies.equity_session_momentum import (
     EquitySessionMomentumStrategy,
 )
 from scalper.strategies.gold_intraday import GoldIntradayParams, GoldIntradayStrategy
+from scalper.strategies.gold_velocity_scalper import (
+    GoldVelocityScalperParams,
+    GoldVelocityScalperStrategy,
+)
 from scalper.strategies.high_beta_breakout import (
     HighBetaBreakoutParams,
     HighBetaBreakoutStrategy,
@@ -268,6 +272,37 @@ STRATEGIES: dict[str, StrategySpec] = {
                 "use_sess_flt": True,
                 "use_sb_boost": True,
                 "use_walls": True,
+                "entry_liquidity": "taker",
+            },
+        },
+    ),
+    "gold_velocity_scalper": StrategySpec(
+        code="gold_velocity_scalper",
+        version=1,
+        name="Gold Velocity & Squeeze Impulse Scalper (1m / 5m MT5)",
+        description=(
+            "High-frequency Spot Gold (XAU/USD) micro-scalper combining Bollinger-Keltner "
+            "Volatility Squeeze breakouts, Fast-EMA/VWAP support-pocket pullbacks, and compressed "
+            "micro-box breakouts with ATR dollar-bounded stops ($1.80-$9.50/oz), +0.85R breakeven "
+            "lock, and +1.35R velocity chandelier trailing."
+        ),
+        params_model=GoldVelocityScalperParams,
+        build=lambda p, s: GoldVelocityScalperStrategy(p, s),
+        supported_asset_classes=frozenset({AssetClass.COMMODITY, AssetClass.FOREX}),
+        supported_instrument_types=frozenset(
+            {InstrumentType.COMMODITY_SPOT, InstrumentType.FOREX_SPOT}
+        ),
+        default_params_by_symbol={
+            "XAU/USD": {
+                "scalp_mode": "hybrid",
+                "session_filter": "london_ny",
+                "sl_atr_mult": 1.10,
+                "tp_atr_mult": 2.40,
+                "rr_ratio": 2.15,
+                "min_sl_usd": 1.80,
+                "max_sl_usd": 9.50,
+                "use_breakeven": True,
+                "use_velocity_trail": True,
                 "entry_liquidity": "taker",
             },
         },
