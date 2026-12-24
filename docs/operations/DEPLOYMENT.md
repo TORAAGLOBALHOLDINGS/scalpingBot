@@ -35,6 +35,25 @@ Scalper ships separate templates under `env/` for each rollout stage:
 
 ## 3. Initial Production Setup
 
+### Streamlined CLI Bootstrap (`./scripts/scalper-deploy.sh` / `Makefile`, Recommended)
+
+Scalper ships `./scripts/scalper-deploy.sh` (zero-dependency Bash CLI supporting Docker Compose and Podman Compose) and root `Makefile` shortcuts to automate secret generation, `0600` file permissions, 32-byte AES-256-GCM key validation, preflight checks, low-memory sequential image builds (`--low-mem`), rolling upgrades, and internal-network PostgreSQL backups:
+
+```bash
+# 1. Bootstrap .env + env/production.env (chmod 600, fresh secrets, live trading forced false):
+./scripts/scalper-deploy.sh --env prod init --domain app.yourdomain.com
+# (Or: make init-prod DOMAIN=app.yourdomain.com)
+
+# 2. Configure SMTP delivery in env/production.env (SCALPER_SMTP_HOST, SCALPER_EMAIL_FROM, etc.), then validate:
+./scripts/scalper-deploy.sh --env prod preflight
+
+# 3. Build and launch (add --low-mem on <= 4 GB RAM VPSes; add --mt5 to include Managed MT5 Bridge):
+./scripts/scalper-deploy.sh --env prod up
+./scripts/scalper-deploy.sh --env prod health
+```
+
+### Manual Step-by-Step Alternative
+
 1. **Clone repository and create secrets (never commit `.env` or `env/*.env`):**
    ```bash
    cp .env.example .env
@@ -89,6 +108,16 @@ Scalper ships separate templates under `env/` for each rollout stage:
 ---
 
 ## 4. Zero-Risk Rolling Upgrade Procedure
+
+With the deployment CLI (automatically runs `preflight`, takes a verified internal-network `postgres` + ML artifacts backup, rebuilds images, executes `alembic upgrade head`, rolls containers, and probes `/health/ready` + engine metrics):
+
+```bash
+git fetch --tags && git checkout <release-tag>
+AGE_RECIPIENT="age1..." ./scripts/scalper-deploy.sh --env prod upgrade
+# (Add --low-mem on <= 4 GB VPSes, or --mt5 when running the MT5 Gold Bridge; shortcut: make prod-upgrade)
+```
+
+Manual step-by-step equivalent:
 
 1. Take a verified pre-upgrade database backup:
    ```bash
