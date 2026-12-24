@@ -245,6 +245,7 @@ class Instrument:
             post_only=self.trading_status is InstrumentTradingStatus.POST_ONLY,
             cancel_only=self.trading_status is InstrumentTradingStatus.CANCEL_ONLY,
             status=self.trading_status.value,
+            contract_multiplier=self.contract_multiplier,
         )
 
     def with_exchange_rules(
@@ -274,6 +275,11 @@ class Instrument:
             exchange_symbol=rules.exchange_symbol,
             base_currency=rules.base_asset,
             quote_currency=rules.quote_asset,
+            contract_multiplier=(
+                rules.contract_multiplier
+                if rules.contract_multiplier > 0
+                else self.contract_multiplier
+            ),
             min_order_size=rules.base_min_size,
             max_order_size=rules.base_max_size,
             min_notional=rules.quote_min_size,

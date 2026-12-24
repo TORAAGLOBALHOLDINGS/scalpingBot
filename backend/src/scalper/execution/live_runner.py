@@ -89,6 +89,7 @@ class LiveBotRunner(BaseBotRunner):
         expected_slippage_bps: Decimal = Decimal("2"),
         unknown_grace: timedelta = timedelta(seconds=60),
         predictor: LoadedModel | None = None,
+        exchange: str | None = None,
     ) -> None:
         if not live_trading_enabled:
             raise PermissionError(
@@ -119,6 +120,7 @@ class LiveBotRunner(BaseBotRunner):
             fees=fees,
             orders=orders,
             predictor=predictor,
+            exchange=exchange,
         )
         self.exchange_account_id: uuid.UUID = exchange_account_id
         self._latest_balances: ExchangeBalanceView | None = None
@@ -326,14 +328,19 @@ class LiveBotRunner(BaseBotRunner):
             )
 
         qty = sizing.quantity if sizing.ok else self.rules.base_min_size
-        mult = self.instrument.contract_multiplier if self.instrument is not None else Decimal("1")
+        mult = (
+            self.instrument.contract_multiplier
+            if self.instrument is not None
+            else self.rules.contract_multiplier
+        )
+        use_post_only = is_maker_entry and self.supports_post_only
         intent = OrderIntent(
             purpose=IntentPurpose.ENTRY,
             side=Side.BUY,
             quantity=qty,
             price_ref=ref_px,
             order_type=order_type,
-            post_only=is_maker_entry,
+            post_only=use_post_only,
             signal_present=True,
             ai_probability=ai_prob,
             ai_model_available=ai_avail,
@@ -360,7 +367,7 @@ class LiveBotRunner(BaseBotRunner):
             return None
 
         acct_risk_err = await self._check_account_risk_profile(
-            db, proposed_notional_quote=sizing.quantity * ref_px, now=ts
+            db, proposed_notional_quote=sizing.quantity * ref_px * mult, now=ts
         )
         if acct_risk_err is not None:
             sig_row.outcome = SignalOutcome.RISK_REJECTED
@@ -415,7 +422,7 @@ class LiveBotRunner(BaseBotRunner):
                     quantity=sizing.quantity,
                     price=limit_px,
                     time_in_force=TimeInForce.GTC if is_maker_entry else TimeInForce.IOC,
-                    post_only=is_maker_entry,
+                    post_only=use_post_only,
                     expected_price=ref_px,
                     purpose=IntentPurpose.ENTRY,
                     strategy_code=self.strategy_code,
@@ -520,6 +527,7 @@ class LiveBotRunner(BaseBotRunner):
             price_ref=top.best_bid,
             order_type=OrderType.MARKET,
             signal_present=True,
+            contract_multiplier=self.rules.contract_multiplier,
         )
         risk_dec = self.risk.evaluate(
             intent, self._limits, acc_state, mkt_state, self.fees, ks_state
@@ -618,15 +626,31 @@ class LiveBotRunner(BaseBotRunner):
             mark_price=mark_price,
         )
         pos = await get_active_position(db, self.bot_id, self.symbol)
+        mult = (
+            self.rules.contract_multiplier if self.rules.contract_multiplier > 0 else Decimal("1")
+        )
         unrealized = (
-            unrealized_long(pos.quantity, pos.avg_entry_price, mark_price, self.fees.taker_rate)
+            unrealized_long(
+                pos.quantity,
+                pos.avg_entry_price,
+                mark_price,
+                self.fees.taker_rate,
+                contract_multiplier=mult,
+            )
             if (pos is not None and pos.quantity > 0 and pos.avg_entry_price is not None)
             else Decimal(0)
         )
         bals = self._latest_balances
         avail_q = bals.available_quote if bals is not None else Decimal(0)
         avail_b = bals.available_base if bals is not None else Decimal(0)
-        eq = bals.equity(mark_price) if bals is not None else Decimal(0)
+        if bals is None:
+            eq = Decimal(0)
+        elif self.venue_id == "mt5":
+            # MT5 reports cash balance in USD while XAU reflects open CFD lots (not spot cash);
+            # account equity is cash balance + unrealized CFD P&L.
+            eq = max(Decimal(0), bals.total_quote + unrealized)
+        else:
+            eq = bals.equity(mark_price)
         bot = await db.get(Bot, self.bot_id)
         if bot is not None and bot.peak_equity_quote and bot.peak_equity_quote > self._peak_equity:
             self._peak_equity = bot.peak_equity_quote

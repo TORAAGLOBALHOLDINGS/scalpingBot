@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import random
 import ssl
 import time
@@ -37,7 +36,7 @@ from scalper.exchanges.mt5.client import (
     Mt5BridgeClient,
     Mt5Credentials,
     build_mt5_ssl_context,
-    load_mt5_credentials,
+    resolve_managed_mt5_credentials,
 )
 from scalper.marketdata.models import (
     INTERVALS,
@@ -171,15 +170,7 @@ def parse_mt5_ws_frame(payload: Any, allowed_symbols: frozenset[str]) -> list[Fe
 
 
 def _env_mt5_credentials() -> Mt5Credentials | None:
-    key = os.environ.get("SCALPER_MT5_API_KEY", "").strip()
-    secret = os.environ.get("SCALPER_MT5_API_SECRET", "").strip()
-    if not key or not secret:
-        return None
-    try:
-        return load_mt5_credentials(key, secret, allow_loopback=True)
-    except ValueError:
-        log.warning("invalid_env_mt5_credentials_ignored")
-        return None
+    return resolve_managed_mt5_credentials()
 
 
 class Mt5MarketStream:
@@ -389,7 +380,7 @@ class Mt5MarketData:
         out: dict[datetime, Candle] = {}
         for raw in data.get("candles") or data.get("bars") or []:
             candle = parse_mt5_candle(canonical, interval, raw)
-            if start <= candle.open_time < end:
+            if start <= candle.open_time < end and candle.close_time <= end:
                 out[candle.open_time] = candle
         return [out[k] for k in sorted(out)]
 

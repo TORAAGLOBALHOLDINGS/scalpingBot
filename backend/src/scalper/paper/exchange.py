@@ -97,6 +97,12 @@ class PaperExchange:
         self._orders: dict[str, _PaperOrder] = {}
         self._fill_seq = 0
 
+    @property
+    def _contract_mult(self) -> Decimal:
+        return (
+            self.rules.contract_multiplier if self.rules.contract_multiplier > 0 else Decimal("1")
+        )
+
     def _next_trade_id(self, exchange_order_id: str) -> str:
         self._fill_seq += 1
         return f"{exchange_order_id}-f{self._fill_seq}"
@@ -136,7 +142,7 @@ class PaperExchange:
         if rem > 0 and order_type is OrderType.LIMIT and price is not None:
             max_rate = max(self.fees.maker_rate, self.fees.taker_rate)
             if side is Side.BUY:
-                hold_q = quantize_db(rem * price * (Decimal(1) + max_rate))
+                hold_q = quantize_db(rem * price * self._contract_mult * (Decimal(1) + max_rate))
                 if reserve_from_available:
                     self.wallet.reserve(self.rules.quote_asset, hold_q)
                 po.held_quote = min(hold_q, self.wallet.held(self.rules.quote_asset))
@@ -236,7 +242,7 @@ class PaperExchange:
                 continue
             fillable = min(rem, round_quantity(lvl_qty, self.rules))
             if po.side is Side.BUY:
-                unit_cost = exec_price * (Decimal(1) + self.fees.taker_rate)
+                unit_cost = exec_price * self._contract_mult * (Decimal(1) + self.fees.taker_rate)
                 affordable = round_quantity(
                     self.wallet.avail(self.rules.quote_asset) / unit_cost, self.rules
                 )
@@ -248,7 +254,7 @@ class PaperExchange:
             if fillable <= 0:
                 break
 
-            quote_qty = quantize_db(fillable * exec_price)
+            quote_qty = quantize_db(fillable * exec_price * self._contract_mult)
             fee = quantize_db(quote_qty * self.fees.taker_rate)
             if po.side is Side.BUY:
                 self.wallet.settle_buy(base_qty=fillable, quote_cost=quote_qty, fee_quote=fee)
@@ -320,7 +326,9 @@ class PaperExchange:
         # Reserve hold on wallet.
         try:
             if po.side is Side.BUY:
-                hold_q = quantize_db(po.quantity * limit_price * (Decimal(1) + max_rate))
+                hold_q = quantize_db(
+                    po.quantity * limit_price * self._contract_mult * (Decimal(1) + max_rate)
+                )
                 self.wallet.reserve(self.rules.quote_asset, hold_q)
                 po.held_quote = hold_q
             else:
@@ -464,13 +472,13 @@ class PaperExchange:
         assert po.price is not None
         rate = self.fees.maker_rate if is_maker else self.fees.taker_rate
         max_rate = max(self.fees.maker_rate, self.fees.taker_rate)
-        quote_qty = quantize_db(fillable * exec_price)
+        quote_qty = quantize_db(fillable * exec_price * self._contract_mult)
         fee = quantize_db(quote_qty * rate)
 
         if po.side is Side.BUY:
             slice_hold = min(
                 po.held_quote,
-                quantize_db(fillable * po.price * (Decimal(1) + max_rate)),
+                quantize_db(fillable * po.price * self._contract_mult * (Decimal(1) + max_rate)),
             )
             self.wallet.settle_buy(
                 base_qty=fillable,

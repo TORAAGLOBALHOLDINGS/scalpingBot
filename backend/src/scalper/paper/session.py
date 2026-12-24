@@ -46,8 +46,13 @@ class PaperWallet:
     def total(self, asset: str) -> Decimal:
         return quantize_db(self.avail(asset) + self.held(asset))
 
-    def equity(self, mark_price: Decimal) -> Decimal:
-        eq = quantize_db(self.total(self.quote_asset) + self.total(self.base_asset) * mark_price)
+    def equity(
+        self, mark_price: Decimal, *, contract_multiplier: Decimal = Decimal("1")
+    ) -> Decimal:
+        mult = contract_multiplier if contract_multiplier > 0 else Decimal("1")
+        eq = quantize_db(
+            self.total(self.quote_asset) + self.total(self.base_asset) * mark_price * mult
+        )
         if eq > self.peak_equity:
             self.peak_equity = eq
         return eq

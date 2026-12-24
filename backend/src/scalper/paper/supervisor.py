@@ -294,6 +294,7 @@ class BotSupervisor:
                 rules=self.rules,
                 book=self.book,
                 health=self.health,
+                exchange=self.exchange,
             )
             await runner.recover(db, warmup_candles=warmup)
             managed = _ManagedBot(runner=runner)
@@ -338,6 +339,7 @@ class BotSupervisor:
                     exchange_account_id=acct.id,
                     previewer=alpaca_preview,
                     fees=fees,
+                    exchange=acct.exchange,
                 )
                 await s_runner.recover(db, warmup_candles=warmup)
                 managed = _ManagedBot(runner=s_runner, closers=[alpaca_preview])
@@ -383,6 +385,7 @@ class BotSupervisor:
                 account_adapter=alpaca_acct,
                 fees=fees,
                 live_trading_enabled=True,
+                exchange=acct.exchange,
             )
             await l_runner.recover(db, warmup_candles=warmup)
             managed = _ManagedBot(runner=l_runner, closers=[alpaca_exec, alpaca_acct])
@@ -418,6 +421,7 @@ class BotSupervisor:
                     exchange_account_id=acct.id,
                     previewer=mt5_preview,
                     fees=fees,
+                    exchange=acct.exchange,
                 )
                 await s_runner.recover(db, warmup_candles=warmup)
                 managed = _ManagedBot(runner=s_runner, closers=[mt5_preview])
@@ -463,6 +467,7 @@ class BotSupervisor:
                 account_adapter=mt5_acct,
                 fees=fees,
                 live_trading_enabled=True,
+                exchange=acct.exchange,
             )
             await l_runner.recover(db, warmup_candles=warmup)
             managed = _ManagedBot(runner=l_runner, closers=[mt5_exec, mt5_acct])
@@ -498,6 +503,7 @@ class BotSupervisor:
                 exchange_account_id=acct.id,
                 previewer=preview_adapter,
                 fees=fees,
+                exchange=acct.exchange,
             )
             await s_runner.recover(db, warmup_candles=warmup)
             managed = _ManagedBot(runner=s_runner, closers=[preview_adapter])
@@ -544,6 +550,7 @@ class BotSupervisor:
             account_adapter=acct_adapter,
             fees=fees,
             live_trading_enabled=True,
+            exchange=acct.exchange,
         )
         await l_runner.recover(db, warmup_candles=warmup)
 

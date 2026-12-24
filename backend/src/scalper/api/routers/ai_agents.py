@@ -1290,6 +1290,7 @@ async def get_gold_overview(
             higher_timeframes=(htf, "4h", "1d"),
             now=now,
         )
+        await db.commit()
         m = trade_ctx.market
         return GoldOverviewOut(
             symbol="XAU/USD",
@@ -1753,6 +1754,7 @@ async def get_ai_trading_command_overview(
         g_ctx = await MarketContextBuilder(db).build_market_context(
             symbol="XAU/USD", timeframe="5m", now=now
         )
+        await db.commit()
         gold_snap = {
             "data_available": True,
             "spot_price": str(g_ctx.spot_price),

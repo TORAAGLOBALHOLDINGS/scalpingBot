@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from typing import Any
 
@@ -16,7 +17,11 @@ from scalper.exchanges.base import (
     KeyPermissions,
     ProductRules,
 )
-from scalper.exchanges.mt5.client import Mt5BridgeClient, Mt5Credentials
+from scalper.exchanges.mt5.client import (
+    Mt5BridgeClient,
+    Mt5Credentials,
+    resolve_managed_mt5_credentials,
+)
 
 _KNOWN_PREFIXES: tuple[str, ...] = ("XAU", "XAG", "EUR", "GBP", "AUD", "NZD", "BTC", "ETH")
 
@@ -35,14 +40,18 @@ def to_mt5_symbol(symbol: str) -> str:
 
 
 def from_mt5_symbol(mt5_symbol: str) -> str:
-    """Convert MT5 symbol ``'XAUUSD'`` (or broker-suffixed ``'XAUUSD.m'``) -> ``'XAU/USD'``."""
+    """Convert MT5 symbol (e.g. ``'XAUUSD'``, ``'XAUUSDm'``, ``'GOLD'``) -> ``'XAU/USD'``."""
     clean = mt5_symbol.strip().upper()
     if not clean:
         raise ValueError("empty MT5 symbol")
     if "/" in clean:
         return clean
-    core = clean.split(".", 1)[0].split("#", 1)[0]
-    if len(core) == 6 and core.endswith("USD") and core[:3] in _KNOWN_PREFIXES:
+    core = re.split(r"[.#_+]", clean, maxsplit=1)[0]
+    if core == "GOLD" or core.startswith("XAUUSD"):
+        return "XAU/USD"
+    if core == "SILVER" or core.startswith("XAGUSD"):
+        return "XAG/USD"
+    if len(core) >= 6 and core[:3] in _KNOWN_PREFIXES and core[3:6] == "USD":
         return f"{core[:3]}/USD"
     return f"{core}/USD"
 
@@ -169,9 +178,10 @@ class Mt5ProductCatalog:
         **client_kwargs: Any,
     ) -> None:
         self.environment = environment
+        resolved = credentials if credentials is not None else resolve_managed_mt5_credentials()
         self._client = (
-            Mt5BridgeClient(environment, credentials, transport=transport, **client_kwargs)
-            if credentials is not None
+            Mt5BridgeClient(environment, resolved, transport=transport, **client_kwargs)
+            if resolved is not None
             else None
         )
 
@@ -214,6 +224,8 @@ class Mt5ProductCatalog:
         vol_min = _dec(data.get("volume_min"), "volume_min", default=vol_step)
         vol_max = _dec(data.get("volume_max"), "volume_max", default=Decimal("1000"))
         tick_size = _dec(data.get("tick_size"), "tick_size", default=Decimal("0.01"))
+        default_mult = Decimal("100") if canonical == "XAU/USD" else Decimal("1")
+        contract_size = _dec(data.get("contract_size"), "contract_size", default=default_mult)
 
         return ProductRules(
             symbol=canonical,
@@ -225,7 +237,8 @@ class Mt5ProductCatalog:
             base_min_size=vol_min if vol_min > 0 else Decimal("0.01"),
             base_max_size=vol_max if vol_max > 0 else Decimal("1000"),
             quote_min_size=Decimal("10"),
-            quote_max_size=Decimal("10000000"),
+            quote_max_size=Decimal("50000000"),
             trading_enabled=tradable,
             status="online" if tradable else "halted",
+            contract_multiplier=contract_size if contract_size > 0 else default_mult,
         )
