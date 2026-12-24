@@ -1288,16 +1288,16 @@ class SmcProGoldStrategy:
         if init_risk <= 0 or ctx is None:
             return None
 
-        # Reconstruct peak favorable excursion across closed bars since position entry
+        # Reconstruct peak favorable excursion across closed bars strictly AFTER position entry
         peak_px = bid
         for raw_c in ctx.recent_candles:
-            if isinstance(raw_c, Candle) and raw_c.close_time >= position.opened_at:
+            if isinstance(raw_c, Candle) and raw_c.close_time > position.opened_at:
                 if raw_c.high > peak_px:
                     peak_px = raw_c.high
 
         tp1_px = position.entry_price + init_risk * Decimal(str(self.p.rr_ratio))
         if self.p.use_be and peak_px >= tp1_px:
-            be_floor = position.entry_price + init_risk * Decimal("0.04")
+            be_floor = position.entry_price + init_risk * Decimal("0.15")
             if bid <= be_floor:
                 return ExitSignal(
                     position.symbol,
@@ -1306,12 +1306,7 @@ class SmcProGoldStrategy:
                     f"SMC Pro v3.3 breakeven stop after TP1 ({tp1_px}) tagged",
                 )
 
-        if (
-            self.p.use_trail
-            and ctx.atr is not None
-            and ctx.atr > 0
-            and peak_px >= position.entry_price + init_risk
-        ):
+        if self.p.use_trail and ctx.atr is not None and ctx.atr > 0 and peak_px >= tp1_px:
             trail_dist = Decimal(str(round(ctx.atr * self.p.trail_mult, 4)))
             trail_stop = peak_px - trail_dist
             if trail_stop > position.stop_price and bid <= trail_stop:

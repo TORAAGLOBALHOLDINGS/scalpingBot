@@ -573,7 +573,7 @@ class GoldVelocityScalperStrategy:
                             if b_close_ts.tzinfo
                             else b_close_ts.replace(tzinfo=UTC)
                         )
-                        if b_utc >= opened_utc:
+                        if b_utc > opened_utc:
                             b_high = Decimal(str(bar.high))
                             if b_high > peak_px:
                                 peak_px = b_high

@@ -153,6 +153,8 @@ class BacktestResult:
 class _OpenPosition:
     entry_price: Decimal
     quantity: Decimal
+    entry_notional: Decimal
+    margin_locked: Decimal
     entry_fee: Decimal
     entry_slippage_quote: Decimal
     entry_time: datetime
@@ -209,6 +211,18 @@ def run_backtest(
     )
     if inst is not None and rules is not None:
         inst = inst.with_exchange_rules(rules)
+    mult = (
+        product_rules.contract_multiplier if product_rules.contract_multiplier > 0 else Decimal("1")
+    )
+    init_margin_rate = (
+        inst.margin_requirement.initial_margin_rate
+        if (
+            inst is not None
+            and inst.margin_requirement is not None
+            and inst.margin_requirement.initial_margin_rate > 0
+        )
+        else Decimal("1")
+    )
     fees = FeeModel(cfg.maker_fee_rate, cfg.taker_fee_rate)
     spec = get_strategy(cfg.strategy_code)
     if inst is not None:
@@ -282,13 +296,27 @@ def run_backtest(
         reason: ExitReason,
     ) -> None:
         nonlocal cash, pos, realized_today, trades_today, consecutive_losses, last_loss_at
-        proceeds = quantize_db(open_pos.quantity * exec_price)
-        exit_fee = quantize_db(proceeds * fees.taker_rate)
+        exit_notional = quantize_db(open_pos.quantity * exec_price * mult)
+        exit_fee = quantize_db(exit_notional * fees.taker_rate)
         pnl = long_round_trip(
-            [Fill(open_pos.entry_price, open_pos.quantity, open_pos.entry_fee)],
-            [Fill(exec_price, open_pos.quantity, exit_fee)],
+            [
+                Fill(
+                    open_pos.entry_price,
+                    open_pos.quantity,
+                    open_pos.entry_fee,
+                    quote_qty=open_pos.entry_notional,
+                )
+            ],
+            [
+                Fill(
+                    exec_price,
+                    open_pos.quantity,
+                    exit_fee,
+                    quote_qty=exit_notional,
+                )
+            ],
         )
-        cash = quantize_db(cash + proceeds - exit_fee)
+        cash = quantize_db(cash + open_pos.margin_locked + pnl.gross - exit_fee)
         rec = BacktestTradeRecord(
             entry_price=open_pos.entry_price,
             exit_price=exec_price,
@@ -316,15 +344,17 @@ def run_backtest(
 
     def build_account(mark_bid: Decimal) -> AccountState:
         unreal = (
-            unrealized_long(pos.quantity, pos.entry_price, mark_bid, fees.taker_rate)
+            unrealized_long(
+                pos.quantity,
+                pos.entry_price,
+                mark_bid,
+                fees.taker_rate,
+                contract_multiplier=mult,
+            )
             if pos is not None
             else Decimal(0)
         )
-        pos_val = (
-            quantize_db(pos.quantity * mark_bid * (Decimal(1) - fees.taker_rate))
-            if pos is not None
-            else Decimal(0)
-        )
+        pos_val = quantize_db(pos.margin_locked + unreal) if pos is not None else Decimal(0)
         eq = quantize_db(cash + pos_val)
         return AccountState(
             available_quote=cash,
@@ -332,7 +362,9 @@ def run_backtest(
             equity_quote=eq,
             peak_equity_quote=max(peak_equity, eq),
             open_positions=1 if pos is not None else 0,
-            exposure_quote=quantize_db(pos.quantity * mark_bid) if pos is not None else Decimal(0),
+            exposure_quote=(
+                quantize_db(pos.quantity * mark_bid * mult) if pos is not None else Decimal(0)
+            ),
             realized_pnl_today=realized_today,
             unrealized_pnl=unreal,
             trades_today=trades_today,
@@ -356,7 +388,7 @@ def run_backtest(
         # --- Step A: Execute orders scheduled at previous bar's close at THIS bar's open ---
         if pending_exit is not None and pos is not None:
             exec_px = quantize_db(bid_open * (Decimal(1) - slip_frac))
-            slip_q = max(Decimal(0), quantize_db(pos.quantity * (bid_open - exec_px)))
+            slip_q = max(Decimal(0), quantize_db(pos.quantity * mult * (bid_open - exec_px)))
             close_position(
                 pos,
                 exec_price=exec_px,
@@ -404,19 +436,23 @@ def run_backtest(
                         order_type=OrderType.LIMIT,
                         ai_probability=ai_prob,
                         ai_model_available=ai_avail,
+                        contract_multiplier=mult,
                     )
                     rdec = risk_engine.evaluate(intent, limits, acc, mkt, fees, ks_off)
                     if rdec.halt:
                         halted_by_risk = True
                         halt_reason = "; ".join(rdec.reasons)
                     elif rdec.approved and sizing.ok:
-                        cost = quantize_db(sizing.quantity * maker_limit_px)
-                        efee = quantize_db(cost * fees.maker_rate)
-                        if cash >= cost + efee:
-                            cash = quantize_db(cash - cost - efee)
+                        notional = quantize_db(sizing.quantity * maker_limit_px * mult)
+                        margin_req = quantize_db(notional * init_margin_rate)
+                        efee = quantize_db(notional * fees.maker_rate)
+                        if cash >= margin_req + efee:
+                            cash = quantize_db(cash - margin_req - efee)
                             pos = _OpenPosition(
                                 entry_price=maker_limit_px,
                                 quantity=sizing.quantity,
+                                entry_notional=notional,
+                                margin_locked=margin_req,
                                 entry_fee=efee,
                                 entry_slippage_quote=Decimal(0),
                                 entry_time=bar_open_ts,
@@ -456,24 +492,29 @@ def run_backtest(
                     quantity=qty,
                     price_ref=ask_open,
                     order_type=OrderType.MARKET,
+                    post_only=False,
                     ai_probability=ai_prob,
                     ai_model_available=ai_avail,
+                    contract_multiplier=mult,
                 )
                 rdec = risk_engine.evaluate(intent, limits, acc, mkt, fees, ks_off)
                 if rdec.halt:
                     halted_by_risk = True
                     halt_reason = "; ".join(rdec.reasons)
                 elif rdec.approved and sizing.ok:
-                    cost = quantize_db(sizing.quantity * exec_px)
-                    efee = quantize_db(cost * fees.taker_rate)
-                    if cash >= cost + efee:
-                        cash = quantize_db(cash - cost - efee)
+                    notional = quantize_db(sizing.quantity * exec_px * mult)
+                    margin_req = quantize_db(notional * init_margin_rate)
+                    efee = quantize_db(notional * fees.taker_rate)
+                    if cash >= margin_req + efee:
+                        cash = quantize_db(cash - margin_req - efee)
                         slip_q = max(
-                            Decimal(0), quantize_db(sizing.quantity * (exec_px - ask_open))
+                            Decimal(0), quantize_db(sizing.quantity * mult * (exec_px - ask_open))
                         )
                         pos = _OpenPosition(
                             entry_price=exec_px,
                             quantity=sizing.quantity,
+                            entry_notional=notional,
+                            margin_locked=margin_req,
                             entry_fee=efee,
                             entry_slippage_quote=slip_q,
                             entry_time=bar_open_ts,
@@ -496,7 +537,7 @@ def run_backtest(
                 # if bar gapped below stop at open, fill at bid_open minus slippage.
                 trigger = min(pos.stop_price, bid_open)
                 exec_px = quantize_db(trigger * (Decimal(1) - slip_frac))
-                slip_q = max(Decimal(0), quantize_db(pos.quantity * (trigger - exec_px)))
+                slip_q = max(Decimal(0), quantize_db(pos.quantity * mult * (trigger - exec_px)))
                 close_position(
                     pos,
                     exec_price=exec_px,
@@ -507,7 +548,7 @@ def run_backtest(
             elif hit_tp:
                 trigger = max(pos.take_profit_price, bid_open)
                 exec_px = quantize_db(trigger * (Decimal(1) - slip_frac))
-                slip_q = max(Decimal(0), quantize_db(pos.quantity * (trigger - exec_px)))
+                slip_q = max(Decimal(0), quantize_db(pos.quantity * mult * (trigger - exec_px)))
                 close_position(
                     pos,
                     exec_price=exec_px,
@@ -563,7 +604,7 @@ def run_backtest(
             # simulated trades are fully realized and starting_equity + net_pnl == ending_equity.
             if pos is not None:
                 exec_px = quantize_db(bid_close * (Decimal(1) - slip_frac))
-                slip_q = max(Decimal(0), quantize_db(pos.quantity * (bid_close - exec_px)))
+                slip_q = max(Decimal(0), quantize_db(pos.quantity * mult * (bid_close - exec_px)))
                 close_position(
                     pos,
                     exec_price=exec_px,
