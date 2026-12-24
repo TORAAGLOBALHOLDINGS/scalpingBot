@@ -455,3 +455,61 @@ async def test_bridge_session_header_auth_and_bootstrap_status_propagation(tmp_p
         assert slow_health.status_code == 200
         assert slow_health.json()["status"] == "degraded"
         assert elapsed < 2.5
+
+
+@pytest.mark.asyncio
+async def test_tcp_wine_ipc_backend_reassembles_multi_chunk_large_candle_payload() -> None:
+    """Payloads >128 KiB arriving across multiple TCP recv chunks must reassemble without
+    JSON truncation."""
+    large_bars = [
+        {
+            "t": f"2026-06-{(i % 28) + 1:02d}T12:{i % 60:02d}:00Z",
+            "o": "3450.120",
+            "h": "3452.840",
+            "l": "3449.510",
+            "c": "3451.900",
+            "v": "245",
+        }
+        for i in range(3000)
+    ]
+    wire = (json.dumps({"ok": True, "result": large_bars}) + "\n").encode("utf-8")
+    assert len(wire) > 250_000
+
+    class _ChunkedReader:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = payload
+            self._pos = 0
+
+        async def read(self, n: int = -1) -> bytes:
+            # Force 24 KiB partial TCP chunks regardless of requested buffer size
+            step = min(24_576, n if n > 0 else 24_576)
+            out = self._buf[self._pos : self._pos + step]
+            self._pos += len(out)
+            return out
+
+    class _DummyWriter:
+        def write(self, data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            return None
+
+    async def _fake_open(host: str, port: int) -> tuple[Any, Any]:
+        return _ChunkedReader(wire), _DummyWriter()
+
+    ipc = TcpWineIpcBackend(open_conn=_fake_open)
+    candles = await ipc.get_candles(
+        "XAUUSD",
+        timeframe="M1",
+        start="2026-06-01T00:00:00Z",
+        end="2026-06-05T00:00:00Z",
+        limit=3000,
+    )
+    assert len(candles) == 3000
+    assert candles[0]["c"] == "3451.900"

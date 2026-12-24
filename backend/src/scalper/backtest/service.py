@@ -16,8 +16,11 @@ from scalper.core.errors import AppError
 from scalper.core.logging import get_logger
 from scalper.core.redis import get_redis
 from scalper.db.models import BacktestRun, BacktestTrade, Candle, ModelVersion
-from scalper.domain.enums import RunStatus
+from scalper.domain.enums import ExchangeEnvironment, RunStatus
+from scalper.exchanges.mt5.client import resolve_managed_mt5_credentials
+from scalper.exchanges.mt5.market_data import Mt5MarketData
 from scalper.exchanges.rules import default_product_rules
+from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata import store
 from scalper.ml.bundle import LoadedModel
 from scalper.ml.registry import load_active_model, load_model_version
@@ -25,8 +28,68 @@ from scalper.strategies.registry import get_strategy
 
 log = get_logger("backtest.service")
 
-MAX_BACKTEST_DAYS = 90
+MAX_BACKTEST_DAYS = 366
 WORKER_JOB_QUEUE_KEY = "worker:jobs"
+
+
+async def backfill_mt5_candles_range(
+    db: AsyncSession,
+    *,
+    symbol: str,
+    interval: str,
+    start: datetime,
+    end: datetime,
+) -> int:
+    """Hydrate missing historical MT5 candles across ``[start, end)`` in paginated chunks."""
+    creds = resolve_managed_mt5_credentials()
+    if creds is None or end <= start:
+        return 0
+
+    step_hours = 12 if interval == "1m" else 72
+    md = Mt5MarketData(environment=ExchangeEnvironment.SANDBOX, credentials=creds)
+    inserted = 0
+    cur = start.astimezone(UTC)
+    end_utc = end.astimezone(UTC)
+    try:
+        while cur < end_utc:
+            nxt = min(end_utc, cur + timedelta(hours=step_hours))
+            # Skip sub-windows that already have dense coverage in PostgreSQL
+            existing = int(
+                (
+                    await db.execute(
+                        select(func.count())
+                        .select_from(Candle)
+                        .where(
+                            Candle.exchange == "mt5",
+                            Candle.symbol == symbol,
+                            Candle.interval == interval,
+                            Candle.open_time >= cur,
+                            Candle.open_time < nxt,
+                        )
+                    )
+                ).scalar_one()
+            )
+            expected_approx = int((nxt - cur).total_seconds() // (60 if interval == "1m" else 300))
+            # Account for weekends (~5/7 trading days -> ~65% threshold on multi-day windows)
+            if existing < max(1, int(expected_approx * 0.55)):
+                try:
+                    bars = await md.fetch_candles(symbol, interval, cur, nxt)
+                except Exception as exc:
+                    log.warning(
+                        "mt5_backtest_chunk_backfill_failed",
+                        symbol=symbol,
+                        interval=interval,
+                        chunk_start=cur.isoformat(),
+                        error=str(exc),
+                    )
+                    bars = []
+                if bars:
+                    inserted += await store.upsert_candles(db, "mt5", bars)
+                    await db.commit()
+            cur = nxt
+    finally:
+        await md.close()
+    return inserted
 
 
 async def notify_worker_queue(job_type: str, job_id: uuid.UUID) -> None:
@@ -80,7 +143,8 @@ async def _validate_backtest_request(
             )
         ).scalar_one()
     )
-    if candle_count < min_bars:
+    can_auto_backfill_mt5 = exchange == "mt5" and resolve_managed_mt5_credentials() is not None
+    if candle_count < min_bars and not can_auto_backfill_mt5:
         raise AppError(
             422,
             "insufficient_market_data",
@@ -174,6 +238,14 @@ async def process_backtest_run(
 
     cfg = BacktestConfig.from_stored_json(run.config or {}, run.cost_assumptions or {})
     exchange = str((run.config or {}).get("exchange") or get_settings().md_exchange)
+    if exchange == "mt5" and resolve_managed_mt5_credentials() is not None:
+        await backfill_mt5_candles_range(
+            db,
+            symbol=cfg.symbol,
+            interval=cfg.candle_interval,
+            start=run.data_start,
+            end=run.data_end,
+        )
     candles = await store.load_candles(
         db, exchange, cfg.symbol, cfg.candle_interval, run.data_start, run.data_end
     )
@@ -184,12 +256,15 @@ async def process_backtest_run(
         if mv is not None:
             predictor = await asyncio.to_thread(load_model_version, mv)
 
+    inst = get_instrument_registry().get_by_symbol(cfg.symbol, exchange=exchange)
+    rules = inst.to_product_rules() if inst is not None else default_product_rules(cfg.symbol)
+
     try:
         result = await asyncio.to_thread(
             run_backtest,
             candles,
             cfg,
-            rules=default_product_rules(cfg.symbol),
+            rules=rules,
             predictor=predictor,
         )
     except Exception as exc:

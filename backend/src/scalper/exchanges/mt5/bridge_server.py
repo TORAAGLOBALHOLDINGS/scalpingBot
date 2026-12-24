@@ -111,10 +111,24 @@ class TcpWineIpcBackend:
         try:
             writer.write(req_line.encode("utf-8"))
             await asyncio.wait_for(writer.drain(), timeout=self.timeout_s)
-            # Read full JSON response until worker EOF (up to 8 MiB) so 1500+ candle payloads
-            # (~150+ KiB) never hit StreamReader.readline()'s default 64 KiB line limit.
+
+            # Accumulate TCP chunks until newline or worker EOF (up to 16 MiB) so multi-day
+            # 1m/5m candle payloads (>128 KiB) neither hit readline()'s 64 KiB cap nor truncate
+            # at a single socket recv buffer.
+            async def _read_full_response() -> bytes:
+                buf = bytearray()
+                max_bytes = 16 * 1024 * 1024
+                while len(buf) < max_bytes:
+                    chunk = await reader.read(65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\n" in chunk:
+                        break
+                return bytes(buf)
+
             raw_resp = await asyncio.wait_for(
-                reader.read(8 * 1024 * 1024),
+                _read_full_response(),
                 timeout=self.timeout_s,
             )
         except (OSError, TimeoutError, ValueError) as exc:

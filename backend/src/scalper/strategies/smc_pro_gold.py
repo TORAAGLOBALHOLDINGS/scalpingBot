@@ -40,7 +40,7 @@ from scalper.indicators.batch import macd as batch_macd
 from scalper.indicators.batch import rsi as batch_rsi
 from scalper.indicators.market_structure import GOLD_HOURS, classify_gold_session
 from scalper.instruments.models import TradingHoursSpec
-from scalper.marketdata.models import INTERVALS, Candle, CandleSource, floor_time
+from scalper.marketdata.models import INTERVALS, Candle
 from scalper.strategies.base import (
     EntryDecision,
     EntrySignal,
@@ -293,52 +293,92 @@ class SmcProSnapshot:
         }
 
 
-def _rollup_closed(candles: Sequence[Candle], target_tf: str) -> list[Candle]:
-    span = INTERVALS[target_tf]
-    src_span = INTERVALS.get(candles[0].interval, INTERVALS["5m"])
-    if src_span == span:
-        return list(candles)
-    if src_span > span:
-        return []
-    buckets: dict[datetime, list[Candle]] = {}
+_CANDLE_FLOAT_CACHE: dict[int, tuple[Candle, int, float, float, float, float, float]] = {}
+
+
+def _extract_candle_arrays(
+    candles: Sequence[Candle],
+) -> tuple[list[int], list[float], list[float], list[float], list[float], list[float]]:
+    """Convert ``Candle`` sequence to numeric arrays with identity-checked float caching."""
+    cache = _CANDLE_FLOAT_CACHE
+    if len(cache) > 8192:
+        cache.clear()
+    epochs: list[int] = []
+    opens: list[float] = []
+    highs: list[float] = []
+    lows: list[float] = []
+    closes: list[float] = []
+    vols: list[float] = []
     for c in candles:
-        b_open = floor_time(c.open_time, span)
-        buckets.setdefault(b_open, []).append(c)
-    out: list[Candle] = []
-    for b_open in sorted(buckets):
-        grp = buckets[b_open]
-        out.append(
-            Candle(
-                symbol=grp[0].symbol,
-                interval=target_tf,
-                open_time=b_open,
-                open=grp[0].open,
-                high=max(x.high for x in grp),
-                low=min(x.low for x in grp),
-                close=grp[-1].close,
-                volume=sum((x.volume for x in grp), Decimal(0)),
-                source=CandleSource.AGG,
-            )
-        )
+        cid = id(c)
+        hit = cache.get(cid)
+        if hit is not None and hit[0] is c:
+            _, ep, o, h, lo, cl, v = hit
+        else:
+            ep = int(c.open_time.timestamp())
+            o = float(c.open)
+            h = float(c.high)
+            lo = float(c.low)
+            cl = float(c.close)
+            v = max(float(c.volume), 1e-9)
+            cache[cid] = (c, ep, o, h, lo, cl, v)
+        epochs.append(ep)
+        opens.append(o)
+        highs.append(h)
+        lows.append(lo)
+        closes.append(cl)
+        vols.append(v)
+    return epochs, opens, highs, lows, closes, vols
+
+
+def _rollup_bucket_closes(
+    epochs: Sequence[int],
+    closes: Sequence[float],
+    *,
+    src_sec: int,
+    target_sec: int,
+) -> list[float]:
+    """Zero-allocation causal bucket-last-close rollup matching ``floor_time``."""
+    if src_sec == target_sec:
+        return list(closes)
+    if src_sec > target_sec or not epochs:
+        return []
+    out: list[float] = []
+    last_bucket = -1
+    for ep, cl in zip(epochs, closes, strict=False):
+        b = ep // target_sec
+        if b == last_bucket:
+            out[-1] = cl
+        else:
+            out.append(cl)
+            last_bucket = b
     return out
 
 
-def _tf_ema_vote(bars: Sequence[Candle], period: int = 50) -> tuple[bool, bool] | None:
-    if len(bars) < 8:
+def _tf_closes_ema_vote(
+    rolled_closes: Sequence[float], period: int = 50
+) -> tuple[bool, bool] | None:
+    if len(rolled_closes) < 8:
         return None
-    closes = [float(b.close) for b in bars]
-    eff_p = min(period, max(5, len(closes) // 2))
-    e = batch_ema(closes, eff_p)
+    eff_p = min(period, max(5, len(rolled_closes) // 2))
+    e = batch_ema(rolled_closes, eff_p)
     last_e = e[-1]
     if last_e is None:
         return None
-    c = closes[-1]
+    c = rolled_closes[-1]
     return (c > last_e, c < last_e)
 
 
-def _compute_mtf_votes(candles: Sequence[Candle]) -> tuple[int, int]:
+def _compute_mtf_votes(
+    candles: Sequence[Candle],
+    *,
+    epochs: Sequence[int] | None = None,
+    closes: Sequence[float] | None = None,
+) -> tuple[int, int]:
     """Compute causal 5-slot MTF alignment counts (``5m``, ``15m``, ``1h``, ``4h``, ``1d``)."""
-    closes = [float(c.close) for c in candles]
+    if epochs is None or closes is None:
+        epochs, _, _, _, closes, _ = _extract_candle_arrays(candles)
+    src_sec = int(INTERVALS.get(candles[0].interval, INTERVALS["5m"]).total_seconds())
     ema_20 = batch_ema(closes, min(20, max(5, len(closes) // 3)))[-1]
     ema_50 = batch_ema(closes, min(50, max(8, len(closes) // 2)))[-1]
     ema_120 = batch_ema(closes, min(120, max(15, int(len(closes) * 0.75))))[-1]
@@ -352,17 +392,26 @@ def _compute_mtf_votes(candles: Sequence[Candle]) -> tuple[int, int]:
         ("1h", ema_120),
         ("4h", ema_200),
     ):
-        rolled = _rollup_closed(candles, tf)
-        v = _tf_ema_vote(rolled, 50)
+        rolled_c = _rollup_bucket_closes(
+            epochs,
+            closes,
+            src_sec=src_sec,
+            target_sec=int(INTERVALS[tf].total_seconds()),
+        )
+        v = _tf_closes_ema_vote(rolled_c, 50)
         if v is not None:
             votes.append(v)
         elif fb_ema is not None:
             votes.append((c_now > fb_ema, c_now < fb_ema))
 
     # Slot 5: Daily / Macro structural bias (close > EMA50 > EMA200 equivalent)
-    d_bars = _rollup_closed(candles, "1d")
-    if len(d_bars) >= 20:
-        d_closes = [float(b.close) for b in d_bars]
+    d_closes = _rollup_bucket_closes(
+        epochs,
+        closes,
+        src_sec=src_sec,
+        target_sec=int(INTERVALS["1d"].total_seconds()),
+    )
+    if len(d_closes) >= 20:
         de50 = batch_ema(d_closes, min(50, len(d_closes) // 2))[-1]
         de200 = batch_ema(d_closes, min(200, len(d_closes) - 2))[-1]
         if de50 is not None and de200 is not None:
@@ -430,11 +479,7 @@ def evaluate_smc_pro_snapshot(
     if n < min_needed:
         return None
 
-    opens = [float(c.open) for c in candles]
-    highs = [float(c.high) for c in candles]
-    lows = [float(c.low) for c in candles]
-    closes = [float(c.close) for c in candles]
-    vols = [max(float(c.volume), 1e-9) for c in candles]
+    epochs, opens, highs, lows, closes, vols = _extract_candle_arrays(candles)
 
     atr_series = batch_atr(highs, lows, closes, params.atr_len)
     rsi_series = batch_rsi(closes, params.rsi_len)
@@ -847,7 +892,7 @@ def evaluate_smc_pro_snapshot(
     )
 
     # Section 3: Multi-Timeframe Matrix
-    htf_b_cnt, htf_s_cnt = _compute_mtf_votes(candles)
+    htf_b_cnt, htf_s_cnt = _compute_mtf_votes(candles, epochs=epochs, closes=closes)
     htf_is_bull = htf_b_cnt >= params.min_htf_bull_count
 
     # Section 14: Session & ICT Silver Bullet
@@ -1084,8 +1129,30 @@ class SmcProGoldStrategy:
         ):
             reasons.append(R.DATA_INCOMPLETE)
 
+        if ctx.bars < self.warmup_bars or len(ctx.recent_candles) < 35:
+            reasons.append(R.INSUFFICIENT_HISTORY)
+            return EntryDecision(None, tuple(reasons), features)
+
+        # Fast-path off-session / closed-market / stale-quote bars before running 300-bar SMC batch
+        sess_label, is_sb, sess_ok = _evaluate_ny_session_and_silver_bullet(
+            ctx.ts, use_sess_flt=p.use_sess_flt
+        )
+        if not sess_ok and R.MARKET_CLOSED not in reasons:
+            reasons.append(R.MARKET_CLOSED)
+        if reasons:
+            features.update(
+                {
+                    "smc_session": sess_label,
+                    "smc_silver_bullet": is_sb,
+                    "smc_grade": "Avoid",
+                    "smc_long_conf": 0,
+                    "smc_block_reasons": ["session_filtered"],
+                }
+            )
+            return EntryDecision(None, tuple(reasons), features)
+
         candles: Sequence[Candle] = tuple(c for c in ctx.recent_candles if isinstance(c, Candle))
-        if ctx.bars < self.warmup_bars or len(candles) < 35:
+        if len(candles) < 35:
             reasons.append(R.INSUFFICIENT_HISTORY)
             return EntryDecision(None, tuple(reasons), features)
 
