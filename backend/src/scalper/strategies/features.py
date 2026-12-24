@@ -6,6 +6,7 @@ and the order book as of the evaluation moment. The engine never sees future bar
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -25,6 +26,7 @@ class FeatureConfig:
     momentum_lookback: int = 5
     volume_lookback: int = 20
     ema_trend: int = 0
+    history_window: int = 0
 
     @property
     def warmup_bars(self) -> int:
@@ -36,6 +38,7 @@ class FeatureConfig:
             self.vwap_window,
             self.momentum_lookback + 1,
             self.volume_lookback + 1,
+            min(self.history_window, 55),
         )
 
 
@@ -59,6 +62,9 @@ class FeatureEngine:
         self._vwap = RollingVwap(c.vwap_window)
         self._mom = Momentum(c.momentum_lookback)
         self._vol = VolumeRatio(c.volume_lookback)
+        self._history: deque[Candle] | None = (
+            deque(maxlen=c.history_window) if c.history_window > 0 else None
+        )
 
     def update(self, candle: Candle) -> None:
         if self.last is not None and candle.open_time <= self.last.open_time:
@@ -81,6 +87,8 @@ class FeatureEngine:
         self.bars += 1
         self.last = candle
         self.last_complete = candle.complete
+        if self._history is not None:
+            self._history.append(candle)
 
     def context(self, book: BookTop | None, *, feed_live: bool, now: datetime) -> MarketContext:
         if self.last is None:
@@ -97,4 +105,5 @@ class FeatureEngine:
             imbalance=book.imbalance if book else None, book_age_seconds=age,
             ema_trend=self._ema_trend.value if self._ema_trend is not None else None,
             ema_slow_slope=self._ema_slow_slope,
+            recent_candles=tuple(self._history) if self._history is not None else (),
         )  # fmt: skip

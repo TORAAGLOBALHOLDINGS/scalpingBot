@@ -3,7 +3,9 @@ import type { CompatibleStrategyInfo, InstrumentInfo } from "@/lib/types";
 export const EQUITY_TICKERS = new Set(["SPY", "QQQ", "NVDA", "AAPL"]);
 
 export function inferVenueForSymbol(symbol: string): string {
-  const base = symbol.trim().toUpperCase().split("/")[0] || "";
+  const norm = symbol.trim().toUpperCase();
+  if (norm === "XAU/USD" || norm === "XAUUSD") return "mt5";
+  const base = norm.split("/")[0] || "";
   return EQUITY_TICKERS.has(base) ? "alpaca" : "coinbase";
 }
 
@@ -296,6 +298,46 @@ export const FALLBACK_PHASE1_INSTRUMENTS: InstrumentInfo[] = [
     last_price: null,
     spread_bps: null,
   },
+  {
+    instrument_id: "mt5:XAU/USD",
+    symbol: "XAU/USD",
+    exchange_symbol: "XAUUSD",
+    display_name: "Spot Gold / US Dollar (Troy Ounce)",
+    asset_class: "commodity",
+    instrument_type: "commodity_spot",
+    exchange: "mt5",
+    base_currency: "XAU",
+    quote_currency: "USD",
+    contract_multiplier: "100",
+    min_order_size: "0.01",
+    max_order_size: "1000",
+    min_notional: "10",
+    max_notional: "50000000",
+    quantity_precision: 2,
+    price_precision: 3,
+    tick_size: "0.001",
+    lot_size: "0.01",
+    tick_value: "0.1",
+    trading_hours: {
+      is_24_7: false,
+      timezone: "America/New_York",
+      summary: "17:00-24:00, 00:00-24:00, 00:00-17:00 (America/New_York)",
+    },
+    margin_requirement: {
+      initial_margin_rate: "0.05",
+      maintenance_margin_rate: "0.025",
+      max_leverage: "20.0",
+    },
+    supported_order_types: ["limit", "market"],
+    trading_status: "online",
+    live_trading_approved: false,
+    rollout_phase: 3,
+    metadata_source: "registry_default",
+    engine_tracked: true,
+    compatible_strategies: ["smc_pro_v3", "gold_intraday"],
+    last_price: null,
+    spread_bps: null,
+  },
 ];
 
 export const FALLBACK_STRATEGIES: CompatibleStrategyInfo[] = [
@@ -329,6 +371,28 @@ export const FALLBACK_STRATEGIES: CompatibleStrategyInfo[] = [
       "Long-only U.S. equity regular-session (09:30–16:00 ET) momentum strategy combining intraday VWAP, EMA9/EMA21 alignment, RSI14, opening/closing auction buffers, and automatic end-of-day flattening.",
     supported_asset_classes: ["equity"],
     supported_instrument_types: ["equity_spot"],
+    default_params_by_symbol: {},
+    params_schema: {},
+  },
+  {
+    code: "smc_pro_v3",
+    version: 3,
+    name: "SMC Pro v3.3 Institutional Confluence Framework (Gold / FX)",
+    description:
+      "Institutional Smart Money Concepts v3.3 strategy combining 5-timeframe MTF alignment, BOS/CHoCH, Order Blocks & Breakers, Fair Value Gaps (50% CE), Liquidity Sweeps & IDM, Cumulative Delta divergence, ICT Silver Bullet windows, Liquidity Walls, Adaptive Confidence grading (A+/A/B), TP1 breakeven lock, and ATR trailing exits.",
+    supported_asset_classes: ["commodity", "forex"],
+    supported_instrument_types: ["commodity_spot", "forex_spot"],
+    default_params_by_symbol: {},
+    params_schema: {},
+  },
+  {
+    code: "gold_intraday",
+    version: 1,
+    name: "Gold (XAU/USD) Multi-Session Intraday & Structure Scalper",
+    description:
+      "Multi-mode Spot Gold (XAU/USD) day-trading strategy supporting EMA trend following, breakout & retest, momentum scalping, liquidity-sweep reversal, S/R reversal, VWAP mean reversion, and London/New York session breakouts.",
+    supported_asset_classes: ["commodity", "forex"],
+    supported_instrument_types: ["commodity_spot", "forex_spot"],
     default_params_by_symbol: {},
     params_schema: {},
   },

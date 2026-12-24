@@ -362,4 +362,161 @@ describe("Gold Trading & AI Agents / Trade Approval Gateway UI", () => {
       expect(screen.getByText(/Order ord-99 \(filled\)/i)).toBeInTheDocument();
     });
   });
+
+  it("deploys and starts SMC Pro v3.3 on a connected MT5 account from GoldTradingPanel", async () => {
+    const user = userEvent.setup();
+    let createdPayload: Record<string, unknown> | null = null;
+    let startedBotId: string | null = null;
+    const botsList: Array<Record<string, unknown>> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || "GET").toUpperCase();
+
+        if (url.includes("/api/gold/overview")) {
+          return new Response(
+            JSON.stringify({
+              symbol: "XAU/USD",
+              exchange: "mt5",
+              timeframe: "5m",
+              higher_timeframe: "1h",
+              as_of: "2026-12-23T15:00:00Z",
+              data_available: true,
+              session: "london_ny_overlap",
+              spot_price: "3614.16",
+              bid: "3614.09",
+              ask: "3614.23",
+              spread_bps: "0.39",
+              data_freshness_seconds: 1.2,
+              candles: [
+                { t: "2026-12-23T14:55:00Z", o: 3610, h: 3616, l: 3609, c: 3614.16, v: 210 },
+              ],
+              indicators: { ema_9: 3612.4, ema_21: 3608.1, rsi_14: 64.2, vwap: 3611.0 },
+              market_structure: {
+                trend_direction: "bullish",
+                market_regime: "bullish_trend",
+                nearest_support: 3605.0,
+                nearest_resistance: 3622.0,
+                break_of_structure: "bullish_bos",
+              },
+              multi_timeframe_summary: {},
+              economic_context: { calendar_feed_status: "unconfigured_no_fabricated_events" },
+              strategy_signals: [
+                { strategy: "smc_pro_v3 [A · 82%]", triggered: true, side: "BUY" },
+              ],
+              mt5_connected: true,
+              mt5_environment: "sandbox",
+              open_positions: [],
+              recent_trades: [],
+              recent_decisions: [],
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url.includes("/api/ai/agents?agent_type=gold_day_trading")) {
+          return new Response(
+            JSON.stringify({
+              agents: [],
+              supported_agent_types: ["gold_day_trading"],
+              operating_modes: ["analysis_only", "paper", "live"],
+              supported_timeframes: ["5m"],
+              gold_setups: ["smc_pro_v3"],
+              live_trading_enabled: false,
+              options_live_trading_enabled: false,
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url.endsWith("/api/exchanges") && method === "GET") {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "mt5-acct-1",
+                exchange: "mt5",
+                label: "mt5-gold-primary",
+                environment: "sandbox",
+                status: "active",
+                key_hint: "492088805",
+                last_validated_at: "2026-12-23T14:59:00Z",
+                last_error: null,
+                created_at: "2026-12-23T10:00:00Z",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+
+        if (url.endsWith("/api/bots") && method === "GET") {
+          return new Response(JSON.stringify(botsList), { status: 200 });
+        }
+
+        if (url.endsWith("/api/bots") && method === "POST") {
+          createdPayload = JSON.parse(String(init?.body ?? "{}"));
+          const created = {
+            id: "bot-smc-1",
+            name: createdPayload?.name ?? "Gold SMC Pro v3.3 MT5",
+            exchange: "mt5",
+            symbol: "XAU/USD",
+            strategy_code: "smc_pro_v3",
+            mode: "sandbox",
+            status: "stopped",
+            exchange_account_id: "mt5-acct-1",
+            exchange_account_label: "mt5-gold-primary",
+            candle_interval: "5m",
+          };
+          return new Response(JSON.stringify(created), { status: 201 });
+        }
+
+        if (url.endsWith("/api/bots/bot-smc-1/start") && method === "POST") {
+          startedBotId = "bot-smc-1";
+          const running = {
+            id: "bot-smc-1",
+            name: "Gold SMC Pro v3.3 MT5",
+            exchange: "mt5",
+            symbol: "XAU/USD",
+            strategy_code: "smc_pro_v3",
+            mode: "sandbox",
+            status: "running",
+            exchange_account_id: "mt5-acct-1",
+            exchange_account_label: "mt5-gold-primary",
+            candle_interval: "5m",
+          };
+          botsList.splice(0, botsList.length, running);
+          return new Response(JSON.stringify(running), { status: 200 });
+        }
+
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      })
+    );
+
+    render(<GoldTradingPanel />);
+
+    await screen.findByText("$3614.16");
+    expect(screen.getByTestId("gold-mt5-bot-deploy-card")).toBeInTheDocument();
+    await screen.findByText(/MT5 Account Ready: mt5-gold-primary \(sandbox\)/i);
+
+    const deployBtn = await screen.findByTestId("deploy-gold-bot-btn");
+    expect(deployBtn).toHaveTextContent(/Deploy & Start on Connected MT5/i);
+
+    await user.click(deployBtn);
+
+    await waitFor(() => {
+      expect(createdPayload).not.toBeNull();
+      expect(createdPayload?.exchange).toBe("mt5");
+      expect(createdPayload?.symbol).toBe("XAU/USD");
+      expect(createdPayload?.strategy_code).toBe("smc_pro_v3");
+      expect(createdPayload?.mode).toBe("sandbox");
+      expect(createdPayload?.exchange_account_id).toBe("mt5-acct-1");
+      expect(startedBotId).toBe("bot-smc-1");
+    });
+
+    await screen.findByText(
+      /Deployed & started "Gold SMC Pro v3.3 MT5" \(smc_pro_v3\) on connected MT5 account!/i
+    );
+    expect(screen.getByTestId("gold-bot-row-bot-smc-1")).toBeInTheDocument();
+  });
 });

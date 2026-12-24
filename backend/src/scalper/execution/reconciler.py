@@ -94,6 +94,7 @@ class ExchangeReconciler:
         account_adapter: AccountAdapter,
         unknown_grace: timedelta = timedelta(seconds=10),
         dust_tolerance: Decimal = Decimal("0.00000100"),
+        mode: TradingMode = TradingMode.LIVE,
     ) -> None:
         self.bot_id = bot_id
         self.user_id = user_id
@@ -103,6 +104,7 @@ class ExchangeReconciler:
         self.account_adapter = account_adapter
         self.unknown_grace = unknown_grace
         self.dust_tolerance = dust_tolerance
+        self.mode = mode
 
     async def handle_user_ws_event(
         self,
@@ -283,7 +285,7 @@ class ExchangeReconciler:
                 .join(Bot, Bot.id == Position.bot_id)
                 .where(
                     Bot.exchange_account_id == self.exchange_account_id,
-                    Position.mode == TradingMode.LIVE,
+                    Position.mode == self.mode,
                     Position.symbol == self.rules.symbol,
                     Position.status != PositionStatus.CLOSED,
                 )

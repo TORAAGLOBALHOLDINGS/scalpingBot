@@ -406,19 +406,30 @@ export default function BotsAndBacktestPage() {
     s.supported_instrument_types.includes(activeInstrument.instrument_type)
   );
 
+  const activeVenue = activeInstrument.exchange;
+  const venueDisplay =
+    activeVenue === "mt5" ? "MT5" : activeVenue === "alpaca" ? "Alpaca" : "Coinbase";
+  const venueAccounts = accounts.filter(
+    (a) => a.status === "active" && (!a.exchange || a.exchange === activeVenue)
+  );
+
   // Live round-trip cost & minimum viable TP% calculator (min_edge_multiple = 1.5x)
   const selectedAccount = accounts.find((a) => a.id === exchangeAccountId) ?? null;
   const activeFeeTier = selectedAccount?.fee_tier ?? preflight?.fee_tier ?? null;
   const estMakerRate = activeFeeTier
     ? Number(activeFeeTier.maker_rate)
-    : mode === "paper"
-      ? Number(btMakerFee || 0.004)
-      : 0.006;
+    : activeVenue === "mt5"
+      ? 0.00005
+      : mode === "paper"
+        ? Number(btMakerFee || 0.004)
+        : 0.006;
   const estTakerRate = activeFeeTier
     ? Number(activeFeeTier.taker_rate)
-    : mode === "paper"
-      ? Number(btTakerFee || 0.006)
-      : 0.012;
+    : activeVenue === "mt5"
+      ? 0.00005
+      : mode === "paper"
+        ? Number(btTakerFee || 0.006)
+        : 0.012;
   const estTierLabel = activeFeeTier?.tier_name
     ? `${activeFeeTier.tier_name} (${(estMakerRate * 100).toFixed(2)}% / ${(estTakerRate * 100).toFixed(2)}%)`
     : mode === "paper"
@@ -625,7 +636,26 @@ export default function BotsAndBacktestPage() {
                       !nextInst.compatible_strategies.includes(strategyCode) &&
                       nextInst.compatible_strategies[0]
                     ) {
-                      setStrategyCode(nextInst.compatible_strategies[0]);
+                      setStrategyCode(
+                        nextInst.compatible_strategies.includes("smc_pro_v3")
+                          ? "smc_pro_v3"
+                          : nextInst.compatible_strategies[0]
+                      );
+                    }
+                    if (nextInst?.exchange === "mt5") {
+                      setName("Gold SMC Pro v3.3 MT5 Bot");
+                      setCandleInterval("5m");
+                      setEntryLiquidity("taker");
+                      setCapitalPct("45");
+                      setMaxPosQuote("10000");
+                      setMaxSpreadBps("25");
+                      const mt5Acct = accounts.find(
+                        (a) => a.status === "active" && a.exchange === "mt5"
+                      );
+                      if (mt5Acct) {
+                        setExchangeAccountId(mt5Acct.id);
+                        setMode("sandbox");
+                      }
                     }
                   }}
                 >
@@ -681,13 +711,17 @@ export default function BotsAndBacktestPage() {
                   disabled={botDetail?.mode === "live"}
                 >
                   <option value="paper">Paper Simulation (L2 Book Walk)</option>
-                  <option value="sandbox">Coinbase Sandbox (Order Preview)</option>
+                  <option value="sandbox">
+                    {activeVenue === "mt5"
+                      ? "Connected MT5 Account (Demo / Sandbox Execution)"
+                      : `${venueDisplay} Sandbox (Order Preview)`}
+                  </option>
                 </Select>
               </div>
 
               <div className="space-y-1.5">
                 <label htmlFor="bot-account" className="text-xs font-medium text-slate-300">
-                  Connected Coinbase Account
+                  Connected {venueDisplay} Account
                 </label>
                 <Select
                   id="bot-account"
@@ -695,13 +729,11 @@ export default function BotsAndBacktestPage() {
                   onChange={(e) => setExchangeAccountId(e.target.value)}
                 >
                   <option value="">None (Paper Only)</option>
-                  {accounts
-                    .filter((a) => a.status === "active")
-                    .map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.label} ({a.environment} · {a.key_hint ?? "key"})
-                      </option>
-                    ))}
+                  {venueAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label} ({a.environment} · {a.key_hint ?? "key"})
+                    </option>
+                  ))}
                 </Select>
               </div>
 
@@ -1036,7 +1068,7 @@ export default function BotsAndBacktestPage() {
               className="space-y-3 rounded-lg border border-rose-500/30 bg-rose-500/5 p-4"
             >
               <div className="font-semibold text-rose-200">
-                Promote Bot to Live Coinbase Execution
+                Promote Bot to Live {venueDisplay} Execution
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="live-phrase" className="text-xs text-slate-300">
@@ -1060,8 +1092,8 @@ export default function BotsAndBacktestPage() {
                   className="rounded border-slate-600"
                 />
                 <span>
-                  I understand real funds on my Coinbase account are at risk of loss and no profits
-                  are guaranteed.
+                  I understand real funds on my {venueDisplay} account are at risk of loss and no
+                  profits are guaranteed.
                 </span>
               </label>
 

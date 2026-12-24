@@ -199,7 +199,7 @@ class RiskEngine:
 
         # 2. Available trading capital (spot cash or leveraged initial margin + entry fee)
         inst = mkt.instrument
-        if (
+        is_leveraged_margin = (
             inst is not None
             and inst.margin_requirement is not None
             and inst.instrument_type
@@ -210,7 +210,8 @@ class RiskEngine:
                 InstrumentType.CRYPTO_PERPETUAL,
                 InstrumentType.TRADITIONAL_FUTURE,
             }
-        ):
+        )
+        if is_leveraged_margin and inst is not None and inst.margin_requirement is not None:
             need = notional * inst.margin_requirement.initial_margin_rate + entry_fee
         else:
             need = notional + entry_fee
@@ -240,15 +241,21 @@ class RiskEngine:
         else:
             out.append(_ok("exposure", exposure_after=_s(acc.exposure_quote + notional)))
 
-        # 4. Position size
+        # 4. Position size (spot notional vs capital_per_trade_pct, or initial margin for CFDs)
         cap = acc.equity_quote * lim.capital_per_trade_pct / HUNDRED
+        alloc_used = (
+            notional * inst.margin_requirement.initial_margin_rate
+            if (is_leveraged_margin and inst is not None and inst.margin_requirement is not None)
+            else notional
+        )
         if it.quantity <= 0:
             out.append(_reject("position_size", "quantity must be positive"))
-        elif notional > cap * SIZE_TOLERANCE:
+        elif alloc_used > cap * SIZE_TOLERANCE:
+            label = "margin allocation" if is_leveraged_margin else "notional"
             out.append(
                 _reject(
                     "position_size",
-                    f"notional {notional} > {lim.capital_per_trade_pct}% of equity ({cap})",
+                    f"{label} {alloc_used} > {lim.capital_per_trade_pct}% of equity ({cap})",
                 )
             )
         elif notional > lim.max_position_quote * SIZE_TOLERANCE:

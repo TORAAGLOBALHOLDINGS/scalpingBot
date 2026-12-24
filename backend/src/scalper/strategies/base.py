@@ -54,6 +54,7 @@ class MarketContext:
     book_age_seconds: float | None
     ema_trend: float | None = None
     ema_slow_slope: float | None = None
+    recent_candles: tuple[Any, ...] = ()
 
     @property
     def atr_pct(self) -> float | None:

@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Square,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -34,6 +35,7 @@ import type {
 } from "@/lib/ai-agent-types";
 import type { AIProvidersOverview } from "@/lib/ai-provider-types";
 import { ApiClientError, apiFetch } from "@/lib/api";
+import type { BotDetail, BotSummary, ExchangeAccount } from "@/lib/types";
 import { fmtDateTime } from "@/lib/utils";
 
 const AGENT_TYPE_LABELS: Record<AIAgentType, string> = {
@@ -140,6 +142,24 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
   const [data, setData] = useState<GoldOverviewResponse | null>(null);
   const [goldAgents, setGoldAgents] = useState<AIAgent[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState("");
+  const [mt5Accounts, setMt5Accounts] = useState<ExchangeAccount[]>([]);
+  const [goldBots, setGoldBots] = useState<BotSummary[]>([]);
+  const [deployStrategy, setDeployStrategy] = useState<"smc_pro_v3" | "gold_intraday">(
+    "smc_pro_v3"
+  );
+  const [deployBotName, setDeployBotName] = useState("Gold SMC Pro v3.3 MT5");
+  const [deployMode, setDeployMode] = useState<"sandbox" | "paper">("paper");
+  const [deployAccountId, setDeployAccountId] = useState("");
+  const [deployInterval, setDeployInterval] = useState<"5m" | "1m">("5m");
+  const [smcMinConf, setSmcMinConf] = useState("65");
+  const [smcMinGrade, setSmcMinGrade] = useState<"A+" | "A" | "B" | "C">("B");
+  const [smcSlAtrMult, setSmcSlAtrMult] = useState("1.5");
+  const [smcTp1Rr, setSmcTp1Rr] = useState("2.0");
+  const [smcSessionOnly, setSmcSessionOnly] = useState(true);
+  const [smcSilverBullet, setSmcSilverBullet] = useState(true);
+  const [smcWalls, setSmcWalls] = useState(true);
+  const [deployDailyLossUsd, setDeployDailyLossUsd] = useState("50");
+  const [botBusy, setBotBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -148,18 +168,36 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
   const loadGold = useCallback(async () => {
     setLoading(true);
     try {
-      const [ov, cat] = await Promise.all([
+      const [ov, cat, exchList, botList] = await Promise.all([
         apiFetch<GoldOverviewResponse>(
           `/api/gold/overview?timeframe=${encodeURIComponent(timeframe)}&htf=${encodeURIComponent(htf)}`
         ),
         apiFetch<AgentsCatalogResponse>("/api/ai/agents?agent_type=gold_day_trading").catch(
           () => null
         ),
+        apiFetch<ExchangeAccount[]>("/api/exchanges").catch(() => null),
+        apiFetch<BotSummary[]>("/api/bots").catch(() => null),
       ]);
       setData(ov);
       if (cat) {
         setGoldAgents(cat.agents);
         setSelectedAgentId((prev) => prev || cat.agents[0]?.id || "");
+      }
+      if (exchList) {
+        const activeMt5 = exchList.filter((a) => a.exchange === "mt5" && a.status === "active");
+        setMt5Accounts(activeMt5);
+        if (activeMt5.length > 0) {
+          setDeployAccountId((prev) => {
+            if (!prev) {
+              setDeployMode("sandbox");
+              return activeMt5[0].id;
+            }
+            return prev;
+          });
+        }
+      }
+      if (botList) {
+        setGoldBots(botList.filter((b) => b.symbol === "XAU/USD" || b.exchange === "mt5"));
       }
       setError(null);
     } catch (err) {
@@ -200,6 +238,110 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
       setError(err instanceof ApiClientError ? err.message : "Gold AI analysis failed.");
     } finally {
       setAnalyzing(false);
+    }
+  };
+
+  const handleDeployGoldBot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBotBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (deployMode === "sandbox" && !deployAccountId) {
+        throw new Error(
+          "Connect and link your MT5 account in Settings first, or select Paper mode."
+        );
+      }
+      const stratParams =
+        deployStrategy === "smc_pro_v3"
+          ? {
+              min_conf: Number(smcMinConf) || 65,
+              min_grade: smcMinGrade,
+              atr_mult_sl: Number(smcSlAtrMult) || 1.5,
+              rr_ratio: Number(smcTp1Rr) || 2.0,
+              tp2_mult: Math.max(3.0, (Number(smcTp1Rr) || 2.0) * 1.5),
+              tp3_mult: Math.max(5.0, (Number(smcTp1Rr) || 2.0) * 2.5),
+              use_sess_flt: smcSessionOnly,
+              use_sb_boost: smcSilverBullet,
+              use_walls: smcWalls,
+              use_be: true,
+              use_trail: true,
+              entry_liquidity: "taker",
+            }
+          : {
+              setup_style: "london_session_breakout",
+              entry_liquidity: "taker",
+            };
+
+      const created = await apiFetch<BotDetail>("/api/bots", {
+        method: "POST",
+        body: JSON.stringify({
+          name: deployBotName.trim() || "Gold SMC Pro v3.3 MT5",
+          exchange: "mt5",
+          symbol: "XAU/USD",
+          strategy_code: deployStrategy,
+          mode: deployMode,
+          exchange_account_id: deployMode === "sandbox" ? deployAccountId : null,
+          candle_interval: deployInterval,
+          strategy_params: stratParams,
+          capital_per_trade_pct: "45",
+          max_position_quote: "10000",
+          max_open_positions: 1,
+          take_profit_pct: "0.65",
+          stop_loss_pct: "0.30",
+          max_daily_loss_quote: deployDailyLossUsd || "50",
+          max_drawdown_pct: "15",
+          max_spread_bps: "25",
+          max_slippage_bps: "15",
+          use_ai_filter: false,
+          min_ai_confidence: "0.60",
+          max_trades_per_day: 12,
+          max_hold_minutes: 240,
+        }),
+      });
+
+      const started = await apiFetch<BotDetail>(`/api/bots/${created.id}/start`, {
+        method: "POST",
+        body: JSON.stringify({ initial_quote_balance: "10000" }),
+      });
+      setNotice(
+        deployMode === "sandbox"
+          ? `Deployed & started "${started.name}" (${started.strategy_code}) on connected MT5 account!`
+          : `Deployed & started "${started.name}" (${started.strategy_code}) in Paper Simulation!`
+      );
+      await loadGold();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "Failed to deploy Gold bot."
+      );
+    } finally {
+      setBotBusy(false);
+    }
+  };
+
+  const handleToggleGoldBot = async (bot: BotSummary) => {
+    setBotBusy(true);
+    setError(null);
+    setNotice(null);
+    const isActive = bot.status === "running" || bot.status === "starting";
+    const action = isActive ? "stop" : "start";
+    try {
+      const updated = await apiFetch<BotDetail>(`/api/bots/${bot.id}/${action}`, {
+        method: "POST",
+        body: JSON.stringify(
+          isActive ? { end_paper_session: false } : { initial_quote_balance: "10000" }
+        ),
+      });
+      setNotice(`Gold bot "${updated.name}" is now ${updated.status}.`);
+      await loadGold();
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : `Failed to ${action} Gold bot.`);
+    } finally {
+      setBotBusy(false);
     }
   };
 
@@ -366,6 +508,296 @@ export function GoldTradingPanel({ isLight = false }: { isLight?: boolean }) {
             )}
           </div>
         </div>
+      </div>
+
+      {/* Deploy SMC Pro v3.3 & Gold Bots on Connected MT5 Account */}
+      <div
+        className={`rounded-xl border p-5 ${cardBg}`}
+        data-testid="gold-mt5-bot-deploy-card"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Bot className="h-4 w-4 text-amber-400" />
+              <h3 className="text-sm font-bold">
+                Deploy Gold Automated Strategy (SMC Pro v3.3 · Connected MT5 Account)
+              </h3>
+              <Badge variant="amber">SMC PRO v3.3</Badge>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              Deploy the institutional SMC Pro v3.3 framework (5-TF MTF Matrix, BOS/CHoCH, Order
+              Blocks &amp; Breakers, FVGs, Liquidity Sweeps, ICT Silver Bullet, Liquidity Walls, TP1
+              Breakeven &amp; ATR Trail) directly onto your linked MT5 account or Paper wallet.
+            </p>
+          </div>
+          {mt5Accounts.length > 0 ? (
+            <Badge variant="emerald">
+              MT5 Account Ready: {mt5Accounts[0].label} ({mt5Accounts[0].environment})
+            </Badge>
+          ) : (
+            <Badge variant="neutral">No Linked MT5 Account (Paper Available)</Badge>
+          )}
+        </div>
+
+        {goldBots.length > 0 && (
+          <div className="mt-4 space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Deployed Gold (XAU/USD) Bots
+            </div>
+            {goldBots.map((b) => {
+              const active = b.status === "running" || b.status === "starting";
+              return (
+                <div
+                  key={b.id}
+                  data-testid={`gold-bot-row-${b.id}`}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border/60 bg-elevated/40 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">{b.name}</span>
+                    <Badge variant="sky">{b.strategy_code}</Badge>
+                    <Badge variant={b.mode === "sandbox" ? "emerald" : "amber"}>
+                      {b.mode === "sandbox"
+                        ? `MT5 ACCOUNT (${b.exchange_account_label || "Sandbox/Demo"})`
+                        : b.mode.toUpperCase()}
+                    </Badge>
+                    <Badge variant={active ? "emerald" : "neutral"}>
+                      {b.status.toUpperCase()}
+                    </Badge>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant={active ? "danger" : "emerald"}
+                    disabled={botBusy}
+                    onClick={() => void handleToggleGoldBot(b)}
+                  >
+                    {active ? (
+                      <>
+                        <Square className="h-3.5 w-3.5" />
+                        Stop
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5" />
+                        Start
+                      </>
+                    )}
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <form onSubmit={handleDeployGoldBot} className="mt-4 space-y-4">
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="space-y-1">
+              <label htmlFor="gold-bot-strategy" className="text-[11px] font-medium text-slate-300">
+                Gold Trading Strategy
+              </label>
+              <Select
+                id="gold-bot-strategy"
+                value={deployStrategy}
+                onChange={(e) =>
+                  setDeployStrategy(e.target.value as "smc_pro_v3" | "gold_intraday")
+                }
+              >
+                <option value="smc_pro_v3">SMC Pro v3.3 Institutional Confluence</option>
+                <option value="gold_intraday">Gold Intraday Multi-Session Scalper</option>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="gold-bot-target" className="text-[11px] font-medium text-slate-300">
+                Execution Target
+              </label>
+              <Select
+                id="gold-bot-target"
+                value={deployMode}
+                onChange={(e) => setDeployMode(e.target.value as "sandbox" | "paper")}
+              >
+                <option value="sandbox" disabled={mt5Accounts.length === 0}>
+                  Connected MT5 Account (Demo / Sandbox Orders)
+                </option>
+                <option value="paper">Internal Paper Wallet Simulation</option>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="gold-bot-acct" className="text-[11px] font-medium text-slate-300">
+                Connected MT5 Account
+              </label>
+              <Select
+                id="gold-bot-acct"
+                value={deployAccountId}
+                disabled={deployMode === "paper" || mt5Accounts.length === 0}
+                onChange={(e) => setDeployAccountId(e.target.value)}
+              >
+                {mt5Accounts.length === 0 ? (
+                  <option value="">Link MT5 in Settings → Exchanges</option>
+                ) : (
+                  mt5Accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.label} ({a.environment} · #{a.key_hint ?? "mt5"})
+                    </option>
+                  ))
+                )}
+              </Select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label htmlFor="gold-bot-name" className="text-[11px] font-medium text-slate-300">
+                  Bot Name
+                </label>
+                <Input
+                  id="gold-bot-name"
+                  value={deployBotName}
+                  onChange={(e) => setDeployBotName(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="gold-bot-tf" className="text-[11px] font-medium text-slate-300">
+                  Candle TF
+                </label>
+                <Select
+                  id="gold-bot-tf"
+                  value={deployInterval}
+                  onChange={(e) => setDeployInterval(e.target.value as "5m" | "1m")}
+                >
+                  <option value="5m">5m</option>
+                  <option value="1m">1m</option>
+                </Select>
+              </div>
+            </div>
+          </div>
+
+          {deployStrategy === "smc_pro_v3" && (
+            <div className="grid gap-3 rounded-lg border border-border/60 bg-elevated/30 p-3.5 sm:grid-cols-2 lg:grid-cols-5">
+              <div className="space-y-1">
+                <label htmlFor="smc-min-conf" className="text-[11px] text-slate-400">
+                  Min Confidence (0–100)
+                </label>
+                <Input
+                  id="smc-min-conf"
+                  type="number"
+                  min="40"
+                  max="98"
+                  value={smcMinConf}
+                  onChange={(e) => setSmcMinConf(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="smc-min-grade" className="text-[11px] text-slate-400">
+                  Min Signal Grade
+                </label>
+                <Select
+                  id="smc-min-grade"
+                  value={smcMinGrade}
+                  onChange={(e) => setSmcMinGrade(e.target.value as "A+" | "A" | "B" | "C")}
+                >
+                  <option value="A+">A+ (&ge; 90)</option>
+                  <option value="A">A (&ge; 80)</option>
+                  <option value="B">B (&ge; 65)</option>
+                  <option value="C">C (&ge; 50)</option>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="smc-sl-atr" className="text-[11px] text-slate-400">
+                  SL ATR Multiplier
+                </label>
+                <Input
+                  id="smc-sl-atr"
+                  type="number"
+                  step="0.1"
+                  min="0.5"
+                  max="5.0"
+                  value={smcSlAtrMult}
+                  onChange={(e) => setSmcSlAtrMult(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="smc-tp1-rr" className="text-[11px] text-slate-400">
+                  TP1 Risk:Reward (R)
+                </label>
+                <Input
+                  id="smc-tp1-rr"
+                  type="number"
+                  step="0.25"
+                  min="1.0"
+                  max="10.0"
+                  value={smcTp1Rr}
+                  onChange={(e) => setSmcTp1Rr(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="gold-daily-loss" className="text-[11px] text-slate-400">
+                  Daily Loss Cap (USD)
+                </label>
+                <Input
+                  id="gold-daily-loss"
+                  type="number"
+                  min="10"
+                  step="5"
+                  value={deployDailyLossUsd}
+                  onChange={(e) => setDeployDailyLossUsd(e.target.value)}
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300 sm:col-span-2 lg:col-span-5">
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={smcSessionOnly}
+                    onChange={(e) => setSmcSessionOnly(e.target.checked)}
+                  />
+                  <span>London / NY Sessions Only</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={smcSilverBullet}
+                    onChange={(e) => setSmcSilverBullet(e.target.checked)}
+                  />
+                  <span>ICT Silver Bullet Boost (03–04 / 10–11 / 14–15 ET)</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={smcWalls}
+                    onChange={(e) => setSmcWalls(e.target.checked)}
+                  />
+                  <span>Liquidity Wall Resistance Filter</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-[11px] text-slate-400">
+              {deployMode === "sandbox"
+                ? "Orders execute directly on your connected MT5 Demo/Sandbox terminal via SAN-TLS Bridge (0.01 lot = 1 oz Gold)."
+                : "Orders simulate locally against live XAU/USD L1 quotes without sending MT5 broker tickets."}
+            </span>
+            <Button
+              type="submit"
+              size="sm"
+              data-testid="deploy-gold-bot-btn"
+              disabled={botBusy || (deployMode === "sandbox" && !deployAccountId)}
+            >
+              <Play className="h-3.5 w-3.5" />
+              {botBusy
+                ? "Deploying Gold Bot..."
+                : deployMode === "sandbox"
+                  ? "Deploy & Start on Connected MT5"
+                  : "Deploy & Start Paper Gold Bot"}
+            </Button>
+          </div>
+        </form>
       </div>
 
       {/* Programmatic Indicators & Multi-Timeframe Grid */}

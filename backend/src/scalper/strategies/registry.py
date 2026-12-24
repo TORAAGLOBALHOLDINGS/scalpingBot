@@ -27,6 +27,7 @@ from scalper.strategies.high_beta_breakout import (
     HighBetaBreakoutParams,
     HighBetaBreakoutStrategy,
 )
+from scalper.strategies.smc_pro_gold import SmcProGoldParams, SmcProGoldStrategy
 
 if TYPE_CHECKING:
     from scalper.instruments.models import Instrument
@@ -237,6 +238,37 @@ STRATEGIES: dict[str, StrategySpec] = {
                 "min_volume_ratio": 0.95,
                 "min_atr_pct": 0.0002,
                 "max_atr_pct": 0.012,
+            },
+        },
+    ),
+    "smc_pro_v3": StrategySpec(
+        code="smc_pro_v3",
+        version=3,
+        name="SMC Pro v3.3 Institutional Confluence Framework (Gold / FX)",
+        description=(
+            "Institutional Smart Money Concepts v3.3 strategy combining 5-timeframe MTF alignment, "
+            "BOS/CHoCH, Order Blocks & Breaker Blocks, Fair Value Gaps (50% CE), Liquidity Sweeps "
+            "& IDM, Cumulative Delta divergence, ICT Silver Bullet windows, Liquidity Walls, "
+            "Adaptive Confidence grading (A+/A/B), TP1 breakeven lock, and ATR trailing exits."
+        ),
+        params_model=SmcProGoldParams,
+        build=lambda p, s: SmcProGoldStrategy(p, s),
+        supported_asset_classes=frozenset({AssetClass.COMMODITY, AssetClass.FOREX}),
+        supported_instrument_types=frozenset(
+            {InstrumentType.COMMODITY_SPOT, InstrumentType.FOREX_SPOT}
+        ),
+        default_params_by_symbol={
+            "XAU/USD": {
+                "min_conf": 65,
+                "min_grade": "B",
+                "atr_mult_sl": 1.5,
+                "rr_ratio": 2.0,
+                "tp2_mult": 3.0,
+                "tp3_mult": 5.0,
+                "use_sess_flt": True,
+                "use_sb_boost": True,
+                "use_walls": True,
+                "entry_liquidity": "taker",
             },
         },
     ),

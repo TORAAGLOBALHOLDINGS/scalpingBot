@@ -951,6 +951,17 @@ async def start_bot(
     return await _detail_out(db, bot, strat, cfg)
 
 
+async def _is_mt5_broker_sandbox(db: DbSession, bot: Bot) -> bool:
+    if (
+        bot.exchange != "mt5"
+        or bot.mode is not TradingMode.SANDBOX
+        or bot.exchange_account_id is None
+    ):
+        return False
+    acct = await db.get(ExchangeAccount, bot.exchange_account_id)
+    return acct is not None and acct.environment is ExchangeEnvironment.SANDBOX
+
+
 async def cancel_bot_open_orders(
     db: DbSession,
     *,
@@ -962,7 +973,7 @@ async def cancel_bot_open_orders(
     end_paper_session: bool = False,
 ) -> int:
     now = datetime.now(UTC)
-    rules = default_product_rules(bot.symbol)
+    rules = default_product_rules(bot.symbol, exchange=bot.exchange)
     open_orders = list(
         (
             await db.execute(
@@ -971,7 +982,8 @@ async def cancel_bot_open_orders(
         ).scalars()
     )
     canceled_count = 0
-    if bot.mode in {TradingMode.PAPER, TradingMode.SANDBOX}:
+    is_mt5_demo_broker = await _is_mt5_broker_sandbox(db, bot)
+    if bot.mode in {TradingMode.PAPER, TradingMode.SANDBOX} and not is_mt5_demo_broker:
         for ord_row in open_orders:
             prev_state = ord_row.state
             ord_row.state = OrderState.CANCELED
@@ -1061,7 +1073,8 @@ async def _flatten_bot_position(
     rules = default_product_rules(bot.symbol, exchange=bot.exchange)
     ref_price = pos.avg_entry_price or Decimal("50000")
 
-    if bot.mode in {TradingMode.PAPER, TradingMode.SANDBOX}:
+    is_mt5_demo_broker = await _is_mt5_broker_sandbox(db, bot)
+    if bot.mode in {TradingMode.PAPER, TradingMode.SANDBOX} and not is_mt5_demo_broker:
         from scalper.core.ids import client_order_id, uuid7
         from scalper.core.money import quantize_db
         from scalper.db.models import OrderFill
@@ -1077,7 +1090,8 @@ async def _flatten_bot_position(
             else FeeModel.from_fee_tier(None)
         )
         oid = uuid7()
-        quote_qty = quantize_db(pos.quantity * ref_price)
+        mult = rules.contract_multiplier if rules.contract_multiplier > 0 else Decimal("1")
+        quote_qty = quantize_db(pos.quantity * ref_price * mult)
         fee_q = quantize_db(quote_qty * fees.taker_rate)
         ord_row = Order(
             id=oid,
@@ -1137,7 +1151,7 @@ async def _flatten_bot_position(
                 await persist_wallet(db, ps, wallet)
         return True
 
-    if not live_trading_enabled or bot.exchange_account_id is None:
+    if (not live_trading_enabled and not is_mt5_demo_broker) or bot.exchange_account_id is None:
         raise ApiError(
             409,
             "live_flatten_unavailable",
@@ -1152,7 +1166,7 @@ async def _flatten_bot_position(
         api_key,
         api_secret,
         rules,
-        True,
+        live_trading_enabled,
         live_exec_factory,
     )
     del api_key, api_secret
@@ -1162,7 +1176,7 @@ async def _flatten_bot_position(
             db,
             OrderSubmission(
                 bot_id=bot.id,
-                mode=TradingMode.LIVE,
+                mode=bot.mode,
                 symbol=bot.symbol,
                 side=Side.SELL,
                 order_type=OrderType.MARKET,
@@ -1176,6 +1190,8 @@ async def _flatten_bot_position(
                 time_in_force=TimeInForce.IOC,
             ),
         )
+        if acct.exchange == "mt5" and res.order.state is OrderState.ACCEPTED:
+            await om.reconcile_open_orders(db, bot_id=bot.id, strategy_code=strat_code)
         return res.order.state not in {OrderState.REJECTED, OrderState.CANCELED}
     finally:
         close_fn = getattr(adapter, "close", None)

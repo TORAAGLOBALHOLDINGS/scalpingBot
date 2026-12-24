@@ -23,17 +23,29 @@ except ImportError:  # pragma: no cover
     mt5 = None
 
 _MT5_LOCK = threading.Lock()
-_GOLD_ALIASES = ("XAUUSD", "XAUUSDm", "XAUUSD.m", "XAUUSD.raw", "XAUUSD.pro", "XAUUSD#", "GOLD")
+_GOLD_ALIASES = (
+    "XAUUSD",
+    "XAUUSDm",
+    "XAUUSD.m",
+    "XAUUSD.raw",
+    "XAUUSD.pro",
+    "XAUUSD#",
+    "GOLD",
+)
 
 
-def _fmt_dec(val: float | int | Decimal, places: int | None = None) -> str:
+def _fmt_dec(val: float | Decimal, places: int | None = None) -> str:
     if places is not None:
         return f"{Decimal(str(val)):.{places}f}"
     return format(Decimal(str(val)).normalize(), "f")
 
 
-def _iso_utc(epoch_s: int | float) -> str:
-    return datetime.fromtimestamp(float(epoch_s), tz=UTC).isoformat().replace("+00:00", "Z")
+def _iso_utc(epoch_s: float) -> str:
+    return (
+        datetime.fromtimestamp(float(epoch_s), tz=UTC)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 def _parse_iso(ts_raw: str) -> datetime:
@@ -70,7 +82,9 @@ def _resolve_broker_symbol(canonical_mt5: str) -> str:
             if not info.visible:
                 mt5.symbol_select(cand, True)
             return cand
-    raise ValueError(f"Symbol {canonical_mt5} is not available on the connected MT5 broker server.")
+    raise ValueError(
+        f"Symbol {canonical_mt5} is not available on the connected MT5 broker server."
+    )
 
 
 def _timeframe_const(tf: str) -> int:
@@ -99,7 +113,9 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
                 "logged_in": False,
                 "trade_allowed": False,
             }
-        raise RuntimeError("MetaTrader 5 terminal is not initialized or no account is logged in.")
+        raise RuntimeError(
+            "MetaTrader 5 terminal is not initialized or no account is logged in."
+        )
 
     term = mt5.terminal_info()
     acct = mt5.account_info()
@@ -188,10 +204,14 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
             "symbol": req_sym,
             "bid": _fmt_dec(tick.bid, digits),
             "ask": _fmt_dec(tick.ask, digits),
-            "last": _fmt_dec(tick.last if tick.last > 0 else (tick.bid + tick.ask) / 2.0, digits),
+            "last": _fmt_dec(
+                tick.last if tick.last > 0 else (tick.bid + tick.ask) / 2.0, digits
+            ),
             "volume": _fmt_dec(vol),
             "ts": _iso_utc(
-                getattr(tick, "time_msc", 0) / 1000.0 if getattr(tick, "time_msc", 0) else tick.time
+                getattr(tick, "time_msc", 0) / 1000.0
+                if getattr(tick, "time_msc", 0)
+                else tick.time
             ),
         }
 
@@ -216,7 +236,9 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
                 "l": _fmt_dec(float(r["low"]), digits),
                 "c": _fmt_dec(float(r["close"]), digits),
                 "v": _fmt_dec(
-                    float(r["real_volume"] if r["real_volume"] > 0 else r["tick_volume"])
+                    float(
+                        r["real_volume"] if r["real_volume"] > 0 else r["tick_volume"]
+                    )
                 ),
             }
             for r in sliced
@@ -225,6 +247,7 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
     if method == "place_order":
         req_sym = str(params["symbol"])
         brk_sym = _resolve_broker_symbol(req_sym)
+        info = mt5.symbol_info(brk_sym)
         tick = mt5.symbol_info_tick(brk_sym)
         if tick is None:
             raise ValueError(f"No live quote for {brk_sym}")
@@ -232,10 +255,20 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
         otype = str(params["type"]).lower()
         vol_f = float(params["volume"])
         tif = str(params.get("time_in_force") or "GTC").upper()
-        tif_const = {
-            "IOC": mt5.ORDER_FILLING_IOC,
-            "FOK": mt5.ORDER_FILLING_FOK,
-        }.get(tif, mt5.ORDER_FILLING_RETURN)
+
+        # Negotiate broker-supported filling mode from symbol_info.filling_mode bitmask
+        # (bit 1 = SYMBOL_FILLING_FOK, bit 2 = SYMBOL_FILLING_IOC; pending orders use RETURN).
+        f_mode = int(getattr(info, "filling_mode", 0)) if info is not None else 0
+        if otype != "market":
+            tif_const = mt5.ORDER_FILLING_RETURN
+        elif tif == "FOK" and (f_mode & 1):
+            tif_const = mt5.ORDER_FILLING_FOK
+        elif f_mode & 2:
+            tif_const = mt5.ORDER_FILLING_IOC
+        elif f_mode & 1:
+            tif_const = mt5.ORDER_FILLING_FOK
+        else:
+            tif_const = mt5.ORDER_FILLING_RETURN
 
         request: dict[str, Any] = {
             "symbol": brk_sym,
@@ -248,8 +281,31 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
         }
         if otype == "market":
             request["action"] = mt5.TRADE_ACTION_DEAL
-            request["type"] = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
+            request["type"] = (
+                mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
+            )
             request["price"] = float(tick.ask if side == "buy" else tick.bid)
+            # On retail_hedging accounts (margin_so_mode == 2), attach open BUY position ticket
+            # so exit SELL deals close the existing long position instead of opening a hedged short.
+            if side == "sell" and int(getattr(acct, "margin_so_mode", 2)) == 2:
+                open_buys = [
+                    p
+                    for p in (mt5.positions_get(symbol=brk_sym) or ())
+                    if int(getattr(p, "type", 1)) == 0
+                ]
+                if open_buys:
+                    exact = [
+                        p
+                        for p in open_buys
+                        if round(float(p.volume), 4) >= round(vol_f, 4)
+                    ]
+                    chosen = (
+                        exact
+                        or sorted(
+                            open_buys, key=lambda p: float(p.volume), reverse=True
+                        )
+                    )[0]
+                    request["position"] = int(chosen.ticket)
         else:
             request["action"] = mt5.TRADE_ACTION_PENDING
             request["type"] = (
@@ -304,7 +360,8 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
             else 0.0
         )
         comm = sum(
-            abs(float(getattr(d, "commission", 0.0))) + abs(float(getattr(d, "fee", 0.0)))
+            abs(float(getattr(d, "commission", 0.0)))
+            + abs(float(getattr(d, "fee", 0.0)))
             for d in matched_deals
         )
         st = "filled"
@@ -361,12 +418,20 @@ class _IpcHandler(socketserver.StreamRequestHandler):
         except ValueError as exc:
             resp = {
                 "ok": False,
-                "error": {"status_code": 400, "code": "mt5_rejected", "message": str(exc)},
+                "error": {
+                    "status_code": 400,
+                    "code": "mt5_rejected",
+                    "message": str(exc),
+                },
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             resp = {
                 "ok": False,
-                "error": {"status_code": 503, "code": "mt5_unavailable", "message": str(exc)},
+                "error": {
+                    "status_code": 503,
+                    "code": "mt5_unavailable",
+                    "message": str(exc),
+                },
             }
         self.wfile.write((json.dumps(resp) + "\n").encode("utf-8"))
 

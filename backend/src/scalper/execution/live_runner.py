@@ -90,14 +90,25 @@ class LiveBotRunner(BaseBotRunner):
         unknown_grace: timedelta = timedelta(seconds=60),
         predictor: LoadedModel | None = None,
         exchange: str | None = None,
+        mode: TradingMode = TradingMode.LIVE,
+        broker_sandbox_execution: bool = False,
     ) -> None:
-        if not live_trading_enabled:
-            raise PermissionError(
-                "LiveBotRunner refuses to initialize when live_trading_enabled is False"
-            )
+        if mode is TradingMode.LIVE:
+            if not live_trading_enabled:
+                raise PermissionError(
+                    "LiveBotRunner refuses to initialize when live_trading_enabled is False"
+                )
+        elif mode is TradingMode.SANDBOX:
+            if not broker_sandbox_execution:
+                raise PermissionError(
+                    "LiveBotRunner SANDBOX mode requires explicit broker_sandbox_execution=True"
+                )
+        else:
+            raise ValueError(f"Unsupported LiveBotRunner mode: {mode}")
         self.execution_adapter = execution_adapter
         self.account_adapter = account_adapter
         self.expected_slippage_bps = expected_slippage_bps
+        self.broker_sandbox_execution = broker_sandbox_execution
         orders = OrderManager(execution_adapter, rules, event_source=OrderEventSource.EXCHANGE_REST)
         self.reconciler = ExchangeReconciler(
             bot_id=bot_id,
@@ -107,12 +118,13 @@ class LiveBotRunner(BaseBotRunner):
             order_manager=orders,
             account_adapter=account_adapter,
             unknown_grace=unknown_grace,
+            mode=mode,
         )
         super().__init__(
             bot_id=bot_id,
             user_id=user_id,
             symbol=symbol,
-            mode=TradingMode.LIVE,
+            mode=mode,
             exchange_account_id=exchange_account_id,
             rules=rules,
             book=book,
@@ -130,9 +142,9 @@ class LiveBotRunner(BaseBotRunner):
         self, db: AsyncSession, *, warmup_candles: Sequence[Candle] = ()
     ) -> ReconciliationReport:
         bot = await db.get(Bot, self.bot_id)
-        if bot is None or bot.mode is not TradingMode.LIVE:
-            raise ValueError(f"live bot {self.bot_id} not found")
-        if bot.live_confirmed_at is None:
+        if bot is None or bot.mode is not self.mode:
+            raise ValueError(f"{self.mode.value} bot {self.bot_id} not found")
+        if self.mode is TradingMode.LIVE and bot.live_confirmed_at is None:
             raise PermissionError(f"live bot {self.bot_id} lacks recorded user confirmation")
         if bot.peak_equity_quote is not None and bot.peak_equity_quote > self._peak_equity:
             self._peak_equity = bot.peak_equity_quote
@@ -215,7 +227,7 @@ class LiveBotRunner(BaseBotRunner):
         ctx = self._extractor.engine.context(top, feed_live=bool(snap["live"]), now=ts)
         self._last_ctx = ctx
 
-        if bot.live_confirmed_at is None:
+        if self.mode is TradingMode.LIVE and bot.live_confirmed_at is None:
             return None
         if bot.status not in {BotStatus.RUNNING, BotStatus.HALTED}:
             await self.cancel_all_open_orders(db, reason=f"bot {bot.status.value}")
@@ -254,7 +266,7 @@ class LiveBotRunner(BaseBotRunner):
                 StrategySignal(
                     bot_id=self.bot_id,
                     config_id=self._config_id,
-                    mode=TradingMode.LIVE,
+                    mode=self.mode,
                     ts=ts,
                     symbol=self.symbol,
                     signal_type=SignalType.NO_TRADE,
@@ -272,7 +284,7 @@ class LiveBotRunner(BaseBotRunner):
         sig_row = StrategySignal(
             bot_id=self.bot_id,
             config_id=self._config_id,
-            mode=TradingMode.LIVE,
+            mode=self.mode,
             ts=ts,
             symbol=self.symbol,
             signal_type=SignalType.ENTRY,
@@ -411,11 +423,11 @@ class LiveBotRunner(BaseBotRunner):
         sig_row.outcome = SignalOutcome.ACTED
         await db.flush()
         try:
-            return await self.orders.submit(
+            res = await self.orders.submit(
                 db,
                 OrderSubmission(
                     bot_id=self.bot_id,
-                    mode=TradingMode.LIVE,
+                    mode=self.mode,
                     symbol=self.symbol,
                     side=Side.BUY,
                     order_type=order_type,
@@ -432,6 +444,13 @@ class LiveBotRunner(BaseBotRunner):
                     take_profit_price=sig.take_profit_price,
                 ),
             )
+            if self.venue_id == "mt5" and order_type is OrderType.MARKET:
+                rep_fill = await self.reconciler.reconcile(
+                    db, strategy_code=self.strategy_code, now=ts
+                )
+                if rep_fill.balances is not None:
+                    self._latest_balances = rep_fill.balances
+            return res
         except DuplicateOrderError:
             sig_row.outcome = SignalOutcome.RISK_REJECTED
             await db.commit()
@@ -505,7 +524,7 @@ class LiveBotRunner(BaseBotRunner):
         sig_row = StrategySignal(
             bot_id=self.bot_id,
             config_id=self._config_id,
-            mode=TradingMode.LIVE,
+            mode=self.mode,
             ts=now,
             symbol=self.symbol,
             signal_type=SignalType.EXIT,
@@ -543,11 +562,11 @@ class LiveBotRunner(BaseBotRunner):
         sig_row.outcome = SignalOutcome.ACTED
         await db.flush()
         try:
-            return await self.orders.submit(
+            res = await self.orders.submit(
                 db,
                 OrderSubmission(
                     bot_id=self.bot_id,
-                    mode=TradingMode.LIVE,
+                    mode=self.mode,
                     symbol=self.symbol,
                     side=Side.SELL,
                     order_type=OrderType.MARKET,
@@ -562,6 +581,13 @@ class LiveBotRunner(BaseBotRunner):
                     time_in_force=TimeInForce.IOC,
                 ),
             )
+            if self.venue_id == "mt5":
+                rep_exit = await self.reconciler.reconcile(
+                    db, strategy_code=self.strategy_code, now=now
+                )
+                if rep_exit.balances is not None:
+                    self._latest_balances = rep_exit.balances
+            return res
         except DuplicateOrderError:
             await db.commit()
             return None
@@ -596,11 +622,11 @@ class LiveBotRunner(BaseBotRunner):
         ref_bid = top.best_bid if top is not None else (active_pos.avg_entry_price or Decimal(0))
         if ref_bid <= 0:
             return None
-        return await self.orders.submit(
+        res = await self.orders.submit(
             db,
             OrderSubmission(
                 bot_id=self.bot_id,
-                mode=TradingMode.LIVE,
+                mode=self.mode,
                 symbol=self.symbol,
                 side=Side.SELL,
                 order_type=OrderType.MARKET,
@@ -614,6 +640,11 @@ class LiveBotRunner(BaseBotRunner):
                 time_in_force=TimeInForce.IOC,
             ),
         )
+        if self.venue_id == "mt5":
+            rep_flat = await self.reconciler.reconcile(db, strategy_code=self.strategy_code, now=ts)
+            if rep_flat.balances is not None:
+                self._latest_balances = rep_flat.balances
+        return res
 
     async def _build_account_state(
         self, db: AsyncSession, *, mark_price: Decimal, now: datetime
@@ -621,7 +652,7 @@ class LiveBotRunner(BaseBotRunner):
         stats = await ledger_account_stats(
             db,
             bot_id=self.bot_id,
-            mode=TradingMode.LIVE,
+            mode=self.mode,
             now=now,
             mark_price=mark_price,
         )
