@@ -22,8 +22,8 @@ Every scalping order—whether triggered by a deterministic strategy or an AI Tr
 | 10 | `ai_confidence_gate` | When AI filter enabled, calibrated `P(win) >= min_ai_confidence` | `REJECT` |
 | 11 | `fee_edge_viability` | Expected target net of round-trip fees + spread + slippage `> 0` | `REJECT` |
 | 12 | `min_and_max_order_size` | Quantized quantity satisfies venue `lot_size`, `min_order_size`, `min_notional` | `REJECT` |
-| 13 | `max_position_notional` | Order quote notional `<= max_position_quote` and `% capital` cap | `REJECT` |
-| 14 | `available_balance` | Fee-adjusted available quote cash covers total order cost | `REJECT` |
+| 13 | `max_position_notional` | Order quote notional `<= max_position_quote`; `% capital` cap checks full notional on cash spot and required initial margin (`notional * initial_margin_rate`) on leveraged FX/Commodities (`v0.10.0`) | `REJECT` |
+| 14 | `available_balance` | Fee-adjusted available quote cash / free margin covers required order cost or initial margin | `REJECT` |
 | 15 | `max_open_positions` | Open + closing positions `< max_open_positions` | `REJECT` |
 | 16 | `max_daily_trades` | UTC daily executed entries `< max_daily_trades` | `REJECT` |
 | 17 | `max_daily_loss` | UTC daily realized net P&L `> -max_daily_loss_quote` | `HALT` bot |
@@ -79,6 +79,12 @@ In `LIVE` mode, **the exchange is the single source of truth**:
 
 - Queries Coinbase/Alpaca open and recent orders by `client_order_id` every 30 seconds (respecting a `10s` `unknown_grace` window so eventual consistency cannot prematurely mark an in-flight order `REJECTED`).
 - Compares actual exchange base asset balance (`available + hold`) against open `LIVE` ledger inventory; if actual held balance drops below ledger quantity, triggers an immediate **`BalanceReconciliationDriftHalt`** (`HALT` + critical Prometheus alert).
+
+### C. Connected MT5 Demo/Sandbox Execution (`v0.10.0`, `LiveBotRunner` with `broker_sandbox_execution=True`)
+Unlike Coinbase (where `sandbox` mode calls `POST /orders/preview` and simulates fills locally), MetaTrader 5 provides dedicated **Demo (`ExchangeEnvironment.SANDBOX`)** brokerage accounts:
+
+- When a Spot Gold (`mt5:XAU/USD`) bot is configured in `TradingMode.SANDBOX` with a linked `SANDBOX` MT5 account, `BotSupervisor` instantiates `LiveBotRunner(..., mode=TradingMode.SANDBOX, broker_sandbox_execution=True)`.
+- Orders execute directly on the connected MT5 Demo terminal via `Mt5ExecutionAdapter` (with automatic `IOC`/`FOK`/`RETURN` `filling_mode` negotiation and `retail_hedging` exit ticket attachment), reconcile fills immediately into PostgreSQL, and forward stop/cancel/flatten actions to MT5—while `ExchangeEnvironment.PRODUCTION` and `TradingMode.LIVE` remain hard-blocked unless `SCALPER_LIVE_TRADING_ENABLED=true`.
 
 ---
 

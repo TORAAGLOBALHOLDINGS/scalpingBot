@@ -1,6 +1,6 @@
 # Account Onboarding & 5-Domain UI Navigation Tour
 
-This guide walks through first-time operator registration, email verification, TOTP two-factor authentication (2FA), and the streamlined **5-domain workspace layout** (`v0.8.1` – `v0.9.0`) featuring contextual breadcrumbs, mobile bottom dock navigation, a 4-stage Options workflow bar, a 5-group AI Studio switcher, and a unified 3-Vault credential hub.
+This guide walks through first-time operator registration, email verification, TOTP two-factor authentication (2FA), and the streamlined **5-domain workspace layout** (`v0.8.1` – `v0.10.0`) featuring contextual breadcrumbs, mobile bottom dock navigation, a 4-stage Options workflow bar, a 5-group AI Studio switcher, and a unified 3-Vault credential hub.
 
 ---
 
@@ -57,8 +57,8 @@ Every `/dashboard/*` page exposes domain-appropriate emergency controls:
 |---|---|---|
 | **Overview** | `/dashboard` | Mode switcher (`PAPER` \| `SANDBOX` \| `LIVE`), wallet balances, daily/total net-after-fee P&L, active bots table, UTC daily ledger |
 | **Live Trading** | `/dashboard/live` | Real-time SSE stream (`/api/stream`), TradingView candlestick chart (`1m`/`5m`/`15m`/`1h`), Level-2 order book imbalance, live signal & AI filter feed |
-| **Gold Trading (`XAU/USD`)** | `/dashboard/gold` | Multi-timeframe (`1m`–`1d`) Spot Gold cockpit, programmatic Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, 10-state regime), London/NY session status, Gold AI proposals |
-| **Bots & Backtest** | `/dashboard/bots` | Multi-instrument bot builder (`ema_scalper`, `crypto_momentum`, `high_beta_breakout`, `equity_session_momentum`, `gold_intraday`), passive maker re-pegging, net-after-cost backtester, 8-check live preflight |
+| **Gold Trading (`XAU/USD`)** | `/dashboard/gold` | Multi-timeframe (`1m`–`1d`) Spot Gold cockpit, 1-click connected-MT5 / Paper bot deployment for **`smc_pro_v3`**, **`gold_velocity_scalper`**, and `gold_intraday`, Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, 10-state regime), and Gold AI proposals |
+| **Bots & Backtest** | `/dashboard/bots` | Multi-instrument bot builder (`ema_scalper`, `crypto_momentum`, `high_beta_breakout`, `equity_session_momentum`, `smc_pro_v3`, `gold_velocity_scalper`, `gold_intraday`), passive maker re-pegging, **366-day (`7D / 30D / 90D / 1Y`) net-after-cost backtester with MT5 auto-backfill**, 8-check live preflight |
 | **Trade History** | `/dashboard/trades` | Confirmed round-trip fills, exact `Decimal` fee & slippage attribution, exit-reason breakdown (`take_profit`, `stop_loss`, `breakeven`, `timeout`, `signal`), CSV/JSON export |
 
 ### Domain 2 — OPTIONS TRADING (15 Dedicated Pages)
