@@ -808,10 +808,14 @@ async def test_shared_account_reconcilers_upsert_identical_timestamp_without_con
 
     exec_adapter = FakeLiveExecutionAdapter()
     acct1 = FakeAccountAdapter(
-        balances=[Balance("USD", D("500.00"), D("0")), Balance("BTC", D("0"), D("0"))]
+        SAFE_PERMS,
+        [Balance("USD", D("500.00"), D("0")), Balance("BTC", D("0"), D("0"))],
+        None,
     )
     acct2 = FakeAccountAdapter(
-        balances=[Balance("USD", D("495.00"), D("5.00")), Balance("BTC", D("0.01"), D("0"))]
+        SAFE_PERMS,
+        [Balance("USD", D("495.00"), D("5.00")), Balance("BTC", D("0.01"), D("0"))],
+        None,
     )
     rec1 = ExchangeReconciler(
         bot_id=b1_id,
