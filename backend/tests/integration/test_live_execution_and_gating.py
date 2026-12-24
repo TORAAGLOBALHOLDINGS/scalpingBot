@@ -779,3 +779,75 @@ async def test_halted_bot_continues_protective_reduce_only_stop_loss_monitoring(
     assert exit_res.order.state is OrderState.FILLED
     assert exit_res.position is not None and exit_res.position.status is PositionStatus.CLOSED
     assert exit_res.trade is not None
+
+
+async def test_shared_account_reconcilers_upsert_identical_timestamp_without_conflict(
+    api: ApiHarness,
+) -> None:
+    """Two bots (e.g., 1m Velocity + 5m SMC Pro) sharing one exchange_account_id must reconcile
+    at the exact same 5-minute boundary timestamp without UniqueViolationError."""
+    from scalper.execution.order_manager import OrderManager
+    from scalper.execution.reconciler import ExchangeReconciler
+
+    await api.signup_verified("multi-mt5@example.com")
+    acct_id = await _connect_account(api, label="shared-mt5")
+
+    r1 = await api.client.post(
+        "/api/bots",
+        json={"name": "Velocity 1m", "symbol": "BTC/USD", "mode": "paper"},
+    )
+    r2 = await api.client.post(
+        "/api/bots",
+        json={"name": "SMC 5m", "symbol": "BTC/USD", "mode": "paper"},
+    )
+    assert r1.status_code == 201 and r2.status_code == 201
+    b1_id = uuid.UUID(r1.json()["id"])
+    b2_id = uuid.UUID(r2.json()["id"])
+    bot1 = await api.session.get(Bot, b1_id)
+    assert bot1 is not None
+
+    exec_adapter = FakeLiveExecutionAdapter()
+    acct1 = FakeAccountAdapter(
+        balances=[Balance("USD", D("500.00"), D("0")), Balance("BTC", D("0"), D("0"))]
+    )
+    acct2 = FakeAccountAdapter(
+        balances=[Balance("USD", D("495.00"), D("5.00")), Balance("BTC", D("0.01"), D("0"))]
+    )
+    rec1 = ExchangeReconciler(
+        bot_id=b1_id,
+        user_id=bot1.user_id,
+        exchange_account_id=acct_id,
+        rules=RULES,
+        order_manager=OrderManager(exec_adapter),
+        account_adapter=acct1,
+        mode=TradingMode.SANDBOX,
+    )
+    rec2 = ExchangeReconciler(
+        bot_id=b2_id,
+        user_id=bot1.user_id,
+        exchange_account_id=acct_id,
+        rules=RULES,
+        order_manager=OrderManager(exec_adapter),
+        account_adapter=acct2,
+        mode=TradingMode.SANDBOX,
+    )
+
+    shared_ts = NOW + timedelta(minutes=15)
+    rep1 = await rec1.reconcile(api.session, now=shared_ts)
+    rep2 = await rec2.reconcile(api.session, now=shared_ts)
+    assert rep1.exchange_reachable and rep2.exchange_reachable
+
+    snaps = {
+        s.asset: s
+        for s in (
+            await api.session.execute(
+                select(ExchangeBalanceSnapshot).where(
+                    ExchangeBalanceSnapshot.exchange_account_id == acct_id,
+                    ExchangeBalanceSnapshot.fetched_at == shared_ts,
+                )
+            )
+        ).scalars()
+    }
+    assert snaps["USD"].available == D("495.00")
+    assert snaps["USD"].hold == D("5.00")
+    assert snaps["BTC"].available == D("0.01")

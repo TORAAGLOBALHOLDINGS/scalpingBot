@@ -513,3 +513,154 @@ async def test_tcp_wine_ipc_backend_reassembles_multi_chunk_large_candle_payload
     )
     assert len(candles) == 3000
     assert candles[0]["c"] == "3451.900"
+
+
+def test_wine_mt5_worker_uses_margin_mode_not_margin_so_mode_for_hedging_exits() -> None:
+    """Brokers like Exness report ``margin_mode == 2`` (retail_hedging) alongside
+    ``margin_so_mode == 0`` (percent stop-out); ``wine_mt5_worker`` must read ``margin_mode``
+    and attach the oldest exact-volume open BUY ticket on exit SELL deals."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    worker_path = (
+        Path(__file__).resolve().parents[3] / "infra" / "mt5-bridge" / "wine_mt5_worker.py"
+    )
+    spec = importlib.util.spec_from_file_location("wine_mt5_worker_test", worker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sent_requests: list[dict[str, Any]] = []
+
+    class _FakeMt5:
+        ORDER_FILLING_FOK = 0
+        ORDER_FILLING_IOC = 1
+        ORDER_FILLING_RETURN = 2
+        ORDER_TIME_GTC = 0
+        TRADE_ACTION_DEAL = 1
+        TRADE_ACTION_PENDING = 5
+        ORDER_TYPE_BUY = 0
+        ORDER_TYPE_SELL = 1
+        TRADE_RETCODE_DONE = 10009
+        TRADE_RETCODE_DONE_PARTIAL = 10010
+        TRADE_RETCODE_PLACED = 10008
+
+        @staticmethod
+        def initialize(**_: Any) -> bool:
+            return True
+
+        @staticmethod
+        def terminal_info() -> Any:
+            return SimpleNamespace(connected=True, trade_allowed=True)
+
+        @staticmethod
+        def account_info() -> Any:
+            return SimpleNamespace(
+                login=492088805,
+                server="Exness-MT5Trial9",
+                currency="USD",
+                balance=500.0,
+                equity=500.0,
+                margin_free=500.0,
+                leverage=2000,
+                trade_mode=0,
+                margin_mode=2,  # ACCOUNT_MARGIN_MODE_RETAIL_HEDGING
+                margin_so_mode=0,  # ACCOUNT_STOPOUT_MODE_PERCENT
+                trade_allowed=True,
+                trade_expert=True,
+            )
+
+        @staticmethod
+        def symbol_info(sym: str) -> Any:
+            if sym == "XAUUSDm":
+                return SimpleNamespace(
+                    visible=True,
+                    digits=2,
+                    filling_mode=2,  # IOC
+                    trade_mode=4,
+                    volume_step=0.01,
+                    volume_min=0.01,
+                    volume_max=100.0,
+                    trade_tick_size=0.01,
+                    point=0.01,
+                    trade_contract_size=100.0,
+                )
+            return None
+
+        @staticmethod
+        def symbol_info_tick(sym: str) -> Any:
+            return SimpleNamespace(
+                bid=3647.10, ask=3647.24, last=3647.17, volume=10, time=1700000000
+            )
+
+        @staticmethod
+        def positions_get(symbol: str | None = None) -> tuple[Any, ...]:
+            assert symbol == "XAUUSDm"
+            return (
+                SimpleNamespace(ticket=1001, symbol="XAUUSDm", type=0, volume=0.05, time_msc=100),
+                SimpleNamespace(ticket=1003, symbol="XAUUSDm", type=0, volume=0.01, time_msc=300),
+                SimpleNamespace(ticket=1002, symbol="XAUUSDm", type=0, volume=0.01, time_msc=200),
+            )
+
+        @staticmethod
+        def order_send(req: dict[str, Any]) -> Any:
+            sent_requests.append(dict(req))
+            return SimpleNamespace(retcode=10009, order=9001, deal=9002, comment="Done")
+
+    mod.mt5 = _FakeMt5()
+
+    sess = mod._dispatch("get_session", {})
+    assert sess["margin_mode"] == "retail_hedging"
+
+    res = mod._dispatch(
+        "place_order",
+        {
+            "symbol": "XAUUSD",
+            "side": "sell",
+            "type": "market",
+            "volume": "0.01",
+            "time_in_force": "IOC",
+            "client_order_id": "exit_vel_001",
+        },
+    )
+    assert res == {"ticket": "9001", "status": "accepted"}
+    assert len(sent_requests) == 1
+    # Must select ticket 1002 (oldest exact 0.01-lot open BUY position)
+    assert sent_requests[0]["position"] == 1002
+
+
+@pytest.mark.asyncio
+async def test_upsert_balance_snapshots_compiles_atomic_pg_on_conflict() -> None:
+    """``upsert_balance_snapshots`` must compile an atomic PostgreSQL ``ON CONFLICT DO UPDATE``
+    statement, deduplicating repeated asset codes and clamping negative values."""
+    import uuid
+
+    from sqlalchemy.dialects import postgresql
+
+    from scalper.exchanges.snapshots import upsert_balance_snapshots
+
+    captured_sql: list[str] = []
+
+    class _RecordingSession:
+        async def execute(self, stmt: Any) -> None:
+            compiled = str(
+                stmt.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": False},
+                )
+            )
+            captured_sql.append(compiled)
+
+    await upsert_balance_snapshots(
+        _RecordingSession(),  # type: ignore[arg-type]
+        exchange_account_id=uuid.uuid4(),
+        fetched_at=datetime(2026, 12, 24, 5, 30, tzinfo=UTC),
+        balances=[
+            ("usd", Decimal("498.50"), Decimal("1.50")),
+            ("USD", Decimal("500.00"), Decimal("-0.10")),
+            ("XAU", Decimal("0.01"), Decimal("0")),
+        ],
+    )
+    assert len(captured_sql) == 1
+    assert "ON CONFLICT (exchange_account_id, fetched_at, asset) DO UPDATE SET" in captured_sql[0]
