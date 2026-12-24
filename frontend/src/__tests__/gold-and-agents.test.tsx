@@ -519,4 +519,160 @@ describe("Gold Trading & AI Agents / Trade Approval Gateway UI", () => {
     );
     expect(screen.getByTestId("gold-bot-row-bot-smc-1")).toBeInTheDocument();
   });
+
+  it("selects Gold Velocity Scalper (1m/5m) and deploys it onto the connected MT5 account", async () => {
+    const user = userEvent.setup();
+    let createdPayload: Record<string, unknown> | null = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || "GET").toUpperCase();
+
+        if (url.includes("/api/gold/overview")) {
+          return new Response(
+            JSON.stringify({
+              symbol: "XAU/USD",
+              exchange: "mt5",
+              timeframe: "5m",
+              higher_timeframe: "1h",
+              as_of: "2026-12-23T15:00:00Z",
+              data_available: true,
+              session: "london_ny_overlap",
+              spot_price: "3624.16",
+              bid: "3624.09",
+              ask: "3624.23",
+              spread_bps: "0.39",
+              data_freshness_seconds: 1.0,
+              candles: [
+                { t: "2026-12-23T14:55:00Z", o: 3620, h: 3626, l: 3619, c: 3624.16, v: 240 },
+              ],
+              indicators: { ema_9: 3622.4, ema_21: 3618.1, rsi_14: 62.0, vwap: 3621.0 },
+              market_structure: {
+                trend_direction: "bullish",
+                market_regime: "bullish_trend",
+                nearest_support: 3615.0,
+                nearest_resistance: 3632.0,
+              },
+              multi_timeframe_summary: {},
+              economic_context: { calendar_feed_status: "unconfigured_no_fabricated_events" },
+              strategy_signals: [
+                { strategy: "gold_velocity_scalper [SQZ · ny_comex_open_kz]", triggered: true, side: "BUY" },
+              ],
+              mt5_connected: true,
+              mt5_environment: "sandbox",
+              open_positions: [],
+              recent_trades: [],
+              recent_decisions: [],
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url.includes("/api/ai/agents?agent_type=gold_day_trading")) {
+          return new Response(
+            JSON.stringify({
+              agents: [],
+              supported_agent_types: ["gold_day_trading"],
+              operating_modes: ["analysis_only", "paper", "live"],
+              supported_timeframes: ["1m", "5m"],
+              gold_setups: ["gold_velocity_scalper"],
+              live_trading_enabled: false,
+              options_live_trading_enabled: false,
+            }),
+            { status: 200 }
+          );
+        }
+
+        if (url.endsWith("/api/exchanges") && method === "GET") {
+          return new Response(
+            JSON.stringify([
+              {
+                id: "mt5-acct-1",
+                exchange: "mt5",
+                label: "mt5-gold-primary",
+                environment: "sandbox",
+                status: "active",
+                key_hint: "492088805",
+                last_validated_at: "2026-12-23T14:59:00Z",
+                last_error: null,
+                created_at: "2026-12-23T10:00:00Z",
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+
+        if (url.endsWith("/api/bots") && method === "GET") {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+
+        if (url.endsWith("/api/bots") && method === "POST") {
+          createdPayload = JSON.parse(String(init?.body ?? "{}"));
+          return new Response(
+            JSON.stringify({
+              id: "bot-vel-1",
+              name: createdPayload?.name ?? "Gold Velocity Scalper MT5",
+              exchange: "mt5",
+              symbol: "XAU/USD",
+              strategy_code: "gold_velocity_scalper",
+              mode: "sandbox",
+              status: "stopped",
+              exchange_account_id: "mt5-acct-1",
+              exchange_account_label: "mt5-gold-primary",
+              candle_interval: "1m",
+            }),
+            { status: 201 }
+          );
+        }
+
+        if (url.endsWith("/api/bots/bot-vel-1/start") && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              id: "bot-vel-1",
+              name: "Gold Velocity Scalper MT5",
+              exchange: "mt5",
+              symbol: "XAU/USD",
+              strategy_code: "gold_velocity_scalper",
+              mode: "sandbox",
+              status: "running",
+              exchange_account_id: "mt5-acct-1",
+              exchange_account_label: "mt5-gold-primary",
+              candle_interval: "1m",
+            }),
+            { status: 200 }
+          );
+        }
+
+        throw new Error(`Unexpected fetch: ${method} ${url}`);
+      })
+    );
+
+    render(<GoldTradingPanel />);
+
+    await screen.findByText("$3624.16");
+    await screen.findByText(/MT5 Account Ready: mt5-gold-primary \(sandbox\)/i);
+
+    await user.selectOptions(
+      screen.getByLabelText(/Gold Trading Strategy/i),
+      "gold_velocity_scalper"
+    );
+    expect(screen.getByTestId("gold-velocity-params")).toBeInTheDocument();
+
+    await user.click(screen.getByTestId("deploy-gold-bot-btn"));
+
+    await waitFor(() => {
+      expect(createdPayload).not.toBeNull();
+      expect(createdPayload?.strategy_code).toBe("gold_velocity_scalper");
+      expect(createdPayload?.candle_interval).toBe("1m");
+      expect(createdPayload?.mode).toBe("sandbox");
+      expect(createdPayload?.exchange_account_id).toBe("mt5-acct-1");
+      expect(createdPayload?.name).toBe("Gold Velocity Scalper MT5");
+    });
+
+    await screen.findByText(
+      /Deployed & started "Gold Velocity Scalper MT5" \(gold_velocity_scalper\) on connected MT5 account!/i
+    );
+  });
 });

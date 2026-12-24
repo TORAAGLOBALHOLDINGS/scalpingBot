@@ -677,7 +677,21 @@ export default function BotsAndBacktestPage() {
                   data-testid="bot-strategy-select"
                   value={strategyCode}
                   disabled={Boolean(botDetail)}
-                  onChange={(e) => setStrategyCode(e.target.value)}
+                  onChange={(e) => {
+                    const nextCode = e.target.value;
+                    setStrategyCode(nextCode);
+                    if (!botDetail && nextCode === "gold_velocity_scalper") {
+                      setName("Gold Velocity Scalper MT5");
+                      setCandleInterval("1m");
+                      setEntryLiquidity("taker");
+                      setTpPct("0.35");
+                      setSlPct("0.15");
+                    } else if (!botDetail && nextCode === "smc_pro_v3") {
+                      setName("Gold SMC Pro v3.3 MT5 Bot");
+                      setCandleInterval("5m");
+                      setEntryLiquidity("taker");
+                    }
+                  }}
                 >
                   {(compatibleStrategies.length > 0 ? compatibleStrategies : strategies).map(
                     (st) => (

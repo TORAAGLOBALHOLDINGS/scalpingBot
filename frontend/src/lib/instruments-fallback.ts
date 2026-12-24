@@ -334,7 +334,7 @@ export const FALLBACK_PHASE1_INSTRUMENTS: InstrumentInfo[] = [
     rollout_phase: 3,
     metadata_source: "registry_default",
     engine_tracked: true,
-    compatible_strategies: ["smc_pro_v3", "gold_intraday"],
+    compatible_strategies: ["smc_pro_v3", "gold_velocity_scalper", "gold_intraday"],
     last_price: null,
     spread_bps: null,
   },
@@ -380,6 +380,17 @@ export const FALLBACK_STRATEGIES: CompatibleStrategyInfo[] = [
     name: "SMC Pro v3.3 Institutional Confluence Framework (Gold / FX)",
     description:
       "Institutional Smart Money Concepts v3.3 strategy combining 5-timeframe MTF alignment, BOS/CHoCH, Order Blocks & Breakers, Fair Value Gaps (50% CE), Liquidity Sweeps & IDM, Cumulative Delta divergence, ICT Silver Bullet windows, Liquidity Walls, Adaptive Confidence grading (A+/A/B), TP1 breakeven lock, and ATR trailing exits.",
+    supported_asset_classes: ["commodity", "forex"],
+    supported_instrument_types: ["commodity_spot", "forex_spot"],
+    default_params_by_symbol: {},
+    params_schema: {},
+  },
+  {
+    code: "gold_velocity_scalper",
+    version: 1,
+    name: "Gold Velocity & Squeeze Impulse Scalper (1m / 5m MT5)",
+    description:
+      "High-frequency Spot Gold (XAU/USD) micro-scalper combining Bollinger-Keltner Volatility Squeeze breakouts, Fast-EMA/VWAP support-pocket pullbacks, and compressed micro-box breakouts with ATR dollar-bounded stops ($1.80–$9.50/oz), +0.85R breakeven lock, and +1.35R velocity chandelier trailing.",
     supported_asset_classes: ["commodity", "forex"],
     supported_instrument_types: ["commodity_spot", "forex_spot"],
     default_params_by_symbol: {},
