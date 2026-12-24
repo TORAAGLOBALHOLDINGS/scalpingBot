@@ -340,6 +340,22 @@ async def test_tcp_wine_ipc_backend_and_ssl_context_loader(tmp_path: Path) -> No
                     "ok": True,
                     "result": {"terminal_running": True, "logged_in": True, "login": "50192834"},
                 }
+            elif req["method"] == "get_candles":
+                # >150 KiB single-line payload exceeding StreamReader's default 64 KiB readline cap
+                resp = {
+                    "ok": True,
+                    "result": [
+                        {
+                            "t": f"2026-12-22T{idx // 60:02d}:{idx % 60:02d}:00Z",
+                            "o": "3619.200",
+                            "h": "3620.500",
+                            "l": "3618.900",
+                            "c": "3619.850",
+                            "v": "420",
+                        }
+                        for idx in range(1440)
+                    ],
+                }
             else:
                 resp = {
                     "ok": False,
@@ -364,6 +380,14 @@ async def test_tcp_wine_ipc_backend_and_ssl_context_loader(tmp_path: Path) -> No
     ipc = TcpWineIpcBackend(host="127.0.0.1", port=18861, timeout_s=3.0, open_conn=_mem_open_conn)
     sess = await ipc.get_session()
     assert sess["login"] == "50192834"
+    large_bars = await ipc.get_candles(
+        "XAUUSD",
+        timeframe="M1",
+        start="2026-12-22T00:00:00Z",
+        end="2026-12-23T00:00:00Z",
+        limit=1500,
+    )
+    assert len(large_bars) == 1440
     with pytest.raises(BridgeBackendError):
         await ipc.get_positions()
 

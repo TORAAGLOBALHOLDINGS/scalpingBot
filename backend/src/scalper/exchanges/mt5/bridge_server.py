@@ -111,8 +111,13 @@ class TcpWineIpcBackend:
         try:
             writer.write(req_line.encode("utf-8"))
             await asyncio.wait_for(writer.drain(), timeout=self.timeout_s)
-            raw_resp = await asyncio.wait_for(reader.readline(), timeout=self.timeout_s)
-        except (OSError, TimeoutError) as exc:
+            # Read full JSON response until worker EOF (up to 8 MiB) so 1500+ candle payloads
+            # (~150+ KiB) never hit StreamReader.readline()'s default 64 KiB line limit.
+            raw_resp = await asyncio.wait_for(
+                reader.read(8 * 1024 * 1024),
+                timeout=self.timeout_s,
+            )
+        except (OSError, TimeoutError, ValueError) as exc:
             raise BridgeBackendError(
                 503,
                 "ipc_timeout",
