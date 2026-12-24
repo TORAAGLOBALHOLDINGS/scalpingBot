@@ -822,7 +822,7 @@ async def test_shared_account_reconcilers_upsert_identical_timestamp_without_con
         user_id=bot1.user_id,
         exchange_account_id=acct_id,
         rules=RULES,
-        order_manager=OrderManager(exec_adapter),
+        order_manager=OrderManager(exec_adapter, RULES),
         account_adapter=acct1,
         mode=TradingMode.SANDBOX,
     )
@@ -831,7 +831,7 @@ async def test_shared_account_reconcilers_upsert_identical_timestamp_without_con
         user_id=bot1.user_id,
         exchange_account_id=acct_id,
         rules=RULES,
-        order_manager=OrderManager(exec_adapter),
+        order_manager=OrderManager(exec_adapter, RULES),
         account_adapter=acct2,
         mode=TradingMode.SANDBOX,
     )
