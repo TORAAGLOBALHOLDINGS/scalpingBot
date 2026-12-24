@@ -272,7 +272,14 @@ def test_smc_pro_v3_backtester_on_mt5_gold_100oz_contract_multiplier() -> None:
     )
     res = run_backtest(candles, bt_cfg)
     assert res.metrics.trade_count >= 1
-    assert res.trades[0].quantity >= Decimal("0.01")
+    tr0 = res.trades[0]
+    assert tr0.quantity >= Decimal("0.01")
+    # Verify 100 oz/lot contract_multiplier dollar accounting: 0.01 lot * 100 oz = 1 oz * price_diff
+    expected_gross = (tr0.exit_price - tr0.entry_price) * tr0.quantity * Decimal("100")
+    assert abs(tr0.gross_pnl - expected_gross) < Decimal("0.0001")
+    assert abs(
+        (res.metrics.starting_equity + res.metrics.net_pnl) - res.metrics.ending_equity
+    ) < Decimal("0.0001")
 
 
 @pytest.mark.asyncio
