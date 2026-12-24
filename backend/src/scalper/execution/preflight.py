@@ -31,13 +31,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from scalper.accounting.fees import FeeModel, Liquidity, round_trip_cost
 from scalper.core.config import Settings
 from scalper.core.errors import AppError
-from scalper.core.money import plain, quantize_db
+from scalper.core.money import plain
 from scalper.db.models import (
     ApiCredential,
     Bot,
     BotConfig,
     ExchangeAccount,
-    ExchangeBalanceSnapshot,
     ModelVersion,
     Order,
     Strategy,
@@ -57,6 +56,7 @@ from scalper.exchanges.base import (
     assess_permissions,
 )
 from scalper.exchanges.service import FIELD_KEY, FIELD_SECRET
+from scalper.exchanges.snapshots import upsert_balance_snapshots
 from scalper.execution.state_machine import UNRESOLVED_STATES
 from scalper.instruments.registry import get_instrument_registry
 from scalper.risk import kill_switch as ks
@@ -412,16 +412,19 @@ async def run_preflight(
             avail_quote = q_bal.available if q_bal is not None else Decimal(0)
             avail_base = b_bal.available if b_bal is not None else Decimal(0)
 
-            for name, item in ((q_asset, q_bal), (b_asset, b_bal)):
-                db.add(
-                    ExchangeBalanceSnapshot(
-                        exchange_account_id=acct.id,
-                        fetched_at=now,
-                        asset=name,
-                        available=quantize_db(item.available if item else Decimal(0)),
-                        hold=quantize_db(item.hold if item else Decimal(0)),
+            await upsert_balance_snapshots(
+                db,
+                exchange_account_id=acct.id,
+                fetched_at=now,
+                balances=[
+                    (
+                        name,
+                        item.available if item else Decimal(0),
+                        item.hold if item else Decimal(0),
                     )
-                )
+                    for name, item in ((q_asset, q_bal), (b_asset, b_bal))
+                ],
+            )
 
             min_quote = max(rules.quote_min_size if rules else Decimal(1), MIN_PREFLIGHT_QUOTE_USD)
             enough = avail_quote >= min_quote

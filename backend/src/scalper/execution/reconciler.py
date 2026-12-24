@@ -27,7 +27,6 @@ from scalper.core.money import quantize_db
 from scalper.core.notifications import NotificationDispatcher, NotificationEvent
 from scalper.db.models import (
     Bot,
-    ExchangeBalanceSnapshot,
     Order,
     Position,
     RiskEvent,
@@ -47,6 +46,7 @@ from scalper.exchanges.base import (
     ProductRules,
 )
 from scalper.exchanges.coinbase.ws_user import UserOrderEvent
+from scalper.exchanges.snapshots import upsert_balance_snapshots
 from scalper.execution.order_manager import OrderManager, OrderResult
 from scalper.execution.state_machine import TERMINAL_STATES
 
@@ -236,34 +236,22 @@ class ExchangeReconciler:
         q = by_asset.get(self.rules.quote_asset.upper())
         b = by_asset.get(self.rules.base_asset.upper())
 
-        for asset_name, item in (
-            (self.rules.quote_asset.upper(), q),
-            (self.rules.base_asset.upper(), b),
-        ):
-            avail = quantize_db(item.available if item is not None else Decimal(0))
-            hold = quantize_db(item.hold if item is not None else Decimal(0))
-            existing = (
-                await db.execute(
-                    select(ExchangeBalanceSnapshot).where(
-                        ExchangeBalanceSnapshot.exchange_account_id == self.exchange_account_id,
-                        ExchangeBalanceSnapshot.fetched_at == fetched_at,
-                        ExchangeBalanceSnapshot.asset == asset_name,
-                    )
+        await upsert_balance_snapshots(
+            db,
+            exchange_account_id=self.exchange_account_id,
+            fetched_at=fetched_at,
+            balances=[
+                (
+                    asset_name,
+                    item.available if item is not None else Decimal(0),
+                    item.hold if item is not None else Decimal(0),
                 )
-            ).scalar_one_or_none()
-            if existing is not None:
-                existing.available = avail
-                existing.hold = hold
-            else:
-                db.add(
-                    ExchangeBalanceSnapshot(
-                        exchange_account_id=self.exchange_account_id,
-                        fetched_at=fetched_at,
-                        asset=asset_name,
-                        available=avail,
-                        hold=hold,
-                    )
+                for asset_name, item in (
+                    (self.rules.quote_asset.upper(), q),
+                    (self.rules.base_asset.upper(), b),
                 )
+            ],
+        )
 
         return ExchangeBalanceView(
             available_quote=q.available if q is not None else Decimal(0),

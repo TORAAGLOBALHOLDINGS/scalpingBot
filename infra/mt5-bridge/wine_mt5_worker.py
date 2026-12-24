@@ -41,11 +41,7 @@ def _fmt_dec(val: float | Decimal, places: int | None = None) -> str:
 
 
 def _iso_utc(epoch_s: float) -> str:
-    return (
-        datetime.fromtimestamp(float(epoch_s), tz=UTC)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
+    return datetime.fromtimestamp(float(epoch_s), tz=UTC).isoformat().replace("+00:00", "Z")
 
 
 def _parse_iso(ts_raw: str) -> datetime:
@@ -82,9 +78,7 @@ def _resolve_broker_symbol(canonical_mt5: str) -> str:
             if not info.visible:
                 mt5.symbol_select(cand, True)
             return cand
-    raise ValueError(
-        f"Symbol {canonical_mt5} is not available on the connected MT5 broker server."
-    )
+    raise ValueError(f"Symbol {canonical_mt5} is not available on the connected MT5 broker server.")
 
 
 def _timeframe_const(tf: str) -> int:
@@ -104,6 +98,19 @@ def _timeframe_const(tf: str) -> int:
     return int(mapping[tf])
 
 
+def _account_margin_mode(acct: Any) -> int:
+    """Return MT5 ``ENUM_ACCOUNT_MARGIN_MODE`` (0=netting, 1=exchange, 2=hedging).
+
+    Note: ``acct.margin_mode`` is the margin accounting mode, whereas ``acct.margin_so_mode``
+    is the stop-out unit (0=percent, 1=money). Fall back to ``margin_so_mode`` only when a
+    stub object omits ``margin_mode``.
+    """
+    raw = getattr(acct, "margin_mode", None)
+    if raw is None:
+        raw = getattr(acct, "margin_so_mode", 2)
+    return int(raw)
+
+
 def _dispatch(method: str, params: dict[str, Any]) -> Any:
     if not _ensure_initialized():
         if method == "get_session":
@@ -113,9 +120,7 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
                 "logged_in": False,
                 "trade_allowed": False,
             }
-        raise RuntimeError(
-            "MetaTrader 5 terminal is not initialized or no account is logged in."
-        )
+        raise RuntimeError("MetaTrader 5 terminal is not initialized or no account is logged in.")
 
     term = mt5.terminal_info()
     acct = mt5.account_info()
@@ -146,9 +151,7 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
             "leverage": int(getattr(acct, "leverage", 1) or 1),
             "trade_mode": t_mode,
             "is_demo": t_mode != "real",
-            "margin_mode": margin_mode_map.get(
-                int(getattr(acct, "margin_so_mode", 2)), "retail_hedging"
-            ),
+            "margin_mode": margin_mode_map.get(_account_margin_mode(acct), "retail_hedging"),
             "trade_allowed": term_algo and acct_trade,
             "trade_expert": acct_expert,
             "investor_mode": not acct_trade,
@@ -204,14 +207,10 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
             "symbol": req_sym,
             "bid": _fmt_dec(tick.bid, digits),
             "ask": _fmt_dec(tick.ask, digits),
-            "last": _fmt_dec(
-                tick.last if tick.last > 0 else (tick.bid + tick.ask) / 2.0, digits
-            ),
+            "last": _fmt_dec(tick.last if tick.last > 0 else (tick.bid + tick.ask) / 2.0, digits),
             "volume": _fmt_dec(vol),
             "ts": _iso_utc(
-                getattr(tick, "time_msc", 0) / 1000.0
-                if getattr(tick, "time_msc", 0)
-                else tick.time
+                getattr(tick, "time_msc", 0) / 1000.0 if getattr(tick, "time_msc", 0) else tick.time
             ),
         }
 
@@ -236,9 +235,7 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
                 "l": _fmt_dec(float(r["low"]), digits),
                 "c": _fmt_dec(float(r["close"]), digits),
                 "v": _fmt_dec(
-                    float(
-                        r["real_volume"] if r["real_volume"] > 0 else r["tick_volume"]
-                    )
+                    float(r["real_volume"] if r["real_volume"] > 0 else r["tick_volume"])
                 ),
             }
             for r in sliced
@@ -281,29 +278,34 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
         }
         if otype == "market":
             request["action"] = mt5.TRADE_ACTION_DEAL
-            request["type"] = (
-                mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
-            )
+            request["type"] = mt5.ORDER_TYPE_BUY if side == "buy" else mt5.ORDER_TYPE_SELL
             request["price"] = float(tick.ask if side == "buy" else tick.bid)
-            # On retail_hedging accounts (margin_so_mode == 2), attach open BUY position ticket
-            # so exit SELL deals close the existing long position instead of opening a hedged short.
-            if side == "sell" and int(getattr(acct, "margin_so_mode", 2)) == 2:
-                open_buys = [
-                    p
-                    for p in (mt5.positions_get(symbol=brk_sym) or ())
-                    if int(getattr(p, "type", 1)) == 0
-                ]
-                if open_buys:
-                    exact = [
+            # On retail_hedging accounts (margin_mode == 2), attach open BUY position ticket
+            # so exit SELL deals close an existing long position (preferring exact-volume FIFO)
+            # instead of opening an opposing hedged short.
+            if side == "sell" and _account_margin_mode(acct) == 2:
+                open_buys = sorted(
+                    [
                         p
-                        for p in open_buys
-                        if round(float(p.volume), 4) >= round(vol_f, 4)
+                        for p in (mt5.positions_get(symbol=brk_sym) or ())
+                        if int(getattr(p, "type", 1)) == 0
+                    ],
+                    key=lambda p: (
+                        int(getattr(p, "time_msc", 0) or getattr(p, "time", 0)),
+                        int(p.ticket),
+                    ),
+                )
+                if open_buys:
+                    exact_eq = [
+                        p for p in open_buys if round(float(p.volume), 4) == round(vol_f, 4)
+                    ]
+                    covering = [
+                        p for p in open_buys if round(float(p.volume), 4) >= round(vol_f, 4)
                     ]
                     chosen = (
-                        exact
-                        or sorted(
-                            open_buys, key=lambda p: float(p.volume), reverse=True
-                        )
+                        exact_eq
+                        or covering
+                        or sorted(open_buys, key=lambda p: float(p.volume), reverse=True)
                     )[0]
                     request["position"] = int(chosen.ticket)
         else:
@@ -360,8 +362,7 @@ def _dispatch(method: str, params: dict[str, Any]) -> Any:
             else 0.0
         )
         comm = sum(
-            abs(float(getattr(d, "commission", 0.0)))
-            + abs(float(getattr(d, "fee", 0.0)))
+            abs(float(getattr(d, "commission", 0.0))) + abs(float(getattr(d, "fee", 0.0)))
             for d in matched_deals
         )
         st = "filled"
@@ -424,7 +425,7 @@ class _IpcHandler(socketserver.StreamRequestHandler):
                     "message": str(exc),
                 },
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             resp = {
                 "ok": False,
                 "error": {

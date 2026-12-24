@@ -20,7 +20,6 @@ from scalper.db.models import (
     ApiCredential,
     Bot,
     ExchangeAccount,
-    ExchangeBalanceSnapshot,
     Order,
     Position,
     User,
@@ -43,6 +42,7 @@ from scalper.exchanges.base import (
     assess_permissions,
 )
 from scalper.exchanges.registry import UnsupportedExchange, get_spec
+from scalper.exchanges.snapshots import upsert_balance_snapshots
 from scalper.execution.state_machine import OPEN_STATES
 from scalper.security.crypto import KeyRing
 
@@ -301,13 +301,12 @@ class ExchangeAccountService:
         finally:
             await adapter.close()
         fetched_at = _now()
-        for b in bals:
-            self.db.add(
-                ExchangeBalanceSnapshot(
-                    exchange_account_id=acct.id, fetched_at=fetched_at, asset=b.asset,
-                    available=b.available, hold=b.hold,
-                )
-            )  # fmt: skip
+        await upsert_balance_snapshots(
+            self.db,
+            exchange_account_id=acct.id,
+            fetched_at=fetched_at,
+            balances=[(b.asset, b.available, b.hold) for b in bals],
+        )
         await self.db.commit()
         return acct, bals, fetched_at
 
