@@ -1,6 +1,22 @@
-# Release Changelog (`v0.1.0` – `v0.9.0`)
+# Release Changelog (`v0.1.0` – `v0.10.0`)
 
 All notable architectural milestones, risk-engine enhancements, brokerage integrations, and MLOps upgrades across the Scalper platform.
+
+---
+
+## `v0.10.0` — Institutional Gold Strategies (`smc_pro_v3` & `gold_velocity_scalper`), Connected MT5 Execution, Multi-Arch Hangover/Wine Runtime & 1-Year MT5 Backtesting *(2026-12-23)*
+- **Institutional Spot Gold (`XAU/USD`) Strategies (`scalper.strategies.smc_pro_gold` & `gold_velocity_scalper`)**:
+  - **`smc_pro_v3`**: Ported the SMC Pro v3.3 Institutional Confluence Framework into a deterministic, zero-lookahead Python strategy combining a 5-timeframe causal MTF matrix (`5m`, `15m`, `1h`, `4h`, `1d`), confirmed `L`-bar swing pivots, `IDM` sweeps, `BOS`/`CHoCH` displacement strength, Cumulative Delta Volume & absorption divergence, Order Blocks (`50%` CE) & Breaker Blocks, Fair Value Gaps (`FVG`), Liquidity Pool sweeps, Discount/Premium/`OTE` zones, 5-state adaptive Market Regime, `America/New_York` London/NY sessions & ICT Silver Bullet windows (`03:00–04:00`, `10:00–11:00`, `14:00–15:00` ET), Adaptive Confidence (`0–100`) & Composite Signal Grading (`A+`/`A`/`B`/`C`/`Avoid`), Liquidity Wall resistance filtering, ATR stop-loss, post-`TP1` Breakeven Lock, and ATR trailing exits.
+  - **`gold_velocity_scalper`**: Added a high-frequency `1m`/`5m` Spot Gold scalper combining three selectable or `hybrid` triggers (`squeeze_breakout` Bollinger-Keltner Volatility Squeeze Ignition, `vwap_pullback` Fast-EMA/VWAP Support-Pocket Pullback, and `range_box_breakout` Compressed Micro-Box Breakout) with `America/New_York` killzone discipline (`london_ny`, `killzones_only`, `any_open`), dollar-bounded ATR stops (`$1.80–$10.50/oz`), fast Breakeven + Fee Shield, and Velocity Chandelier ATR trailing.
+  - Added 1-click connected-MT5 / Paper bot deployment & lifecycle controls in `/dashboard/gold` (`GoldTradingPanel`), live `smc_pro_v3` and `gold_velocity_scalper` signal telemetry in `MarketContextBuilder`, and Gold/MT5 presets in `/dashboard/bots`.
+- **Connected MT5 Account Execution, `100 oz/lot` Contract Math & Small-Account Margin Sizing**:
+  - Routed `mt5` bots in `TradingMode.SANDBOX` linked to `ExchangeEnvironment.SANDBOX` MT5 accounts through `LiveBotRunner(..., mode=TradingMode.SANDBOX, broker_sandbox_execution=True)` with immediate post-submit fill reconciliation, direct MT5 cancel/flatten forwarding, automatic `symbol_info.filling_mode` (`IOC`/`FOK`/`RETURN`) negotiation, and `retail_hedging` exit ticket attachment—while keeping `ExchangeEnvironment.PRODUCTION` / `TradingMode.LIVE` locked behind `SCALPER_LIVE_TRADING_ENABLED=false`.
+  - Wired `contract_multiplier = 100` (`tick_size = 0.001`, `lot_size = 0.01` = `1` troy oz) end-to-end across `InstrumentRegistry`, `ProductRules`, `Mt5ProductCatalog`, `Mt5ExecutionAdapter`, `AgentTradeRiskValidator`, `TradeApprovalGateway`, `PaperExchange`, `PaperWallet`, `ledger`, and `pnl`, and aligned `size_forex_spot_instrument` & `RiskEngine` Check #4 (`position_size`) with initial margin (`notional * initial_margin_rate`) so `$500` MT5 accounts validate `0.01` lot Gold cleanly.
+  - Started an auxiliary `mt5:XAU/USD` `MarketDataService`, `Backfiller`, and `BotSupervisor` inside `scalper-engine` and wired `run_global_scheduled_agents_sweep` into `scalper-worker`.
+- **1-Year (`366`-Day) MT5 Gold Backtesting, Auto-Backfill & 16 MiB Multi-Chunk TCP IPC**:
+  - Raised `MAX_BACKTEST_DAYS` to `366`, added automatic chunked MT5 historical backfill (`backfill_mt5_candles_range`) + `100 oz/lot` `InstrumentRegistry` rule forwarding in `scalper.backtest.service`, updated `run_backtest` to lock initial margin and apply `contract_multiplier` across fees, slippage, mark-to-market equity, and closed P&L, upgraded `TcpWineIpcBackend` to reassemble multi-chunk TCP payloads up to `16 MiB`, and added `7D / 30D / 90D / 1Y (365D)` presets in `/dashboard/bots`.
+- **Multi-Arch Hangover `10.18` (`arm64`) / WineHQ `10.0` (`amd64`) MT5 Runtime**:
+  - Upgraded `infra/mt5-bridge` to native `arm64` Hangover `10.18` + `amd64` WineHQ `10.0`, resolving MetaQuotes' anti-debugger VNC popup on Apple Silicon / ARM64 hosts, allocating a PTY for Wine Python IPC, and hardening `noVNC` WebSocket authentication.
 
 ---
 

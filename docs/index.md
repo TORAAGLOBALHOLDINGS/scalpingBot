@@ -1,6 +1,6 @@
 # Scalper Platform Documentation
 
-**Non-Custodial Multi-Asset Algorithmic Scalping, Spot Gold (`XAU/USD`), Dedicated Options Day-Trading & AI Agent MLOps Platform (`v0.9.0`)**
+**Non-Custodial Multi-Asset Algorithmic Scalping, Spot Gold (`XAU/USD`), Dedicated Options Day-Trading & AI Agent MLOps Platform (`v0.10.0`)**
 
 !!! warning "Risk, Simulation & Non-Custodial Disclosure"
     - **Substantial Risk of Loss:** Cryptocurrency spot scalping, Spot Gold (`XAU/USD`) intraday trading, U.S. equity momentum trading, and intraday options trading carry a high risk of rapid capital loss. Commissions, regulatory/clearing fees, bid-ask spreads, implied volatility crush, theta decay, and adverse execution slippage frequently exceed gross price movement. Nothing in this software promises, implies, or guarantees profitability.
@@ -20,7 +20,7 @@ Scalper is engineered around **strict domain separation**—enforced at compile/
 
     ---
 
-    24/7 Crypto Spot (**Coinbase Advanced Trade**), RTH U.S. Equities (**Alpaca Markets**), and `24/5` Spot Gold (**`XAU/USD` via Managed MT5 Desktop UI `noVNC` + TLS Bridge**) with `ema_scalper`, `crypto_momentum`, `high_beta_breakout`, `equity_session_momentum`, and `gold_intraday`, passive `post_only` maker BUY re-pegging (`v0.9.0`), macro trend filters, breakeven stop ratchets, 30s self-healing paper reconciliation, and an 18-check `RiskEngine`.
+    24/7 Crypto Spot (**Coinbase Advanced Trade**), RTH U.S. Equities (**Alpaca Markets**), and `24/5` Spot Gold (**`XAU/USD` via Managed MT5 Desktop UI `noVNC` + Connected MT5 Execution**) with `ema_scalper`, `crypto_momentum`, `high_beta_breakout`, `equity_session_momentum`, `gold_intraday`, **`smc_pro_v3`**, and **`gold_velocity_scalper`**, 1-year (`366`-day) MT5 auto-backfill backtesting (`100 oz/lot`), passive `post_only` maker BUY re-pegging, and an 18-check `RiskEngine`.
 
     [:octicons-arrow-right-24: Explore Scalping & Gold Trading](scalping/venues-and-market-data.md)
 
@@ -81,7 +81,7 @@ flowchart TB
   end
 
   subgraph RUNTIMES["Isolated Background Runtime Containers"]
-    SC_ENG["scalper-engine (:9101)<br/>Coinbase/Alpaca/MT5 Feeds · 5 Scalping Strategies<br/>18-Check RiskEngine · Maker Re-Peg · 30s Reconcilers"]
+    SC_ENG["scalper-engine (:9101)<br/>Coinbase/Alpaca/MT5 Feeds · 7 Scalping & Gold Strategies<br/>18-Check RiskEngine · Maker Re-Peg · 30s Reconcilers"]
     OPT_ENG["scalper-options-engine (:9103)<br/>DXLink & Account Streamers · 4 Options Strategies<br/>13-Check OptionsRiskEngine · RTH Exit Gate · 16:05 ET Digest"]
     WRK["scalper-worker (:9102)<br/>Async Studio HPO · AI Agent Sweeps · Gap Repair<br/>15m PSI Drift Sweeps · Timescale Retention"]
     MT5_BR["mt5-bridge (--profile mt5)<br/>127.0.0.1:6080 noVNC MT5 Desktop UI<br/>:8443 SAN-TLS FastAPI Bridge Host"]
@@ -119,7 +119,7 @@ flowchart TB
 | **In-Memory Bus & Locks** | Redis `7.4` (AOF `everysec`, `max_connections=64`, backoff retry) | Sub-second market-data pub/sub (`md:*`, `options:md:*`), sliding-window rate limits, distributed symbol leases |
 | **Frontend Web UI** | Next.js `15`, React `19`, TypeScript, Tailwind CSS, TradingView Lightweight Charts | 5-domain workspace, 4-stage Options bar, 3-Vault Hub, real-time SSE (`/api/stream`, `/api/options/stream`), zero browser token storage |
 | **AI Agents & Machine Learning** | OpenAI & Gemini REST adapters, `scikit-learn`, `xgboost`, `lightgbm`, `optuna` | Versioned 5-Agent orchestrator + 3-Mode Approval Gateway, purged walk-forward CV, pure UTF-8 JSON model bundles |
-| **Managed MT5 Bridge (`--profile mt5`)** | Debian `bookworm`, `Xvfb`, `Wine`, `x11vnc`, `noVNC`, FastAPI TLS | Browser-based MT5 broker login (`127.0.0.1:6080`) + 1-click `KeyRing`-linked `:8443` HTTPS Gold bridge |
+| **Managed MT5 Bridge (`--profile mt5`)** | Debian `bookworm`, `Xvfb`, Hangover `10.18` (`arm64`) / WineHQ `10.0` (`amd64`), `x11vnc`, `noVNC`, FastAPI TLS | Native multi-arch browser MT5 broker login (`127.0.0.1:6080`) + 1-click `KeyRing`-linked `:8443` HTTPS Gold bridge & direct MT5 Demo execution |
 | **Cryptography & Auth** | `cryptography` (AES-256-GCM), `argon2-cffi`, `pyjwt`, `pyotp` | Per-record envelope encryption (`KeyRing`), Argon2id passwords, TOTP 2FA + single-use recovery codes |
 | **Edge & Observability** | Caddy `2.9`, Prometheus, Alertmanager, Grafana, Mailpit | Automatic Let's Encrypt TLS, 4 metrics targets, 22 automated alerts, 3 provisioned dashboards |
 

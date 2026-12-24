@@ -1,6 +1,6 @@
-# Venues & Market Data (Coinbase & Alpaca)
+# Venues & Market Data (Coinbase, Alpaca & MetaTrader 5)
 
-Domain 1 (**Multi-Asset Scalping & Spot Trading**) connects non-custodially to **Coinbase Advanced Trade** for 24/7 cryptocurrency spot pairs and **Alpaca Markets** for U.S. Regular Trading Hours (`09:30–16:00 ET`) equities.
+Domain 1 (**Multi-Asset Scalping & Spot Trading**) connects non-custodially to **Coinbase Advanced Trade** for 24/7 cryptocurrency spot pairs, **Alpaca Markets** for U.S. Regular Trading Hours (`09:30–16:00 ET`) equities, and **MetaTrader 5 (`mt5-bridge`)** for `24/5` Spot Gold (`XAU/USD`).
 
 ---
 
@@ -37,7 +37,15 @@ Domain 1 (**Multi-Asset Scalping & Spot Trading**) connects non-custodially to *
 
 ---
 
-## 3. Historical Backfilling & Automated Gap Repair
+## 3. MetaTrader 5 (`mt5`) Spot Gold Feed & Multi-Chunk IPC Bridge (`v0.9.0` – `v0.10.0`)
+
+- **Auxiliary `mt5:XAU/USD` Runtime in `scalper-engine`**: Whenever managed MT5 Bridge credentials (`SCALPER_MT5_BRIDGE_URL` + `SCALPER_MT5_BRIDGE_TOKEN`) are configured, `scalper-engine` automatically starts an auxiliary `Mt5MarketData` feed, multi-timeframe `Backfiller`, and `BotSupervisor` for `XAU/USD` (`100` troy oz/lot, `0.001` tick size) alongside primary crypto streams.
+- **On-Demand Hydration & 16 MiB Multi-Chunk TCP IPC**: `MarketContextBuilder` hydrates missing `1m`–`1d` Gold candles and live bid/ask ticks directly from `mt5-bridge`, while `TcpWineIpcBackend` reassembles multi-chunk TCP responses up to `16 MiB` and `backfill_mt5_candles_range` paginates up to **1 year (`366` days)** of historical `1m`/`5m` Gold bars for backtesting.
+- See **[Spot Gold (`XAU/USD`) Trading & MetaTrader 5 Bridge](gold-trading-and-mt5.md)** for full `mt5-bridge` (`noVNC` + SAN-TLS) setup and strategy details.
+
+---
+
+## 4. Historical Backfilling & Automated Gap Repair
 
 Accurate multi-bar indicators (`EMA`, `RSI`, `ATR`, `VWAP`, `ema_trend`) and walk-forward ML datasets require contiguous candle series:
 

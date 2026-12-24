@@ -72,9 +72,9 @@ flowchart TB
   end
 
   subgraph RUNTIMES["Isolated Background Engines"]
-    SC_ENG["scalper-engine (:9101)<br/>Coinbase WS · Scalping Strategies<br/>18-Check RiskEngine · ExchangeReconciler"]
+    SC_ENG["scalper-engine (:9101)<br/>Coinbase/Alpaca/MT5 Feeds · 7 Scalping & Gold Strategies<br/>18-Check RiskEngine · ExchangeReconciler"]
     OPT_ENG["scalper-options-engine (:9103)<br/>DXLink & Account Streamers · 4 Options Strategies<br/>13-Check OptionsRiskEngine · OptionsReconciler · 16:05 ET Digest"]
-    WRK["scalper-worker (:9102)<br/>Async Backtests · ML Retrain · Gap Repair<br/>Studio 15m PSI Monitor · Timescale Retention"]
+    WRK["scalper-worker (:9102)<br/>366-Day Backtests · AI Agent Sweeps · ML Retrain<br/>Gap Repair · Studio 15m PSI Monitor · Retention"]
   end
 
   subgraph DATA["Persistence & In-Memory Bus"]
@@ -117,16 +117,19 @@ flowchart TB
   - Streams live `ticker`, `market_trades`, `candles`, and `level2` order books over Coinbase Public WebSocket plus real-time order/fill updates over the authenticated `user` WebSocket.
 - **Alpaca Markets (`scalper.exchanges.alpaca`):**
   - Supports U.S. Equities (`SPY`, `QQQ`, `AAPL`, `NVDA`, `MSFT`, etc.) across Paper (`paper-api.alpaca.markets`) and Live environments with regular-session market-hours gating and asset tradability checks.
-- **Spot Gold (`XAU/USD`) & Managed MetaTrader 5 Desktop UI + TLS Bridge (`scalper.exchanges.mt5` + `gold_intraday`):**
-  - Registers `mt5:XAU/USD` on a `24/5` FX/Commodity schedule across 8 timeframes (`1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`) with programmatic indicators (`EMA`, `SMA`, `RSI`, `MACD`, `ATR`, `VWAP`, `Bollinger Bands`, `ADX`, `Stochastic`) and Smart Money Concepts (`BOS`, `CHoCH`, liquidity sweeps, supply/demand zones, 10-state market regime, London/NY session breakouts) plus full `PaperExchange` simulation and SSRF-hardened MT5 HTTPS bridge connectivity.
-  - **Managed `mt5-bridge` Container (`--profile mt5`, `v0.9.0`):** Ships an optional self-hosted container pairing a browser-accessible **MetaTrader 5 Desktop UI** (`noVNC` on `127.0.0.1:6080`) with a SAN-TLS FastAPI Bridge Host (`:8443`) and a 1-click **Link Bridge to Encrypted Vault** workflow in `/dashboard/settings`.
+- **Spot Gold (`XAU/USD`, `100 oz/lot`) & Managed MetaTrader 5 Desktop UI + Connected MT5 Execution (`scalper.exchanges.mt5`, `v0.9.0` – `v0.10.0`):**
+  - Registers `mt5:XAU/USD` (`contract_multiplier = 100` troy oz/lot, `tick_size = 0.001`, `lot_size = 0.01` lot = `1` troy oz, `5%` initial margin) on a `24/5` FX/Commodity schedule across 8 timeframes (`1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`) with live `scalper-engine` auxiliary market-data ingestion, on-demand candle/tick hydration, and initial-margin-aware small-account sizing (`$500` MT5 accounts trade `0.01` lot cleanly).
+  - **Managed Multi-Arch `mt5-bridge` Container (`--profile mt5`):** Pairs a browser-accessible **MetaTrader 5 Desktop UI** (`noVNC` on `127.0.0.1:6080`, running native `arm64` Hangover `10.18` or `amd64` WineHQ `10.0`) with a SAN-TLS FastAPI Bridge Host (`:8443`, 16 MiB multi-chunk IPC framing, automatic `IOC`/`FOK`/`RETURN` `filling_mode` negotiation, and `retail_hedging` exit ticket attachment) plus 1-click **Link Bridge to Encrypted Vault** in `/dashboard/settings`.
+  - **Direct Connected-MT5 Demo/Sandbox Execution & 1-Year (`366`-Day) Auto-Backfill Backtesting:** Gold bots deployed in `sandbox` mode on a linked `SANDBOX` MT5 account execute and reconcile real Demo tickets directly on the connected MT5 terminal via `LiveBotRunner` (keeping `PRODUCTION` / `LIVE` locked behind `SCALPER_LIVE_TRADING_ENABLED=false`), while `/api/backtests` and `/dashboard/bots` (`7D / 30D / 90D / 1Y` presets) support full 366-day Gold backtesting with automatic chunked MT5 historical backfill and exact `100 oz/lot` margin accounting.
 
 ### Built-In Scalping & Intraday Strategies
 1. **`ema_scalper` (v1):** `EMA 9/21` + macro `EMA 50` trend alignment, `RSI 14` exhaustion filter, `ATR 14` volatility scaling, rolling 60-bar `VWAP`, short-horizon momentum, volume surge ratio, Level-2 order-book bid/ask imbalance, breakeven stop ratchet, and a mandatory **net-edge gate** requiring expected take-profit to exceed `1.5x` round-trip maker/taker fees + spread + slippage.
 2. **`crypto_momentum`:** Multi-instrument breakout and volume-expansion momentum engine tailored for liquid 24/7 crypto spot pairs (`BTC/USD`, `ETH/USD`, `SOL/USD`).
 3. **`high_beta_breakout`:** Asymmetric range-expansion + `RVOL` breakout strategy with macro `EMA 50` trend gating and breakeven fee-coverage ratchets for high-beta pairs (`SOL/USD`, `ETH/USD`, `BTC/USD`).
 4. **`equity_session_momentum`:** U.S. regular-trading-hours (`09:30–16:00 ET`) opening drive and intraday VWAP/EMA continuation strategy with intraday flatten rules.
-5. **`gold_intraday` (`XAU/USD`):** Multi-timeframe (`15m`/`1h` HTF confirmation + `5m`/`1m` execution) 8-setup Gold engine combining EMA trend following, breakout/retest, liquidity-sweep reversals, VWAP mean reversion, and London/New York session breakouts.
+5. **`smc_pro_v3` (`XAU/USD`, v3):** Institutional Smart Money Concepts v3.3 framework combining a causal 5-timeframe MTF alignment matrix (`5m`/`15m`/`1h`/`4h`/`1d`), confirmed swing pivots, `IDM` sweeps, `BOS`/`CHoCH` displacement strength, Cumulative Delta divergence, Order Blocks (`50%` CE) & Breakers, Fair Value Gaps, Liquidity Pool sweeps, Discount/Premium/`OTE` zones, 5-state adaptive Market Regime, ICT Silver Bullet windows, Liquidity Wall resistance filtering, `A+`/`A`/`B`/`C` composite grading, `TP1` breakeven lock, and ATR trailing stops.
+6. **`gold_velocity_scalper` (`XAU/USD`, v1):** High-frequency `1m`/`5m` Spot Gold micro-scalper combining Bollinger-Keltner Volatility Squeeze Ignition (`squeeze_breakout`), Fast-EMA/VWAP Support-Pocket Pullbacks (`vwap_pullback`), and Compressed Micro-Box Breakouts (`range_box_breakout`) with `America/New_York` killzone filters, dollar-bounded ATR stops (`$1.80–$10.50/oz`), fast Breakeven + Fee Shield, and Velocity Chandelier ATR trailing.
+7. **`gold_intraday` (`XAU/USD`, v1):** Multi-timeframe (`15m`/`1h` HTF confirmation + `5m`/`1m` execution) 8-setup Gold engine combining EMA trend following, breakout/retest, liquidity-sweep reversals, VWAP mean reversion, and London/New York session breakouts.
 
 ### Passive `post_only` Maker BUY Re-Pegging (`v0.9.0`)
 - To prevent `post_only` maker BUY rejections when fast-moving markets tick down between candle close and submission, `BaseBotRunner.resolve_post_only_maker_buy_price` dynamically clamps resting maker BUY limits to `min(planned_limit_px, fresh_bid, fresh_ask - price_increment)` against the live L2 book and vetoes entries (`post_only_repeg_below_stop`) if a flash drop pushes the passive quote at or below `stop_price`.
@@ -274,7 +277,8 @@ Independent of scalping `RiskEngine`, synchronous, pure (zero I/O—cannot fail 
 |---|---|---|---|
 | **1. Scalping Trading** | Overview | `/dashboard` | Account equity, wallet balances (`USD_total`, `USD_available`, `BTC_total`), active bots, P&L summary, emergency kill switch |
 | | Live Trading | `/dashboard/live` | Real-time TradingView candle chart, Level-2 order book, live tape, SSE ticker (`/api/stream`), risk status |
-| | Bots & Backtest | `/dashboard/bots` | Multi-instrument bot creation, viable fee-tier presets, historical backtest runner, 8-check live preflight & promotion modal |
+| | Gold Trading (`XAU/USD`) | `/dashboard/gold` | Multi-timeframe Spot Gold cockpit, 1-click connected-MT5 / Paper deployment for `smc_pro_v3`, `gold_velocity_scalper`, and `gold_intraday`, Smart Money Concepts & Gold AI analysis |
+| | Bots & Backtest | `/dashboard/bots` | Multi-instrument bot creation, viable fee-tier presets, **366-day (`7D / 30D / 90D / 1Y`) backtest runner with MT5 auto-backfill**, 8-check live preflight & promotion modal |
 | | Trade History | `/dashboard/trades` | Confirmed fills, per-trade fee & net P&L ledger, CSV/JSON audit export |
 | **2. Options Trading** | Options Overview | `/dashboard/options` | Paper/Live mode banner, live SSE stream (`/api/options/stream`), balances, risk utilization, **8-Gate Readiness Scorecard**, **Post-Close RTH Digest**, Options Kill Switch |
 | | Account & Risk Config | `/dashboard/options/account` | Cash/margin rules, capital, debit limits, loss caps, `max_paper_trades_per_day`, DTE/0DTE rules, session cutoffs, commissions, watchlist, coherence warnings |
