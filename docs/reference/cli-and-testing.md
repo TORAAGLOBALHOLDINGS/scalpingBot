@@ -1,6 +1,27 @@
 # CLI Utilities & Automated Test Suite
 
-Scalper includes command-line tools for historical candle backfilling, data-gap repair, walk-forward model training, bulk OPRA options quote ingestion, and verified PostgreSQL backups, backed by **700+ automated unit, integration, contract, and UI tests**.
+Scalper includes a zero-dependency **Docker / Podman Compose Deployment CLI (`./scripts/scalper-deploy.sh` & `Makefile`)** alongside Python command-line tools for historical candle backfilling, data-gap repair, walk-forward model training, bulk OPRA options quote ingestion, and verified PostgreSQL backups, backed by **700+ automated unit, integration, contract, and UI tests**.
+
+---
+
+## 0. Docker / Podman Compose Deployment CLI (`scripts/scalper-deploy.sh` & `Makefile`)
+
+`./scripts/scalper-deploy.sh` auto-detects `docker compose` or `podman compose` and accepts global flags `--env dev|prod`, `--mt5`, `--runtime auto|docker|podman`, `--low-mem`, and `--dry-run`:
+
+| Subcommand | `Makefile` Target | Purpose |
+|---|---|---|
+| `init [--domain <fqdn>] [--force]` | `make init` / `make init-mt5` / `make init-prod` | Generates `0600` `.env` + `env/{local,production}.env` with fresh secrets & 32-byte AES master key (`live` flags forced `false`) |
+| `preflight` | `make preflight` / `make preflight-prod` | Validates secrets, 32-byte Base64 master key, MT5 credentials, `vm.overcommit_memory`, and `compose config -q` |
+| `up [--no-build] [svc...]` | `make up` / `make up-mt5` / `make prod-up` | Runs `preflight`, builds images (sequentially with `--low-mem`), and launches the stack detached |
+| `build [--no-cache] [svc...]` | `make build` / `make build-low-mem` | Rebuilds service images (`--low-mem` builds one service at a time for `<= 4 GB` hosts/VMs) |
+| `restart [svc...]` | `make restart` | Restarts stateless services while preserving stateful Postgres, Redis, and MT5 terminal logins |
+| `migrate [revision]` | `make migrate` | Runs `alembic upgrade <revision>` (`head` by default) via the hardened `migrate` service |
+| `upgrade [--skip-backup]` | `make prod-upgrade` | Runs `preflight`, pre-upgrade DB + ML backup, image build, Alembic migration, rolling reload, and `health` |
+| `status` / `health` / `logs` | `make status` / `make health` / `make logs` | Displays master-switch posture + `compose ps`, probes all services/engines, or tails container logs |
+| `cli <args...>` | `make cli ARGS="..."` | Executes `python -m scalper.cli <args...>` inside the running `api` container |
+| `import-options-quotes <file>` | — | Streams a `> 2 MB` host OPRA/vendor quote archive into `api:/tmp` and runs `scalper.options.backtest.importer` |
+| `backup` / `restore <file> --confirm` | `make backup` | Performs verified `pg_dump -Fc` / `pg_restore` + `.sha256` checksum verification directly over the internal compose `postgres` container |
+| `down [--volumes --confirm-wipe]` | `make down` | Stops stack gracefully; blocks persistent volume deletion unless `--volumes --confirm-wipe` are both specified |
 
 ---
 

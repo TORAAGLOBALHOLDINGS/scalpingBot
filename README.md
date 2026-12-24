@@ -13,7 +13,7 @@
 
 1. [Platform Overview & Bounded Domains](#1-platform-overview--bounded-domains)
 2. [System Architecture & Strict Domain Isolation](#2-system-architecture--strict-domain-isolation)
-3. [Domain 1 — Multi-Asset Scalping & Spot Trading (Crypto & U.S. Equities)](#3-domain-1--multi-asset-scalping--spot-trading-crypto--us-equities)
+3. [Domain 1 — Multi-Asset Scalping & Spot Trading (Crypto, U.S. Equities & Spot Gold / MT5)](#3-domain-1--multi-asset-scalping--spot-trading-crypto-us-equities--spot-gold--mt5)
 4. [Domain 2 — Dedicated Options Day-Trading Environment (`scalper.options`)](#4-domain-2--dedicated-options-day-trading-environment-scalperoptions)
    - [4.1 Multi-Broker Integrations (tastytrade, Tradier, Interactive Brokers)](#41-multi-broker-integrations-tastytrade-tradier-interactive-brokers)
    - [4.2 Intraday Market Scanner & Interactive Options Chain Explorer](#42-intraday-market-scanner--interactive-options-chain-explorer)
@@ -29,8 +29,8 @@
 8. [REST & SSE API Reference](#8-rest--sse-api-reference)
 9. [Security, Cryptography & Operational Controls](#9-security-cryptography--operational-controls)
 10. [Observability, Prometheus Alerts & Grafana Dashboards](#10-observability-prometheus-alerts--grafana-dashboards)
-11. [Quick Start (Podman / Docker Compose & Bare-Metal)](#11-quick-start-podman--docker-compose--bare-metal)
-12. [CLI Utilities, Testing Suite & Production Deployment](#12-cli-utilities-testing-suite--production-deployment)
+11. [Quick Start (Compose Deployment CLI, Podman / Docker & Bare-Metal)](#11-quick-start-compose-deployment-cli-podman--docker--bare-metal)
+12. [Compose Deployment CLI, Operator Utilities, Testing Suite & Production Deployment](#12-compose-deployment-cli-operator-utilities-testing-suite--production-deployment)
 13. [Documentation Index](#13-documentation-index)
 
 ---
@@ -108,7 +108,7 @@ flowchart TB
 
 ---
 
-## 3. Domain 1 — Multi-Asset Scalping & Spot Trading (Crypto & U.S. Equities)
+## 3. Domain 1 — Multi-Asset Scalping & Spot Trading (Crypto, U.S. Equities & Spot Gold / MT5)
 
 ### Venues & Instrument Registry
 - **Coinbase Advanced Trade (`scalper.exchanges.coinbase`):**
@@ -119,8 +119,8 @@ flowchart TB
   - Supports U.S. Equities (`SPY`, `QQQ`, `AAPL`, `NVDA`, `MSFT`, etc.) across Paper (`paper-api.alpaca.markets`) and Live environments with regular-session market-hours gating and asset tradability checks.
 - **Spot Gold (`XAU/USD`, `100 oz/lot`) & Managed MetaTrader 5 Desktop UI + Connected MT5 Execution (`scalper.exchanges.mt5`, `v0.9.0` – `v0.10.0`):**
   - Registers `mt5:XAU/USD` (`contract_multiplier = 100` troy oz/lot, `tick_size = 0.001`, `lot_size = 0.01` lot = `1` troy oz, `5%` initial margin) on a `24/5` FX/Commodity schedule across 8 timeframes (`1m`, `3m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`) with live `scalper-engine` auxiliary market-data ingestion, on-demand candle/tick hydration, and initial-margin-aware small-account sizing (`$500` MT5 accounts trade `0.01` lot cleanly).
-  - **Managed Multi-Arch `mt5-bridge` Container (`--profile mt5`):** Pairs a browser-accessible **MetaTrader 5 Desktop UI** (`noVNC` on `127.0.0.1:6080`, running native `arm64` Hangover `10.18` or `amd64` WineHQ `10.0`) with a SAN-TLS FastAPI Bridge Host (`:8443`, 16 MiB multi-chunk IPC framing, automatic `IOC`/`FOK`/`RETURN` `filling_mode` negotiation, and `retail_hedging` exit ticket attachment) plus 1-click **Link Bridge to Encrypted Vault** in `/dashboard/settings`.
-  - **Direct Connected-MT5 Demo/Sandbox Execution & 1-Year (`366`-Day) Auto-Backfill Backtesting:** Gold bots deployed in `sandbox` mode on a linked `SANDBOX` MT5 account execute and reconcile real Demo tickets directly on the connected MT5 terminal via `LiveBotRunner` (keeping `PRODUCTION` / `LIVE` locked behind `SCALPER_LIVE_TRADING_ENABLED=false`), while `/api/backtests` and `/dashboard/bots` (`7D / 30D / 90D / 1Y` presets) support full 366-day Gold backtesting with automatic chunked MT5 historical backfill and exact `100 oz/lot` margin accounting.
+  - **Managed Multi-Arch `mt5-bridge` Container (`--profile mt5`):** Pairs a browser-accessible **MetaTrader 5 Desktop UI** (`noVNC` on `127.0.0.1:6080`, running native `arm64` Hangover `10.18` or `amd64` WineHQ `10.0`) with a SAN-TLS FastAPI Bridge Host (`:8443`, 16 MiB multi-chunk IPC framing, automatic `IOC`/`FOK`/`RETURN` `filling_mode` negotiation, and exact-volume FIFO `retail_hedging` `acct.margin_mode == 2` exit ticket attachment) plus 1-click **Link Bridge to Encrypted Vault** in `/dashboard/settings`.
+  - **Direct Connected-MT5 Demo/Sandbox Execution, Shared-Account Concurrency & 1-Year (`366`-Day) Auto-Backfill Backtesting:** Multiple Gold strategies (`1m` `gold_velocity_scalper` + `5m` `smc_pro_v3`) can run concurrently on the same linked `SANDBOX` MT5 account via atomic PostgreSQL `ON CONFLICT DO UPDATE` balance snapshot upserts (`scalper.exchanges.snapshots.upsert_balance_snapshots`), executing and reconciling real Demo tickets directly on the connected MT5 terminal via `LiveBotRunner` (keeping `PRODUCTION` / `LIVE` locked behind `SCALPER_LIVE_TRADING_ENABLED=false`), while `/api/backtests` and `/dashboard/bots` (`7D / 30D / 90D / 1Y` presets) support full 366-day Gold backtesting with automatic chunked MT5 historical backfill and exact `100 oz/lot` margin accounting.
 
 ### Built-In Scalping & Intraday Strategies
 1. **`ema_scalper` (v1):** `EMA 9/21` + macro `EMA 50` trend alignment, `RSI 14` exhaustion filter, `ATR 14` volatility scaling, rolling 60-bar `VWAP`, short-horizon momentum, volume surge ratio, Level-2 order-book bid/ask imbalance, breakeven stop ratchet, and a mandatory **net-edge gate** requiring expected take-profit to exceed `1.5x` round-trip maker/taker fees + spread + slippage.
@@ -374,24 +374,47 @@ All state-changing endpoints enforce cookie session auth, email verification, do
 
 ---
 
-## 11. Quick Start (Podman / Docker Compose & Bare-Metal)
+## 11. Quick Start (Compose Deployment CLI, Podman / Docker & Bare-Metal)
 
-### Option A — Podman or Docker Compose (Full 11-Container Stack, Recommended)
+### Option A — 1-Command Compose Deployment CLI (`./scripts/scalper-deploy.sh` & `Makefile`, Recommended)
+
+Scalper includes a zero-dependency deployment CLI (`./scripts/scalper-deploy.sh`) and root `Makefile` that auto-detect **Docker Compose** or **Podman Compose**, bootstrap `0600` cryptographic secrets (including a validated 32-byte AES-256-GCM `KeyRing` master key while enforcing `SCALPER_LIVE_TRADING_ENABLED=false` and `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=false`), validate `compose config` schemas, and launch the full 11–12 container stack:
+
+```bash
+# 1. Standard 11-container local stack (Crypto, Equities, Options, AI Studio, Grafana, Mailpit):
+./scripts/scalper-deploy.sh --env dev init
+./scripts/scalper-deploy.sh --env dev up
+# (Or via Makefile:  make init && make up)
+
+# 2. Full 12-container stack INCLUDING Managed MetaTrader 5 Desktop (noVNC :6080) + TLS Gold Bridge (:8443):
+./scripts/scalper-deploy.sh --env dev --mt5 init
+./scripts/scalper-deploy.sh --env dev --mt5 up
+# (Or via Makefile:  make init-mt5 && make up-mt5)
+
+# 3. Low-memory hosts / Podman VMs (<= 4 GB RAM — builds images sequentially one service at a time):
+./scripts/scalper-deploy.sh --env dev --mt5 --low-mem up
+# (Or via Makefile:  make up-mt5 LOW_MEM=1)
+
+# 4. Verify live readiness across Postgres, Redis, FastAPI, Scalping/Options Engines, Worker & MT5:
+./scripts/scalper-deploy.sh --mt5 health
+# (Or via Makefile:  make health MT5=1)
+```
+
+<details>
+<summary><strong>Direct Raw Docker / Podman Compose Invocation (Manual Alternative)</strong></summary>
 
 ```bash
 cp .env.example .env              # set strong POSTGRES_PASSWORD, REDIS_PASSWORD, GRAFANA_ADMIN_PASSWORD
 cp env/local.env.example env/local.env
 
-# Launch with Podman Compose:
-podman compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
-
-# Or with Docker Compose:
+# Launch with Docker Compose (or replace `docker` with `podman`):
 docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 
 # Optional: include the Managed MetaTrader 5 Desktop UI (noVNC) + TLS Gold Bridge container:
-# (Set MT5_BRIDGE_TOKEN and MT5_VNC_PASSWORD in .env first)
+# (Set MT5_BRIDGE_TOKEN >= 16 chars and MT5_VNC_PASSWORD >= 8 chars in .env first)
 docker compose --profile mt5 -f docker-compose.yml -f docker-compose.dev.yml up -d --build
 ```
+</details>
 
 | Local Endpoint | URL / Port | Purpose |
 |---|---|---|
@@ -427,26 +450,51 @@ pnpm dev                                          # Terminal 5: Next.js UI (http
 
 ---
 
-## 12. CLI Utilities, Testing Suite & Production Deployment
+## 12. Compose Deployment CLI, Operator Utilities, Testing Suite & Production Deployment
 
-### CLI Tools
+### A. Docker / Podman Compose Deployment CLI (`./scripts/scalper-deploy.sh` & `Makefile`)
+
+`./scripts/scalper-deploy.sh` (Bash 3.2+ compatible on macOS & Linux) accepts global flags (`--env dev|prod`, `--mt5`, `--runtime auto|docker|podman`, `--low-mem`, `--dry-run`) before any subcommand. Run `./scripts/scalper-deploy.sh --help` or `make help` for inline help:
+
+| CLI Command | `Makefile` Shortcut | Operational Behavior |
+|---|---|---|
+| `./scripts/scalper-deploy.sh --env dev [--mt5] init [--force]` | `make init` / `make init-mt5` | Creates `0600` `.env` + `env/local.env` with fresh `openssl` secrets & 32-byte AES master key (`live` flags forced `false`) |
+| `./scripts/scalper-deploy.sh --env prod init --domain app.yourdomain.com` | `make init-prod DOMAIN=app.yourdomain.com` | Creates `0600` `.env` + `env/production.env`, configures domain CORS/base URL, and enforces `live` flags `false` |
+| `./scripts/scalper-deploy.sh [--env dev\|prod] [--mt5] preflight` | `make preflight` / `make preflight-prod` | Validates runtime, non-placeholder secrets, 32-byte Base64 master key, MT5 secrets, `vm.overcommit_memory`, and `compose config -q` |
+| `./scripts/scalper-deploy.sh [--env dev\|prod] [--mt5] [--low-mem] up [svc...]` | `make up` / `make up-mt5` / `make prod-up` | Runs `preflight`, builds images (sequentially under `--low-mem`), starts detached stack, and prints service URLs |
+| `./scripts/scalper-deploy.sh [--low-mem] build [--no-cache] [svc...]` | `make build` / `make build-low-mem` | Rebuilds container images (prevents parallel Next.js + Python OOM on `<= 4 GB` VPSes under `--low-mem`) |
+| `./scripts/scalper-deploy.sh restart [svc...]` | `make restart SERVICES="api engine"` | Restarts stateless services (`api`, `engine`, `options-engine`, `worker`, `frontend`) while preserving DB/Redis/MT5 sessions |
+| `./scripts/scalper-deploy.sh migrate [revision]` | `make migrate` | Runs `alembic upgrade <revision>` (`head` by default) inside the hardened one-shot `migrate` service |
+| `./scripts/scalper-deploy.sh --env prod [--mt5] upgrade [--skip-backup]` | `make prod-upgrade` | Runs `preflight`, creates a pre-upgrade DB + ML backup, rebuilds images, runs `alembic upgrade head`, rolls containers, and runs `health` |
+| `./scripts/scalper-deploy.sh status` | `make status` | Displays active overlay/profile, both `SCALPER_*_LIVE_TRADING_ENABLED` master switches, and `compose ps` |
+| `./scripts/scalper-deploy.sh [--mt5] health` | `make health` | Probes Postgres (`pg_isready`), Redis (`PONG`), `api` (`/health/ready` & `/api/options/health`), `:9101/:9102/:9103/metrics`, and `mt5-bridge` |
+| `./scripts/scalper-deploy.sh logs [-f] [--tail N] [svc...]` | `make logs SERVICES="engine" TAIL=100` | Tails or follows structured container logs |
+| `./scripts/scalper-deploy.sh cli <args...>` | `make cli ARGS="backfill --days 7"` | Executes `python -m scalper.cli <args...>` inside the running `api` container |
+| `./scripts/scalper-deploy.sh import-options-quotes <file>` | — | Streams a `> 2 MB` host OPRA/vendor quote archive into `api:/tmp`, runs `scalper.options.backtest.importer`, and cleans `/tmp` |
+| `./scripts/scalper-deploy.sh backup [--allow-unencrypted]` | `make backup` | Dumps `postgres` (`pg_dump -Fc -Z 6`) over internal compose network, verifies `pg_restore --list` TOC, bundles ML models + `.sha256` (and encrypts with `age` when `AGE_RECIPIENT` is set) |
+| `./scripts/scalper-deploy.sh restore <archive> --confirm` | — | Verifies mandatory `.sha256` checksum (and decrypts `.tar.age` via `AGE_IDENTITY_FILE`) before restoring into compose `postgres` |
+| `./scripts/scalper-deploy.sh down [--volumes --confirm-wipe]` | `make down` | Stops stack gracefully (`20s` engine drain); refuses persistent volume deletion unless `--volumes --confirm-wipe` are both passed |
+
+### B. Python Market-Data, Backtest & Options Importer CLIs
 
 ```bash
-# Scalping historical backfill, gap repair, backtest & calibrated meta-label training
-python -m scalper.cli backfill --symbol BTC/USD --interval 1m --days 30
-python -m scalper.cli find-gaps --symbol BTC/USD --hours 24
-python -m scalper.cli repair-gaps --symbol BTC/USD --hours 24
-python -m scalper.cli backtest --days 7 --maker-rate 0.0005 --taker-rate 0.0010
-python -m scalper.cli train-model --days 30 --algorithm xgboost --calibration auto
+# Via Compose Deployment CLI (executes inside running `api` container):
+./scripts/scalper-deploy.sh cli backfill --symbol BTC/USD --interval 1m --days 30
+./scripts/scalper-deploy.sh cli find-gaps --symbol BTC/USD --hours 24
+./scripts/scalper-deploy.sh cli repair-gaps --symbol BTC/USD --hours 24
+./scripts/scalper-deploy.sh cli backtest --days 7 --maker-rate 0.0005 --taker-rate 0.0010
+./scripts/scalper-deploy.sh cli train-model --days 30 --algorithm xgboost --calibration auto
+./scripts/scalper-deploy.sh import-options-quotes /path/to/opra_quotes.csv --format csv --source opra_csv
 
-# Bulk Historical Options Chain Importer (> 2 MB OPRA / vendor CSV or JSONL archives)
+# Or directly in a bare-metal `backend/` uv environment:
+python -m scalper.cli backfill --symbol BTC/USD --interval 1m --days 30
 python -m scalper.options.backtest.importer --file /path/to/opra_quotes.csv --format csv --source opra_csv
 ```
 
-### Automated Test & Security Suite (`700+` Automated Tests)
+### C. Automated Test & Security Suite (`700+` Automated Tests)
 
 ```bash
-# Backend: Ruff lint/format, strict mypy, 515+ unit tests (incl. AST domain boundary & MT5 bridge),
+# Backend: Ruff lint/format, strict mypy, 520+ unit tests (incl. AST domain boundary, MT5 bridge & deploy CLI),
 # and 150+ PostgreSQL/TimescaleDB integration + Alembic downgrade/upgrade tests
 cd backend
 uv run ruff check src tests alembic
@@ -460,13 +508,23 @@ cd ../frontend
 pnpm typecheck && pnpm test && pnpm build && pnpm audit
 ```
 
-### Hardened Production Deployment
+### D. Hardened Production Deployment & Zero-Downtime Rolling Upgrades
 
 Review **[docs/operations/DEPLOYMENT.md](docs/operations/DEPLOYMENT.md)**, **[docs/operations/RUNBOOKS_AND_LIVE_CHECKLIST.md](docs/operations/RUNBOOKS_AND_LIVE_CHECKLIST.md)**, and **[docs/options-operations-runbook.md](docs/options-operations-runbook.md)** prior to cloud deployment:
 
 ```bash
-SCALPER_ENV_FILE=env/production.env \
-  docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# 1. Bootstrap 0600 secrets + 32-byte AES-256-GCM master key (live trading remains OFF):
+./scripts/scalper-deploy.sh --env prod init --domain app.yourdomain.com
+# Edit env/production.env to fill in SMTP settings (SCALPER_SMTP_HOST, SCALPER_EMAIL_FROM, etc.)
+
+# 2. Validate production preflight, build (add --low-mem on <= 4 GB VPS, --mt5 for Gold MT5 Bridge), and launch:
+./scripts/scalper-deploy.sh --env prod preflight
+./scripts/scalper-deploy.sh --env prod up
+./scripts/scalper-deploy.sh --env prod health
+
+# 3. Subsequent release upgrades (pre-upgrade backup + image build + Alembic migrate + rolling reload + health check):
+git fetch --tags && git checkout <release-tag>
+AGE_RECIPIENT="age1..." ./scripts/scalper-deploy.sh --env prod upgrade
 ```
 
 Both `SCALPER_LIVE_TRADING_ENABLED=false` and `SCALPER_OPTIONS_LIVE_TRADING_ENABLED=false` remain off by default on initial deployment so you can run an always-on cloud `PAPER` soak before completing the live preflight and 8-Gate Options Readiness Scorecard.
@@ -491,5 +549,5 @@ mkdocs build --strict            # Static HTML build into ./site
   - **[Options Trading Module Architecture](docs/options-trading-architecture.md)** · **[Multi-Broker Adapters & Connected Sandbox Routing](docs/options/brokers-and-sandbox-routing.md)** · **[Scanner, Chains & 6-Factor Contract Selection](docs/options/scanner-chains-and-selection.md)** · **[Options Strategies, 13-Check Risk & OMS](docs/options/strategies-risk-and-oms.md)** · **[Paper Broker, Qualified Backtesting & 8-Gate Readiness](docs/options/paper-backtesting-and-readiness.md)**
   - **[AI Trading Studio Architecture](docs/ai-trading-studio-architecture.md)** · **[ML Experimentation](docs/ml-experimentation-guide.md)** · **[Model Training](docs/model-training-guide.md)** · **[Strategy Lab](docs/strategy-development-guide.md)** · **[Model Deployment](docs/model-deployment-guide.md)** · **[Model Monitoring](docs/model-monitoring-guide.md)** · **[GenAI Studio Guide](docs/genai-studio-guide.md)** · **[AI Providers Vault & Budgets](docs/ai-ml/ai-providers-and-settings.md)** · **[AI Agents & Approval Gateway](docs/ai-ml/ai-agents-and-approval-gateway.md)** · **[Trade Journal & AI Strategy Comparison](docs/ai-ml/trade-journal-and-ai-comparison.md)** · **[Spot Gold (XAU/USD) & MT5 Bridge](docs/scalping/gold-trading-and-mt5.md)** · **[Options AI/ML Research & Drift Fallback](docs/ai-ml/options-ml-and-genai.md)** · **[Developer Guide](docs/DEVELOPER_GUIDE.md)**
 - **API, CLI, Observability & Production Runbooks:**
-  - **[REST & SSE API Reference](docs/reference/api-reference.md)** · **[CLI Utilities & Automated Test Suite](docs/reference/cli-and-testing.md)** · **[Observability, Metrics & 22 Alerts](docs/reference/observability-and-metrics.md)** · **[Release Changelog (`v0.1.0`–`v0.9.0`)](docs/reference/changelog.md)**
+  - **[REST & SSE API Reference](docs/reference/api-reference.md)** · **[CLI Utilities & Automated Test Suite](docs/reference/cli-and-testing.md)** · **[Observability, Metrics & 22 Alerts](docs/reference/observability-and-metrics.md)** · **[Release Changelog (`v0.1.0`–`v0.10.0`)](docs/reference/changelog.md)**
   - **[Linux VPS / Cloud Deployment Guide](docs/operations/DEPLOYMENT.md)** · **[Options Operations, Deployment & Rollback Runbook](docs/options-operations-runbook.md)** · **[Security Architecture & Key Rotation](docs/operations/SECURITY_AND_KEY_ROTATION.md)** · **[Tenant Isolation & Python Sandbox](docs/security-and-code-execution.md)** · **[Backup & Verified Disaster Recovery](docs/operations/BACKUP_AND_RECOVERY.md)** · **[Incident Runbooks & Live Go-Live Checklist](docs/operations/RUNBOOKS_AND_LIVE_CHECKLIST.md)** · **[Risk Disclosure](docs/RISK_DISCLOSURE.md)**
