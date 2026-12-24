@@ -33,11 +33,15 @@ import {
 } from "@/lib/types";
 import { fmtDateTime, fmtPct, fmtSignedUsd, fmtUsd, pnlColorClass } from "@/lib/utils";
 
-function defaultBacktestRange(): { start: string; end: string } {
+function backtestRangeForDays(days: number): { start: string; end: string } {
   const end = new Date();
-  const start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const start = new Date(end.getTime() - days * 24 * 60 * 60 * 1000);
   const toLocalInput = (d: Date) => d.toISOString().slice(0, 16);
   return { start: toLocalInput(start), end: toLocalInput(end) };
+}
+
+function defaultBacktestRange(): { start: string; end: string } {
+  return backtestRangeForDays(7);
 }
 
 export default function BotsAndBacktestPage() {
@@ -372,10 +376,10 @@ export default function BotsAndBacktestPage() {
       });
       for (
         let poll = 0;
-        (run.status === "pending" || run.status === "running") && poll < 180;
+        (run.status === "pending" || run.status === "running") && poll < 360;
         poll += 1
       ) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await new Promise((resolve) => setTimeout(resolve, 1000));
         run = await apiFetch<BacktestDetail>(`/api/backtests/${run.id}`);
       }
       if (run.status === "failed") {
@@ -649,6 +653,11 @@ export default function BotsAndBacktestPage() {
                       setCapitalPct("45");
                       setMaxPosQuote("10000");
                       setMaxSpreadBps("25");
+                      setBtInitialEquity("500");
+                      setBtMakerFee("0.00005");
+                      setBtTakerFee("0.00005");
+                      setBtSpreadBps("0.5");
+                      setBtSlippageBps("0.8");
                       const mt5Acct = accounts.find(
                         (a) => a.status === "active" && a.exchange === "mt5"
                       );
@@ -1139,6 +1148,36 @@ export default function BotsAndBacktestPage() {
         <CardContent className="space-y-5">
           <HypotheticalBanner mode="backtest" />
 
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+            <span>
+              Quick Window Presets (up to 1 Year · MT5 Gold auto-backfills historical bars from
+              Bridge):
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { label: "7D", days: 7 },
+                { label: "30D", days: 30 },
+                { label: "90D", days: 90 },
+                { label: "1Y (365D)", days: 365 },
+              ].map((p) => (
+                <Button
+                  key={p.days}
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-testid={`bt-preset-${p.days}d`}
+                  onClick={() => {
+                    const rng = backtestRangeForDays(p.days);
+                    setBtStart(rng.start);
+                    setBtEnd(rng.end);
+                  }}
+                >
+                  {p.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+
           <form onSubmit={handleRunBacktest} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="space-y-1.5">
               <label htmlFor="bt-start" className="text-xs font-medium text-slate-300">
@@ -1190,7 +1229,7 @@ export default function BotsAndBacktestPage() {
                 <Input
                   id="bt-maker"
                   type="number"
-                  step="0.0001"
+                  step="0.00001"
                   min="0"
                   value={btMakerFee}
                   onChange={(e) => setBtMakerFee(e.target.value)}
@@ -1204,7 +1243,7 @@ export default function BotsAndBacktestPage() {
                 <Input
                   id="bt-taker"
                   type="number"
-                  step="0.0001"
+                  step="0.00001"
                   min="0"
                   value={btTakerFee}
                   onChange={(e) => setBtTakerFee(e.target.value)}
@@ -1220,7 +1259,7 @@ export default function BotsAndBacktestPage() {
               <Input
                 id="bt-spread"
                 type="number"
-                step="0.5"
+                step="0.1"
                 min="0"
                 value={btSpreadBps}
                 onChange={(e) => setBtSpreadBps(e.target.value)}
@@ -1235,7 +1274,7 @@ export default function BotsAndBacktestPage() {
               <Input
                 id="bt-slip"
                 type="number"
-                step="0.5"
+                step="0.1"
                 min="0"
                 value={btSlippageBps}
                 onChange={(e) => setBtSlippageBps(e.target.value)}

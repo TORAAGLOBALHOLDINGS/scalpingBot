@@ -173,6 +173,9 @@ def _build_vwap_pullback_series(
 
 
 def test_gold_velocity_scalper_registry_compatibility_and_param_validation() -> None:
+    from scalper.backtest.service import MAX_BACKTEST_DAYS
+
+    assert MAX_BACKTEST_DAYS == 366
     assert "gold_velocity_scalper" in STRATEGIES
     spec = get_strategy("gold_velocity_scalper")
     reg = get_instrument_registry()

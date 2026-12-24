@@ -195,6 +195,7 @@ async def create_backtest(
             cfg=cfg,
             data_start=body.data_start,
             data_end=body.data_end,
+            exchange=body.exchange,
             allow_in_sample=body.allow_in_sample,
         )
         trade_rows: list[BacktestTrade] = []

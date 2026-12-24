@@ -555,12 +555,12 @@ async def test_backtests_api_execution_persistence_and_isolation(api: ApiHarness
     )
     assert too_short.status_code == 422
 
-    # >90-day range rejected upfront -> 422 range_too_large
+    # >366-day range rejected upfront -> 422 range_too_large
     too_wide = await api.client.post(
         "/api/backtests",
         json={
             "data_start": bars[0].open_time.isoformat(),
-            "data_end": (bars[0].open_time + timedelta(days=95)).isoformat(),
+            "data_end": (bars[0].open_time + timedelta(days=370)).isoformat(),
         },
     )
     assert too_wide.status_code == 422
