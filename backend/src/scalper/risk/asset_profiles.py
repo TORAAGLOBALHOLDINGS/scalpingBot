@@ -192,11 +192,9 @@ def size_forex_spot_instrument(
         else (Decimal(1) / max(max_lev, Decimal(1)))
     )
     free_margin = max(account.available_quote, Decimal(0)) / (Decimal(1) + fees.rate(liquidity))
+    margin_budget = max(account.equity_quote, Decimal(0)) * limits.capital_per_trade_pct / HUNDRED
     candidates: dict[str, Decimal] = {
-        "capital_allocation": max(account.equity_quote, Decimal(0))
-        * limits.capital_per_trade_pct
-        / HUNDRED
-        * min(max_lev, Decimal("5")),
+        "capital_allocation": margin_budget / init_margin_rate,
         "max_position": max(limits.max_position_quote - account.exposure_quote, Decimal(0)),
         "margin_capacity": free_margin / init_margin_rate,
     }
@@ -205,7 +203,7 @@ def size_forex_spot_instrument(
         if stop_dist_frac > 0:
             risk_dollar_cap = min(
                 limits.max_daily_loss_quote * Decimal("0.25"),
-                max(account.equity_quote, Decimal(0)) * Decimal("0.01"),
+                max(account.equity_quote, Decimal(0)) * Decimal("0.025"),
             )
             candidates["pip_stop_risk"] = risk_dollar_cap / stop_dist_frac
 

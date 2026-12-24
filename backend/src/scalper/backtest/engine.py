@@ -200,9 +200,12 @@ def run_backtest(
         if candles[i].open_time <= candles[i - 1].open_time:
             raise ValueError("candles must be in strictly increasing chronological order")
 
-    inst = get_instrument_registry().get_by_symbol(cfg.symbol)
+    ex_hint = "mt5" if cfg.symbol.strip().upper() in {"XAU/USD", "XAUUSD"} else "coinbase"
+    inst = get_instrument_registry().get_by_symbol(cfg.symbol, exchange=ex_hint)
     product_rules = rules or (
-        inst.to_product_rules() if inst is not None else default_product_rules(cfg.symbol)
+        inst.to_product_rules()
+        if inst is not None
+        else default_product_rules(cfg.symbol, exchange=ex_hint)
     )
     if inst is not None and rules is not None:
         inst = inst.with_exchange_rules(rules)

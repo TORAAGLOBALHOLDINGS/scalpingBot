@@ -21,7 +21,7 @@ from scalper.accounting.fees import FeeModel
 from scalper.core.config import get_settings
 from scalper.core.logging import get_logger
 from scalper.db.models import Bot, BotConfig, Order, Position
-from scalper.domain.enums import BotStatus, PositionStatus, TradingMode
+from scalper.domain.enums import BotStatus, ExchangeEnvironment, PositionStatus, TradingMode
 from scalper.exchanges.alpaca.adapter import AlpacaAccountAdapter
 from scalper.exchanges.alpaca.client import load_alpaca_credentials
 from scalper.exchanges.alpaca.execution import AlpacaExecutionAdapter
@@ -249,7 +249,7 @@ class BotSupervisor:
                             else None
                         )
                         interval = cfg.candle_interval if cfg is not None else "1m"
-                        lookback = timedelta(hours=36 if interval == "5m" else 12)
+                        lookback = timedelta(hours=120 if interval == "5m" else 24)
                         warmup = await store.load_candles(
                             bot_db,
                             self.exchange,
@@ -407,6 +407,52 @@ class BotSupervisor:
             mt5_creds = load_mt5_credentials(api_key, api_secret)
             del api_key, api_secret
             if bot.mode is TradingMode.SANDBOX:
+                if acct.environment is ExchangeEnvironment.SANDBOX:
+                    # Connected MT5 Demo/Sandbox terminal: execute & reconcile real Demo orders
+                    # directly on the connected MT5 account while refusing PRODUCTION accounts.
+                    mt5_sbx_exec: ExecutionAdapter = Mt5ExecutionAdapter(
+                        ExchangeEnvironment.SANDBOX,
+                        mt5_creds,
+                        self.rules,
+                        live_trading_enabled=False,
+                    )
+                    mt5_sbx_acct: AccountAdapter = Mt5AccountAdapter(
+                        ExchangeEnvironment.SANDBOX, mt5_creds
+                    )
+                    sbx_live_runner = LiveBotRunner(
+                        bot_id=bot.id,
+                        user_id=bot.user_id,
+                        exchange_account_id=acct.id,
+                        symbol=self.symbol,
+                        rules=self.rules,
+                        book=self.book,
+                        health=self.health,
+                        execution_adapter=mt5_sbx_exec,
+                        account_adapter=mt5_sbx_acct,
+                        fees=fees,
+                        live_trading_enabled=False,
+                        exchange=acct.exchange,
+                        mode=TradingMode.SANDBOX,
+                        broker_sandbox_execution=True,
+                    )
+                    await sbx_live_runner.recover(db, warmup_candles=warmup)
+                    managed = _ManagedBot(
+                        runner=sbx_live_runner, closers=[mt5_sbx_exec, mt5_sbx_acct]
+                    )
+                    managed.tasks.extend(
+                        [
+                            asyncio.create_task(
+                                self._bot_event_worker(bot.id, managed),
+                                name=f"bot-loop-{bot.id}",
+                            ),
+                            asyncio.create_task(
+                                self._periodic_reconcile(sbx_live_runner, managed.bot_lock),
+                                name=f"reconcile-{bot.id}",
+                            ),
+                        ]
+                    )
+                    return managed
+
                 mt5_preview: OrderPreviewer = Mt5ExecutionAdapter(
                     acct.environment, mt5_creds, self.rules, live_trading_enabled=False
                 )

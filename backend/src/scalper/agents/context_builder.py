@@ -67,6 +67,7 @@ from scalper.strategies.gold_intraday import (
     GoldIntradayStrategy,
     GoldSetupStyle,
 )
+from scalper.strategies.smc_pro_gold import SmcProGoldParams, SmcProGoldStrategy
 
 log = get_logger("agents.context_builder")
 
@@ -563,6 +564,73 @@ class MarketContextBuilder:
                         "triggered": False,
                         "blocked_reasons": [r.value for r in dec.no_trade[:4]],
                     }
+                )
+
+        # Also evaluate SMC Pro v3.3 Institutional Confluence Framework on the live Gold bars
+        if len(candles) >= 40:
+            smc_params = SmcProGoldParams(
+                use_sess_flt=False,
+                history_bars=max(120, len(candles)),
+            )
+            smc_strat = SmcProGoldStrategy(smc_params, settings)
+            smc_eng = FeatureEngine(symbol=candles[-1].symbol, cfg=smc_params.feature_config())
+            for c in candles:
+                smc_eng.update(c)
+            smc_ctx = smc_eng.context(
+                None,
+                feed_live=(quote.freshness_seconds <= 120.0),
+                now=candles[-1].close_time,
+            )
+            smc_ctx = StrategyMarketContext(
+                symbol=smc_ctx.symbol,
+                ts=smc_ctx.ts,
+                bars=smc_ctx.bars,
+                close=smc_ctx.close,
+                candle_complete=True,
+                feed_live=smc_ctx.feed_live,
+                ema_fast=smc_ctx.ema_fast,
+                ema_slow=smc_ctx.ema_slow,
+                rsi=smc_ctx.rsi,
+                atr=smc_ctx.atr,
+                vwap=smc_ctx.vwap,
+                momentum=smc_ctx.momentum,
+                volume_ratio=smc_ctx.volume_ratio,
+                best_bid=quote.bid,
+                best_ask=quote.ask,
+                spread_bps=quote.spread_bps,
+                imbalance=Decimal(0),
+                book_age_seconds=min(quote.freshness_seconds, 10.0),
+                ema_trend=htf_ema_trend,
+                ema_slow_slope=smc_ctx.ema_slow_slope,
+                recent_candles=smc_ctx.recent_candles,
+            )
+            smc_dec = smc_strat.evaluate_entry(smc_ctx)
+            grade = smc_dec.features.get("smc_grade", "—")
+            conf = smc_dec.features.get("smc_long_conf", 0)
+            if smc_dec.signal is not None:
+                signals.insert(
+                    0,
+                    {
+                        "strategy": f"smc_pro_v3 [{grade} · {conf}%]",
+                        "triggered": True,
+                        "side": smc_dec.signal.side.value.upper(),
+                        "price_ref": str(quantize_db(smc_dec.signal.price_ref)),
+                        "stop_price": str(quantize_db(smc_dec.signal.stop_price)),
+                        "take_profit_price": str(quantize_db(smc_dec.signal.take_profit_price)),
+                        "reasons": list(smc_dec.signal.reasons),
+                    },
+                )
+            else:
+                raw_blocks = smc_dec.features.get("smc_block_reasons") or [
+                    r.value for r in smc_dec.no_trade[:3]
+                ]
+                signals.insert(
+                    0,
+                    {
+                        "strategy": f"smc_pro_v3 [{grade} · {conf}%]",
+                        "triggered": False,
+                        "blocked_reasons": [str(x) for x in raw_blocks[:4]],
+                    },
                 )
         return signals
 

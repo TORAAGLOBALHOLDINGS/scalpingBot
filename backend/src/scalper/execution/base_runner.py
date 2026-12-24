@@ -527,10 +527,10 @@ class BaseBotRunner:
             if prev_bars > 0:
                 recent = await store.latest_candles(
                     db,
-                    get_settings().md_exchange,
+                    self.venue_id,
                     self.symbol,
                     cfg.candle_interval,
-                    max(180, self._extractor.warmup_bars + 20),
+                    max(260, self._extractor.warmup_bars + 40),
                 )
                 for c in recent:
                     self._last_ml_vec = self._extractor.step(c)

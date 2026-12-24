@@ -12,6 +12,7 @@ from scalper.api.deps import CurrentUser, RedisDep, SettingsDep
 from scalper.api.errors import ApiError
 from scalper.core.money import plain
 from scalper.domain.enums import AssetClass, InstrumentType
+from scalper.exchanges.mt5.client import resolve_managed_mt5_credentials
 from scalper.instruments.models import Instrument
 from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata.publisher import product_key
@@ -89,6 +90,11 @@ async def _to_instrument_out(
         or inst.symbol.upper() in live_approved
         or inst.instrument_id.upper() in live_approved
     )
+    is_mt5_tracked = (
+        inst.exchange == "mt5"
+        and inst.symbol == "XAU/USD"
+        and resolve_managed_mt5_credentials() is not None
+    )
     return InstrumentOut(
         instrument_id=inst.instrument_id,
         symbol=inst.symbol,
@@ -116,7 +122,7 @@ async def _to_instrument_out(
         live_trading_approved=is_live_ok,
         rollout_phase=inst.rollout_phase,
         metadata_source=inst.metadata_source,
-        engine_tracked=inst.symbol in md_symbols,
+        engine_tracked=(inst.symbol in md_symbols) or is_mt5_tracked,
         compatible_strategies=compat,
         last_price=price,
         spread_bps=spread,
