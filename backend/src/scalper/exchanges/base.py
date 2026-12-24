@@ -118,6 +118,7 @@ class ProductRules:
     post_only: bool = False
     cancel_only: bool = False
     status: str = "online"
+    contract_multiplier: Decimal = Decimal("1")
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +236,7 @@ class AdapterCapabilities:
     supports_orderbook_l2: bool = True
     supports_short_selling: bool = False
     supports_margin: bool = False
+    supports_post_only: bool = True
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -249,6 +251,7 @@ class AdapterCapabilities:
             "supports_orderbook_l2": self.supports_orderbook_l2,
             "supports_short_selling": self.supports_short_selling,
             "supports_margin": self.supports_margin,
+            "supports_post_only": self.supports_post_only,
         }
 
 

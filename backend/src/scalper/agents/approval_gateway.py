@@ -43,6 +43,7 @@ from scalper.domain.enums import (
     ExchangeAccountStatus,
     ExitReason,
     OrderEventSource,
+    OrderState,
     OrderType,
     Side,
     TimeInForce,
@@ -700,6 +701,16 @@ class TradeApprovalGateway:
                         take_profit_price=parsed.take_profit,
                     ),
                 )
+                if res.order.state is OrderState.ACCEPTED:
+                    reconciled = await om.reconcile_open_orders(
+                        self.db,
+                        bot_id=bot.id,
+                        strategy_code=parsed.strategy[:64],
+                    )
+                    for rec_res in reconciled:
+                        if rec_res.order.id == res.order.id:
+                            res = rec_res
+                            break
             finally:
                 if live_exec_override is None:
                     close_fn = getattr(adapter, "close", None)
@@ -727,10 +738,12 @@ class TradeApprovalGateway:
                 base_asset=rules.base_asset,
             )
             paper_slip_bps = Decimal("1")
+            mult = rules.contract_multiplier if rules.contract_multiplier > 0 else Decimal("1")
             if side is Side.BUY:
                 # Cap to what the paper wallet can actually afford at the slipped ask incl. fees.
                 unit_cost = (
                     quote.ask
+                    * mult
                     * (Decimal(1) + paper_slip_bps / Decimal("10000"))
                     * (Decimal(1) + fee_rate)
                 )

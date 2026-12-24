@@ -227,7 +227,30 @@ async def run_maintenance_cycle(
                     errors=summary.errors,
                 )
 
+    async def _sweep_ai_agents() -> None:
+        if not settings.ai_agent_scheduler_enabled:
+            return
+        from scalper.agents.scheduler import run_global_scheduled_agents_sweep
+        from scalper.security.crypto import KeyRing
+
+        keyring = KeyRing.from_settings(settings)
+        summary = await run_global_scheduled_agents_sweep(sessions, keyring, settings)
+        if (
+            summary.evaluated_agents
+            or summary.decisions_created
+            or summary.reviews_created
+            or summary.errors
+        ):
+            log.info(
+                "worker_ai_agent_sweep_done",
+                evaluated=summary.evaluated_agents,
+                decisions=summary.decisions_created,
+                reviews=summary.reviews_created,
+                errors=summary.errors,
+            )
+
     await _timed_job("async_jobs", _drain_jobs)
+    await _timed_job("ai_agent_scheduler", _sweep_ai_agents)
     await _timed_job("resolve_predictions", _score_predictions)
     await _timed_job("gap_repair", _repair_gaps)
     await _timed_job("studio_monitoring", _monitor_studio_deployments)

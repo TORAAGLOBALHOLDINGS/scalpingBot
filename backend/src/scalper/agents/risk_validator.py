@@ -22,10 +22,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from scalper.agents.context_builder import LiveQuoteSnapshot
 from scalper.ai_providers.schemas import DecisionAction, TradeDecisionOutput
 from scalper.core.money import quantize_db
-from scalper.db.models import Bot, Order, PaperSession, Position, Trade
+from scalper.db.models import (
+    Bot,
+    ExchangeAccount,
+    ExchangeBalanceSnapshot,
+    Order,
+    PaperSession,
+    Position,
+    Trade,
+)
 from scalper.db.models.ai_agents import AITradeDecision
 from scalper.db.models.identity import User
 from scalper.domain.enums import (
+    ExchangeAccountStatus,
     PositionStatus,
     RunStatus,
     TradeOutcome,
@@ -194,8 +203,10 @@ class AgentTradeRiskValidator:
         symbol: str,
         operating_mode: str,
         mark_price: Decimal,
+        contract_multiplier: Decimal = Decimal("1"),
     ) -> tuple[Decimal, Decimal, Decimal]:
         """Return ``(available_cash_usd, current_equity_usd, peak_equity_usd)``."""
+        mult = contract_multiplier if contract_multiplier > 0 else Decimal("1")
         if operating_mode != "live":
             sessions = list(
                 (
@@ -218,9 +229,36 @@ class AgentTradeRiskValidator:
                 for s in sessions:
                     w = PaperWallet.from_json(s.balances, quote_asset="USD", base_asset=base_asset)
                     avail_usd += w.avail("USD")
-                    eq_usd += w.equity(mark_price)
-                    peak_usd += max(w.peak_equity, w.equity(mark_price))
+                    cur_eq = w.equity(mark_price, contract_multiplier=mult)
+                    eq_usd += cur_eq
+                    peak_usd += max(w.peak_equity, cur_eq)
                 return quantize_db(avail_usd), quantize_db(eq_usd), quantize_db(peak_usd)
+        else:
+            ex = "mt5" if symbol == "XAU/USD" else "coinbase"
+            snap = (
+                (
+                    await self.db.execute(
+                        select(ExchangeBalanceSnapshot)
+                        .join(
+                            ExchangeAccount,
+                            ExchangeAccount.id == ExchangeBalanceSnapshot.exchange_account_id,
+                        )
+                        .where(
+                            ExchangeAccount.user_id == user.id,
+                            ExchangeAccount.exchange == ex,
+                            ExchangeAccount.status == ExchangeAccountStatus.ACTIVE,
+                            ExchangeBalanceSnapshot.asset == "USD",
+                        )
+                        .order_by(desc(ExchangeBalanceSnapshot.fetched_at))
+                        .limit(1)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if snap is not None and (snap.available > 0 or snap.hold > 0):
+                tot = quantize_db(snap.available + snap.hold)
+                return quantize_db(snap.available), tot, tot
         return (
             profile.starting_equity_usd,
             profile.starting_equity_usd,
@@ -246,6 +284,9 @@ class AgentTradeRiskValidator:
             else decision.symbol.strip().upper()
         )
         rules = resolve_product_rules(norm_sym)
+        mult = rules.contract_multiplier if rules.contract_multiplier > 0 else Decimal("1")
+        ex_name = "mt5" if norm_sym == "XAU/USD" else "coinbase"
+        inst = get_instrument_registry().get_by_symbol(norm_sym, exchange=ex_name)
         mark_px = (
             quote.spot
             if quote is not None
@@ -257,6 +298,7 @@ class AgentTradeRiskValidator:
             symbol=norm_sym,
             operating_mode=operating_mode,
             mark_price=mark_px,
+            contract_multiplier=mult,
         )
 
         # Compute today's & last 7 days' realized P&L across the user's ledger in this mode.
@@ -352,7 +394,7 @@ class AgentTradeRiskValidator:
             if exit_qty < rules.base_min_size:
                 exit_qty = target_pos.quantity
             ref_px = quote.bid if quote is not None else (target_pos.avg_entry_price or Decimal(1))
-            notional = quantize_db(exit_qty * ref_px)
+            notional = quantize_db(exit_qty * ref_px * mult)
             est_fee = quantize_db(notional * profile.commission_bps / Decimal("10000"))
             return AgentRiskAssessment(
                 approved=(len(reasons) == 0),
@@ -542,17 +584,28 @@ class AgentTradeRiskValidator:
         risk_budget_usd = min(pct_budget, profile.max_risk_per_trade_usd, rem_daily_budget)
 
         fee_rate = profile.commission_bps / Decimal("10000")
-        unit_loss_with_fees = unit_risk + (entry_px * fee_rate * Decimal(2))
-        raw_qty = risk_budget_usd / unit_loss_with_fees if unit_loss_with_fees > 0 else Decimal(0)
+        lot_notional = entry_px * mult
+        lot_loss_with_fees = (unit_risk * mult) + (lot_notional * fee_rate * Decimal(2))
+        raw_qty = risk_budget_usd / lot_loss_with_fees if lot_loss_with_fees > 0 else Decimal(0)
         # Keep a 0.5% cash buffer so fill-time slippage/spread cannot make the order unaffordable.
         spendable_cash = avail_cash * Decimal("0.995")
+        margin_rate = (
+            inst.margin_requirement.initial_margin_rate
+            if (
+                operating_mode == "live"
+                and inst is not None
+                and inst.margin_requirement is not None
+                and inst.margin_requirement.initial_margin_rate > 0
+            )
+            else Decimal("1")
+        )
         max_notional_cap = min(
             profile.max_position_notional_usd,
             profile.max_instrument_exposure_usd,
             profile.max_strategy_exposure_usd,
-            spendable_cash / (Decimal(1) + fee_rate),
+            spendable_cash / (margin_rate + fee_rate),
         )
-        max_qty_by_notional = max_notional_cap / entry_px if entry_px > 0 else Decimal(0)
+        max_qty_by_notional = max_notional_cap / lot_notional if lot_notional > 0 else Decimal(0)
         capped_qty = min(
             raw_qty,
             profile.max_position_size_base,
@@ -569,15 +622,17 @@ class AgentTradeRiskValidator:
                 f"broker min lot {rules.base_min_size} under risk budget ${risk_budget_usd:.2f}"
             )
 
-        exposure_usd = quantize_db(sized_qty * entry_px)
+        exposure_usd = quantize_db(sized_qty * lot_notional)
         if sized_qty >= rules.base_min_size and exposure_usd < rules.quote_min_size:
             reasons.append(
                 f"notional_below_minimum: ${exposure_usd:.2f} < min ${rules.quote_min_size:.2f}"
             )
 
         est_fees_usd = quantize_db(exposure_usd * fee_rate * Decimal(2))
-        calc_risk_usd = quantize_db(sized_qty * unit_risk + est_fees_usd)
-        calc_reward_usd = quantize_db(max(Decimal(0), sized_qty * unit_reward - est_fees_usd))
+        calc_risk_usd = quantize_db(sized_qty * unit_risk * mult + est_fees_usd)
+        calc_reward_usd = quantize_db(
+            max(Decimal(0), sized_qty * unit_reward * mult - est_fees_usd)
+        )
 
         return AgentRiskAssessment(
             approved=(len(reasons) == 0),

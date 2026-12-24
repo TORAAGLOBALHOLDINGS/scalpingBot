@@ -92,6 +92,7 @@ MT5 = ExchangeSpec(
         supports_ws_order_updates=False,
         supports_orderbook_l2=False,
         supports_short_selling=False,
-        supports_margin=False,
+        supports_margin=True,
+        supports_post_only=False,
     ),
 )

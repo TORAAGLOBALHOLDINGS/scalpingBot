@@ -127,6 +127,7 @@ class BaseBotRunner:
         fees: FeeModel,
         orders: OrderManager,
         predictor: LoadedModel | None = None,
+        exchange: str | None = None,
     ) -> None:
         self.bot_id = bot_id
         self.user_id = user_id
@@ -157,9 +158,23 @@ class BaseBotRunner:
         self._studio_registered_model_id: uuid.UUID | None = None
         self._loaded_studio_sha: str | None = None
         self._notifier = NotificationDispatcher()
+        resolved_ex = (exchange or "").strip().lower()
+        if not resolved_ex:
+            resolved_ex = (
+                "mt5"
+                if self.symbol.strip().upper() in {"XAU/USD", "XAUUSD"}
+                else get_settings().md_exchange
+            )
+        self.venue_id = resolved_ex
         self.instrument: Instrument | None = get_instrument_registry().get_by_symbol(
-            self.symbol, exchange=get_settings().md_exchange
+            self.symbol, exchange=self.venue_id
         )
+        try:
+            from scalper.exchanges.registry import get_spec
+
+            self.supports_post_only = get_spec(self.venue_id).capabilities.supports_post_only
+        except LookupError:
+            self.supports_post_only = True
 
     def resolve_post_only_maker_buy_price(self, planned_limit_px: Decimal | None) -> Decimal | None:
         """Re-peg a ``post_only`` maker BUY limit price against the latest in-memory L2 top-of-book

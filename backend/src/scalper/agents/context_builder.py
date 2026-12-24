@@ -30,11 +30,20 @@ from scalper.ai_providers.schemas import (
     TradeContext,
     TradeReviewContext,
 )
+from scalper.core.logging import get_logger
 from scalper.core.money import quantize_db
 from scalper.db.models import Bot, OrderbookSnapshot, Position, Trade
 from scalper.db.models.identity import User
 from scalper.db.models.market import Candle as DbCandle
-from scalper.domain.enums import PositionStatus, TradeOutcome, TradingMode
+from scalper.domain.enums import (
+    ExchangeEnvironment,
+    PositionStatus,
+    TradeOutcome,
+    TradingMode,
+)
+from scalper.exchanges.base import ExchangeError
+from scalper.exchanges.mt5.client import resolve_managed_mt5_credentials
+from scalper.exchanges.mt5.market_data import Mt5MarketData
 from scalper.indicators.market_structure import (
     GOLD_HOURS,
     SUPPORTED_GOLD_TIMEFRAMES,
@@ -43,6 +52,7 @@ from scalper.indicators.market_structure import (
     compute_full_indicator_snapshot,
 )
 from scalper.instruments.registry import get_instrument_registry
+from scalper.marketdata import store as md_store
 from scalper.marketdata.models import (
     INTERVALS,
     Candle,
@@ -57,6 +67,8 @@ from scalper.strategies.gold_intraday import (
     GoldIntradayStrategy,
     GoldSetupStyle,
 )
+
+log = get_logger("agents.context_builder")
 
 ALL_GOLD_SETUPS: tuple[GoldSetupStyle, ...] = (
     "ema_trend_following",
@@ -236,6 +248,45 @@ class MarketContextBuilder:
                 return ex
         return "coinbase"
 
+    async def _hydrate_mt5_candles_from_bridge(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        limit: int,
+        cutoff: datetime,
+    ) -> list[Candle]:
+        """Pull closed MT5 bars from the managed MT5 Bridge when local DB history is empty/stale."""
+        creds = resolve_managed_mt5_credentials()
+        if creds is None:
+            return []
+        span = INTERVALS[timeframe]
+        # Account for weekends / off-hours by requesting a generous calendar window.
+        lookback_bars = max(limit + 10, 150)
+        window = span * lookback_bars + timedelta(days=3)
+        start = cutoff - window
+        md = Mt5MarketData(environment=ExchangeEnvironment.SANDBOX, credentials=creds)
+        try:
+            fetched = await md.fetch_candles(symbol, timeframe, start, cutoff)
+        except (ExchangeError, ValueError) as exc:
+            log.debug(
+                "mt5_context_candle_hydrate_skipped",
+                symbol=symbol,
+                timeframe=timeframe,
+                error=str(exc),
+            )
+            return []
+        finally:
+            await md.close()
+
+        if fetched:
+            try:
+                async with self.db.begin_nested():
+                    await md_store.upsert_candles(self.db, "mt5", fetched)
+            except Exception as exc:
+                log.warning("mt5_context_candle_upsert_failed", error=repr(exc))
+        return fetched[-limit:]
+
     async def load_candles_for_timeframe(
         self,
         *,
@@ -251,6 +302,7 @@ class MarketContextBuilder:
         norm_sym = "XAU/USD" if symbol.strip().upper() == "XAUUSD" else symbol.strip().upper()
         ex = self.resolve_exchange_for_symbol(norm_sym, exchange)
         cutoff = (as_of or datetime.now(UTC)).astimezone(UTC)
+        span = INTERVALS[timeframe]
 
         direct_stmt = (
             select(DbCandle)
@@ -265,6 +317,21 @@ class MarketContextBuilder:
             .limit(limit)
         )
         direct_rows = list((await self.db.execute(direct_stmt)).scalars())
+        min_bars = min(limit, 35)
+        is_stale = bool(
+            direct_rows
+            and GOLD_HOURS.is_open(cutoff, apply_buffers=False)
+            and (cutoff - direct_rows[0].close_time.astimezone(UTC)) > (span * 2)
+        )
+        if ex == "mt5" and (len(direct_rows) < min_bars or is_stale):
+            hydrated = await self._hydrate_mt5_candles_from_bridge(
+                symbol=norm_sym,
+                timeframe=timeframe,
+                limit=limit,
+                cutoff=cutoff,
+            )
+            if len(hydrated) >= len(direct_rows) and hydrated:
+                return hydrated
         if len(direct_rows) >= 15:
             return [_db_row_to_candle(r) for r in reversed(direct_rows)]
 
@@ -324,6 +391,47 @@ class MarketContextBuilder:
                 .limit(1)
             )
         ).scalar_one_or_none()
+
+        if snap is not None and snap.best_bid > 0 and snap.best_ask >= snap.best_bid:
+            snap_ts = snap.ts.astimezone(UTC) if snap.ts.tzinfo else snap.ts.replace(tzinfo=UTC)
+            mid = quantize_db((snap.best_bid + snap.best_ask) / Decimal(2))
+            age = max(0.0, (ref_now - snap_ts).total_seconds())
+            if ex != "mt5" or age <= 15.0:
+                return LiveQuoteSnapshot(
+                    bid=snap.best_bid,
+                    ask=snap.best_ask,
+                    spot=mid,
+                    spread_bps=snap.spread_bps,
+                    ts=snap_ts,
+                    freshness_seconds=round(age, 3),
+                    source="orderbook_snapshot",
+                )
+
+        # Live MT5 Bridge L1 tick fallback when near real-time and DB snapshot is absent or >15s old
+        if ex == "mt5" and abs((datetime.now(UTC) - ref_now).total_seconds()) <= 120.0:
+            creds = resolve_managed_mt5_credentials()
+            if creds is not None:
+                md = Mt5MarketData(environment=ExchangeEnvironment.SANDBOX, credentials=creds)
+                try:
+                    bid, ask, tick_ts = await md.fetch_quote(norm_sym)
+                    mid = quantize_db((bid + ask) / Decimal(2))
+                    spread_bps = (
+                        quantize_db((ask - bid) / mid * Decimal("10000")) if mid > 0 else Decimal(0)
+                    )
+                    age = max(0.0, (ref_now - tick_ts.astimezone(UTC)).total_seconds())
+                    return LiveQuoteSnapshot(
+                        bid=bid,
+                        ask=ask,
+                        spot=mid,
+                        spread_bps=spread_bps,
+                        ts=tick_ts.astimezone(UTC),
+                        freshness_seconds=round(age, 3),
+                        source="mt5_live_tick",
+                    )
+                except ExchangeError as exc:
+                    log.debug("mt5_live_tick_fallback_skipped", symbol=norm_sym, error=str(exc))
+                finally:
+                    await md.close()
 
         if snap is not None and snap.best_bid > 0 and snap.best_ask >= snap.best_bid:
             snap_ts = snap.ts.astimezone(UTC) if snap.ts.tzinfo else snap.ts.replace(tzinfo=UTC)

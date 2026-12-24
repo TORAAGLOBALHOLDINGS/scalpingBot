@@ -124,10 +124,10 @@ class Mt5Credentials:
         )
 
     def auth_headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.bridge_token}",
-            "X-MT5-Account": self.account_login,
-        }
+        headers = {"Authorization": f"Bearer {self.bridge_token}"}
+        if self.account_login:
+            headers["X-MT5-Account"] = self.account_login
+        return headers
 
 
 def normalize_mt5_credentials(api_key: str, api_secret: str) -> tuple[str, str]:
@@ -184,6 +184,44 @@ def load_mt5_credentials(
     if not _LOGIN_RE.match(raw_key):
         raise ValueError("Invalid MT5 Account Login.")
     return Mt5Credentials(account_login=raw_key, bridge_token=token, bridge_url=None)
+
+
+def resolve_managed_mt5_credentials() -> Mt5Credentials | None:
+    """Resolve process-level MT5 Bridge credentials for public symbol/candle/tick market data.
+
+    Checks explicit ``SCALPER_MT5_API_KEY`` / ``SCALPER_MT5_API_SECRET`` first, then falls back
+    to the managed container ``SCALPER_MT5_BRIDGE_URL`` + ``SCALPER_MT5_BRIDGE_TOKEN``.
+    Never authorizes account mutations without an explicit linked ``ExchangeAccount`` login.
+    """
+    key = os.environ.get("SCALPER_MT5_API_KEY", "").strip()
+    secret = os.environ.get("SCALPER_MT5_API_SECRET", "").strip()
+    if key and secret:
+        try:
+            return load_mt5_credentials(key, secret, allow_loopback=True)
+        except ValueError:
+            pass
+
+    s = get_settings()
+    raw_url = os.environ.get("SCALPER_MT5_BRIDGE_URL", "").strip() or (
+        (s.mt5_bridge_url or "").strip()
+    )
+    token = (
+        os.environ.get("SCALPER_MT5_BRIDGE_TOKEN", "").strip()
+        or os.environ.get("MT5_BRIDGE_TOKEN", "").strip()
+        or (s.mt5_bridge_token.get_secret_value().strip() if s.mt5_bridge_token else "")
+    )
+    if not raw_url or not token or not _TOKEN_RE.match(token):
+        return None
+    allow_local = s.app_env.value != "production"
+    try:
+        clean_url = validate_mt5_bridge_url(
+            raw_url,
+            require_https=not allow_local,
+            allow_loopback=allow_local,
+        )
+    except ValueError:
+        return None
+    return Mt5Credentials(account_login="", bridge_token=token, bridge_url=clean_url)
 
 
 def build_mt5_ssl_context(ca_cert_path: str | None = None) -> ssl.SSLContext | bool:

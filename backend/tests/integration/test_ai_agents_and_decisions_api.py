@@ -241,6 +241,9 @@ async def test_gold_overview_ai_agents_risk_rejection_approval_paper_fill_and_ki
         dec_a = r_an_a.json()["decision"]
         if dec_a["risk_approved"]:
             assert dec_a["approval_status"] == "analysis_only"
+            # 100 oz/lot contract multiplier: on $10,000 paper equity, 0.01-0.03 lots (1-3 oz)
+            # keeps notional <= $10,000 (never 100x oversized 3.0+ lots!)
+            assert Decimal("0.01") <= Decimal(dec_a["quantity"]) <= Decimal("0.04")
             r_app_a = await api.client.post(f"/api/trading/decisions/{dec_a['id']}/approve")
             assert r_app_a.status_code == 409
             assert r_app_a.json()["error"]["code"] == "analysis_only_mode"

@@ -210,8 +210,10 @@ def size_forex_spot_instrument(
             candidates["pip_stop_risk"] = risk_dollar_cap / stop_dist_frac
 
     limited_by, target_notional = min(candidates.items(), key=lambda kv: kv[1])
-    units = _floor_to_lot(target_notional / price, instrument.lot_size)
-    notional = units * price
+    mult = instrument.contract_multiplier if instrument.contract_multiplier > 0 else Decimal("1")
+    unit_notional = price * mult
+    units = _floor_to_lot(target_notional / unit_notional, instrument.lot_size)
+    notional = units * unit_notional
     if units < instrument.min_order_size or notional < instrument.min_notional:
         return AssetSizingOutcome(
             Decimal(0),

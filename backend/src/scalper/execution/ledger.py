@@ -69,7 +69,12 @@ def is_untradable_dust(
         return True
     if quantity < rules.base_min_size:
         return True
-    if ref_price is not None and ref_price > 0 and (quantity * ref_price) < rules.quote_min_size:
+    mult = rules.contract_multiplier if rules.contract_multiplier > 0 else Decimal("1")
+    if (
+        ref_price is not None
+        and ref_price > 0
+        and (quantity * ref_price * mult) < rules.quote_min_size
+    ):
         return True
     return False
 
@@ -112,6 +117,11 @@ def _scale_entries_to_quantity(entries: list[Fill], target_qty: Decimal) -> list
                 price=item.price,
                 quantity=q,
                 fee_quote=quantize_db(item.fee_quote * (q / item.quantity)),
+                quote_qty=(
+                    quantize_db(item.quote_qty * (q / item.quantity))
+                    if item.quote_qty is not None
+                    else None
+                ),
             )
         )
     return scaled
@@ -160,10 +170,18 @@ async def apply_fill_to_position(
             db.add(pos)
             await db.flush()
         order.position_id = pos.id
-        pos.quantity = quantize_db(pos.quantity + fill.quantity)
+        prev_qty = pos.quantity
+        prev_avg = (
+            pos.avg_entry_price
+            if (pos.avg_entry_price is not None and prev_qty > 0)
+            else fill.price
+        )
+        pos.quantity = quantize_db(prev_qty + fill.quantity)
         pos.cost_basis_quote = quantize_db(pos.cost_basis_quote + fill.quote_quantity)
         pos.entry_fees_quote = quantize_db(pos.entry_fees_quote + fill.fee_quote_equiv)
-        pos.avg_entry_price = quantize_db(pos.cost_basis_quote / pos.quantity)
+        pos.avg_entry_price = quantize_db(
+            (prev_avg * prev_qty + fill.price * fill.quantity) / pos.quantity
+        )
         if stop_price is not None:
             pos.stop_price = _rescale_level(
                 stop_price,
@@ -243,6 +261,7 @@ async def _record_closed_trade(
             price=fill_row.price,
             quantity=fill_row.quantity,
             fee_quote=fill_row.fee_quote_equiv,
+            quote_qty=fill_row.quote_quantity if fill_row.quote_quantity > 0 else None,
         )
         if ord_row.side is Side.BUY:
             if entry_order_id is None:
@@ -410,8 +429,18 @@ async def ledger_account_stats(
     )
     exposure = Decimal(0)
     for p in open_pos:
-        ref = mark_price if mark_price is not None else (p.avg_entry_price or Decimal(0))
-        exposure += p.quantity * ref
+        if (
+            mark_price is not None
+            and p.avg_entry_price is not None
+            and p.avg_entry_price > 0
+            and p.cost_basis_quote > 0
+        ):
+            exposure += quantize_db(p.cost_basis_quote * (mark_price / p.avg_entry_price))
+        elif p.cost_basis_quote > 0 and mark_price is None:
+            exposure += p.cost_basis_quote
+        else:
+            ref = mark_price if mark_price is not None else (p.avg_entry_price or Decimal(0))
+            exposure += p.quantity * ref
 
     day_start = datetime(now.year, now.month, now.day, tzinfo=UTC)
     today_rows = list(

@@ -13,14 +13,17 @@ class Fill:
     price: Decimal
     quantity: Decimal
     fee_quote: Decimal  # fee converted to quote currency
+    quote_qty: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.price <= 0 or self.quantity <= 0 or self.fee_quote < 0:
             raise ValueError("invalid fill")
+        if self.quote_qty is not None and self.quote_qty <= 0:
+            raise ValueError("invalid fill quote_qty")
 
     @property
     def notional(self) -> Decimal:
-        return self.price * self.quantity
+        return self.quote_qty if self.quote_qty is not None else (self.price * self.quantity)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +42,7 @@ def vwap_price(fills: list[Fill]) -> Decimal:
     qty = sum((f.quantity for f in fills), Decimal(0))
     if qty == 0:
         raise ValueError("no quantity")
-    return sum((f.notional for f in fills), Decimal(0)) / qty
+    return sum((f.price * f.quantity for f in fills), Decimal(0)) / qty
 
 
 def long_round_trip(entries: list[Fill], exits: list[Fill]) -> RoundTripPnl:
@@ -66,9 +69,16 @@ def long_round_trip(entries: list[Fill], exits: list[Fill]) -> RoundTripPnl:
     )  # fmt: skip
 
 
-def unrealized_long(quantity: Decimal, avg_entry: Decimal, mark: Decimal,
-                    exit_fee_rate: Decimal) -> Decimal:  # fmt: skip
+def unrealized_long(
+    quantity: Decimal,
+    avg_entry: Decimal,
+    mark: Decimal,
+    exit_fee_rate: Decimal,
+    *,
+    contract_multiplier: Decimal = Decimal("1"),
+) -> Decimal:
     """Mark-to-market P&L of an open long, net of the fee to exit at ``mark``."""
     if quantity <= 0:
         return Decimal(0)
-    return (mark - avg_entry) * quantity - mark * quantity * exit_fee_rate
+    mult = contract_multiplier if contract_multiplier > 0 else Decimal("1")
+    return (mark - avg_entry) * quantity * mult - mark * quantity * mult * exit_fee_rate

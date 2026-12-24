@@ -154,13 +154,23 @@ class Mt5ExecutionAdapter:
             raise ExchangeRejected("MT5 account is disconnected or trading is disabled on terminal")
 
         qty = to_decimal(str(payload["volume"]))
+        mult = (
+            self.rules.contract_multiplier if self.rules.contract_multiplier > 0 else Decimal("1")
+        )
         est_px = req.price if req.price is not None and req.price > 0 else Decimal(0)
-        est_quote = quantize_db(qty * est_px) if est_px > 0 else Decimal(0)
+        est_quote = quantize_db(qty * est_px * mult) if est_px > 0 else Decimal(0)
+        raw_lev = acct.get("leverage")
+        leverage = (
+            max(Decimal("1"), to_decimal(str(raw_lev)))
+            if raw_lev not in (None, "")
+            else (Decimal("20") if mult > Decimal("1") else Decimal("1"))
+        )
+        req_margin = quantize_db(est_quote / leverage) if est_quote > 0 else Decimal(0)
         free_margin = _opt_dec(acct.get("free_margin")) or _opt_dec(acct.get("balance"))
-        if req.side is Side.BUY and est_quote > 0 and free_margin is not None:
-            if est_quote > free_margin:
+        if req.side is Side.BUY and req_margin > 0 and free_margin is not None:
+            if req_margin > free_margin:
                 raise ExchangeRejected(
-                    f"MT5 preview insufficient free margin: required {est_quote} USD, "
+                    f"MT5 preview insufficient free margin: required {req_margin} USD, "
                     f"available {free_margin} USD"
                 )
 
@@ -308,8 +318,13 @@ class Mt5ExecutionAdapter:
 
         fills: tuple[ExchangeFill, ...] = ()
         if ex_id and filled_qty > 0 and avg_px is not None and avg_px > 0:
+            mult = (
+                self.rules.contract_multiplier
+                if self.rules.contract_multiplier > 0
+                else Decimal("1")
+            )
             base_qty = quantize_db(filled_qty)
-            quote_qty = quantize_db(base_qty * avg_px)
+            quote_qty = quantize_db(base_qty * avg_px * mult)
             is_maker = str(order_obj.get("type") or "").lower() == "limit"
             clean_fee = abs(quantize_db(fee_quote))
             fills = (

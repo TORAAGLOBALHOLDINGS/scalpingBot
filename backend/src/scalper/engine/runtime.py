@@ -19,7 +19,8 @@ from scalper.core.logging import configure_logging, get_logger
 from scalper.core.redis import close_redis, get_redis
 from scalper.domain.enums import ExchangeEnvironment
 from scalper.engine.lease import RedisLeaseStore, SymbolLeaseManager
-from scalper.exchanges.base import ProductRules
+from scalper.exchanges.base import MarketDataAdapter, ProductRules
+from scalper.exchanges.mt5.client import resolve_managed_mt5_credentials
 from scalper.exchanges.registry import get_spec
 from scalper.exchanges.rules import default_product_rules
 from scalper.instruments.registry import get_instrument_registry
@@ -50,75 +51,116 @@ async def _engine_heartbeat(stop: asyncio.Event) -> None:
 async def run_engine(settings: Settings, stop: asyncio.Event) -> None:
     spec = get_spec(settings.md_exchange)
     sessions = get_sessionmaker()
-    adapter = spec.market_data()
-    backfiller = Backfiller(adapter, sessions, spec.id)
-    writer = BatchWriter(sessions, spec.id)
     publisher = RedisPublisher(get_redis())
-
-    async def _startup_backfill() -> None:
-        if not settings.md_startup_backfill_hours:
-            return
-        for symbol in settings.md_symbols:
-            if stop.is_set():
-                break
-            try:
-                n = await backfiller.detect_and_repair(
-                    symbol, timedelta(hours=settings.md_startup_backfill_hours)
-                )
-                log.info("md_startup_backfill_done", symbol=symbol, ranges=n)
-            except Exception as exc:  # do not block live ingestion on backfill problems
-                log.error("md_startup_backfill_failed", symbol=symbol, error=repr(exc))
-
     cfg = MarketDataConfig(
         book_snapshot_interval=settings.md_book_snapshot_interval_s,
         verify_interval=settings.md_verify_interval_s,
     )
-    catalog = spec.product_catalog(ExchangeEnvironment.PRODUCTION)
     inst_registry = get_instrument_registry()
-    rules_by_symbol: dict[str, ProductRules] = {}
-    try:
-        for symbol in settings.md_symbols:
-            try:
-                fetched_rules = await catalog.fetch_product_rules(symbol)
-                inst_registry.update_from_product_rules(spec.id, fetched_rules)
-                rules_by_symbol[symbol] = fetched_rules
-            except Exception as exc:
-                log.warning("engine_product_rules_fallback", symbol=symbol, error=repr(exc))
-                rules_by_symbol[symbol] = default_product_rules(symbol, exchange=spec.id)
-    finally:
-        await catalog.close()
-
     lease_mgr = SymbolLeaseManager(
         RedisLeaseStore(get_redis()),
         ttl_ms=settings.engine_lease_ttl_ms,
         fail_open_on_error=not settings.engine_require_lease,
     )
+
+    venue_targets: list[tuple[str, list[str]]] = [(spec.id, list(settings.md_symbols))]
+    if spec.id != "mt5" and resolve_managed_mt5_credentials() is not None:
+        venue_targets.append(("mt5", ["XAU/USD"]))
+        log.info("engine_auxiliary_mt5_enabled", symbols=["XAU/USD"])
+
+    adapters: list[MarketDataAdapter] = []
+    writers: list[BatchWriter] = []
+    backfill_pairs: list[tuple[Backfiller, str]] = []
     services: list[MarketDataService] = []
     supervisors: list[BotSupervisor] = []
-    for symbol in settings.md_symbols:
-        svc = MarketDataService(
-            symbol, spec.id, adapter.stream([symbol]), writer, publisher, backfiller, cfg
+
+    for venue_id, venue_symbols in venue_targets:
+        v_spec = get_spec(venue_id)
+        v_adapter = v_spec.market_data()
+        adapters.append(v_adapter)
+        v_backfiller = Backfiller(v_adapter, sessions, v_spec.id)
+        v_writer = BatchWriter(sessions, v_spec.id)
+        writers.append(v_writer)
+
+        v_env = (
+            ExchangeEnvironment.SANDBOX
+            if venue_id == "mt5" and not settings.is_production
+            else ExchangeEnvironment.PRODUCTION
         )
-        sup = BotSupervisor(
-            exchange=spec.id,
-            symbol=symbol,
-            sessions=sessions,
-            book=svc.book,
-            health=svc.health,
-            rules=rules_by_symbol[symbol],
-            lease_manager=lease_mgr,
-        )
-        svc.listener = sup
-        services.append(svc)
-        supervisors.append(sup)
+        v_catalog = v_spec.product_catalog(v_env)
+        v_rules: dict[str, ProductRules] = {}
+        try:
+            for symbol in venue_symbols:
+                try:
+                    fetched_rules = await v_catalog.fetch_product_rules(symbol)
+                    inst_registry.update_from_product_rules(v_spec.id, fetched_rules)
+                    v_rules[symbol] = fetched_rules
+                except Exception as exc:
+                    log.warning(
+                        "engine_product_rules_fallback",
+                        exchange=v_spec.id,
+                        symbol=symbol,
+                        error=repr(exc),
+                    )
+                    v_rules[symbol] = default_product_rules(symbol, exchange=v_spec.id)
+        finally:
+            await v_catalog.close()
+
+        for symbol in venue_symbols:
+            backfill_pairs.append((v_backfiller, symbol))
+            svc = MarketDataService(
+                symbol,
+                v_spec.id,
+                v_adapter.stream([symbol]),
+                v_writer,
+                publisher,
+                v_backfiller,
+                cfg,
+            )
+            sup = BotSupervisor(
+                exchange=v_spec.id,
+                symbol=symbol,
+                sessions=sessions,
+                book=svc.book,
+                health=svc.health,
+                rules=v_rules[symbol],
+                lease_manager=lease_mgr,
+            )
+            svc.listener = sup
+            services.append(svc)
+            supervisors.append(sup)
+
+    async def _startup_backfill() -> None:
+        if not settings.md_startup_backfill_hours:
+            return
+        for bf, symbol in backfill_pairs:
+            if stop.is_set():
+                break
+            try:
+                n = await bf.detect_and_repair(
+                    symbol, timedelta(hours=settings.md_startup_backfill_hours)
+                )
+                log.info(
+                    "md_startup_backfill_done",
+                    exchange=bf.exchange,
+                    symbol=symbol,
+                    ranges=n,
+                )
+            except Exception as exc:  # do not block live ingestion on backfill problems
+                log.error(
+                    "md_startup_backfill_failed",
+                    exchange=bf.exchange,
+                    symbol=symbol,
+                    error=repr(exc),
+                )
 
     backfill_task = asyncio.create_task(_startup_backfill(), name="md-startup-backfill")
     tasks = [
-        asyncio.create_task(writer.run(stop), name="md-writer"),
+        *[asyncio.create_task(w.run(stop), name=f"md-writer-{w.exchange}") for w in writers],
         asyncio.create_task(_engine_heartbeat(stop), name="engine-heartbeat"),
-        *[asyncio.create_task(s.run(stop), name=f"md-{s.product}") for s in services],
+        *[asyncio.create_task(s.run(stop), name=f"md-{s.exchange}-{s.product}") for s in services],
         *[
-            asyncio.create_task(sup.run(stop), name=f"paper-sup-{sup.symbol}")
+            asyncio.create_task(sup.run(stop), name=f"paper-sup-{sup.exchange}-{sup.symbol}")
             for sup in supervisors
         ],
     ]
@@ -131,7 +173,8 @@ async def run_engine(settings: Settings, stop: asyncio.Event) -> None:
         stop.set()
         backfill_task.cancel()
         await asyncio.gather(*tasks, backfill_task, return_exceptions=True)
-        await adapter.close()
+        for v_adapter in adapters:
+            await v_adapter.close()
 
 
 async def main() -> int:

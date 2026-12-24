@@ -62,16 +62,24 @@ def test_gold_instrument_and_mt5_exchange_registered() -> None:
     assert "mt5" in supported_exchange_ids()
     spec = get_spec("mt5")
     assert spec.default_symbol == "XAU/USD"
+    assert spec.capabilities.supports_post_only is False
+    assert spec.capabilities.supports_margin is True
 
     reg = get_instrument_registry()
     gold = reg.get_by_symbol("XAU/USD", exchange="mt5")
     assert gold is not None
     assert gold.instrument_id == "mt5:XAU/USD"
     assert gold.exchange_symbol == "XAUUSD"
+    assert gold.contract_multiplier == Decimal("100")
+    assert gold.tick_size == Decimal("0.001")
+    assert gold.price_precision == 3
     assert gold.asset_class is AssetClass.COMMODITY
     assert gold.instrument_type is InstrumentType.COMMODITY_SPOT
     assert gold.live_trading_approved is False
     assert "gold_intraday" in STRATEGIES
+
+    for alias in ("XAUUSD", "XAUUSDm", "XAUUSD.m", "XAUUSD.raw", "XAUUSD_i", "XAUUSD+", "GOLD"):
+        assert from_mt5_symbol(alias) == "XAU/USD"
 
 
 def test_gold_indicators_sessions_and_market_structure() -> None:
@@ -428,3 +436,195 @@ async def test_mt5_adapters_account_execution_no_retry_and_market_data() -> None
     await prod_exec.close()
     await sbx_exec.close()
     await md.close()
+
+
+@pytest.mark.asyncio
+async def test_mt5_100oz_lot_contract_multiplier_paper_wallet_pnl_and_margin_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+
+    from scalper.accounting.pnl import Fill, long_round_trip, unrealized_long
+    from scalper.exchanges.mt5.client import resolve_managed_mt5_credentials
+    from scalper.marketdata.health import FeedHealth
+    from scalper.marketdata.models import BookLevel, BookSide
+    from scalper.marketdata.orderbook import OrderBook
+    from scalper.paper.exchange import PaperExchange, PaperSlippageConfig
+    from scalper.paper.runner import PaperBotRunner
+    from scalper.paper.session import PaperWallet
+
+    # 1. Managed env credentials fallback (SCALPER_MT5_BRIDGE_URL + SCALPER_MT5_BRIDGE_TOKEN)
+    monkeypatch.delenv("SCALPER_MT5_API_KEY", raising=False)
+    monkeypatch.delenv("SCALPER_MT5_API_SECRET", raising=False)
+    monkeypatch.setenv("SCALPER_MT5_BRIDGE_URL", "https://mt5-bridge:8443")
+    monkeypatch.setenv("SCALPER_MT5_BRIDGE_TOKEN", "ManagedMt5BridgeBearerToken_123456")
+    managed = resolve_managed_mt5_credentials()
+    assert managed is not None
+    assert managed.account_login == ""
+    assert managed.bridge_url == "https://mt5-bridge:8443"
+    assert "X-MT5-Account" not in managed.auth_headers()
+
+    # 2. Exness-style $500 demo account (1:2000 leverage, 3-digit XAUUSD @ 3619.437, 100 oz/lot)
+    def exness_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/account":
+            return httpx.Response(
+                200,
+                json={
+                    "login": "492088805",
+                    "connected": True,
+                    "trade_allowed": True,
+                    "trade_expert": True,
+                    "investor_mode": False,
+                    "currency": "USD",
+                    "balance": "500.00",
+                    "free_margin": "500.00",
+                    "leverage": 2000,
+                    "commission_bps": "0.5",
+                },
+            )
+        if req.url.path == "/v1/symbols/XAUUSD":
+            return httpx.Response(
+                200,
+                json={
+                    "symbol": "XAUUSD",
+                    "tradable": True,
+                    "volume_step": "0.01",
+                    "volume_min": "0.01",
+                    "volume_max": "200",
+                    "tick_size": "0.001",
+                    "digits": 3,
+                    "contract_size": "100",
+                },
+            )
+        return httpx.Response(404)
+
+    tr = httpx.MockTransport(exness_handler)
+    creds = load_mt5_credentials(
+        "https://mt5-bridge:8443|492088805", "ManagedMt5BridgeBearerToken_123456"
+    )
+    cat = Mt5ProductCatalog(ExchangeEnvironment.SANDBOX, creds, transport=tr)
+    rules = await cat.fetch_product_rules("XAU/USD")
+    await cat.close()
+    assert rules.contract_multiplier == Decimal("100")
+    assert rules.price_increment == Decimal("0.001")
+
+    # 0.01 lot = 1 oz = $3,619.44 notional -> $1.81 required margin at 1:2000 <= $500 free margin
+    ex_exec = Mt5ExecutionAdapter(
+        ExchangeEnvironment.SANDBOX, creds, rules, live_trading_enabled=False, transport=tr
+    )
+    prev_ok = await ex_exec.preview_order(
+        ExchangeOrderRequest(
+            client_order_id="exness_001",
+            symbol="XAU/USD",
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=Decimal("0.01"),
+            price=Decimal("3619.437"),
+            time_in_force=TimeInForce.GTC,
+            post_only=False,
+        )
+    )
+    assert prev_ok.quote_size == Decimal("3619.437")
+    await ex_exec.close()
+
+    # 3. PaperBotRunner on exchange="mt5" disables post_only and binds mt5:XAU/USD instrument
+    book = OrderBook("XAU/USD")
+    ts = datetime(2026, 12, 23, 15, 0, tzinfo=UTC)
+    book.apply_snapshot(
+        (
+            BookLevel(BookSide.BID, Decimal("3619.300"), Decimal("50")),
+            BookLevel(BookSide.ASK, Decimal("3619.400"), Decimal("50")),
+        ),
+        ts,
+    )
+    runner = PaperBotRunner(
+        bot_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        symbol="XAU/USD",
+        rules=rules,
+        book=book,
+        health=FeedHealth("XAU/USD"),
+        exchange="mt5",
+    )
+    assert runner.venue_id == "mt5"
+    assert runner.supports_post_only is False
+    assert runner.instrument is not None
+    assert runner.instrument.instrument_id == "mt5:XAU/USD"
+
+    # 4. PaperWallet & PaperExchange 100x multiplier round-trip (0.01 lot = 1 oz: +$6/oz -> +$6)
+    wallet = PaperWallet(
+        quote_asset="USD",
+        base_asset="XAU",
+        available={"USD": Decimal("10000"), "XAU": Decimal("0")},
+    )
+    pex = PaperExchange(
+        rules=rules,
+        fees=FeeModel(Decimal("0"), Decimal("0")),
+        wallet=wallet,
+        book_provider=lambda: book,
+        slippage=PaperSlippageConfig(extra_slippage_bps=Decimal("0")),
+    )
+    buy_upd = await pex.submit_order(
+        ExchangeOrderRequest(
+            client_order_id="p_gold_buy",
+            symbol="XAU/USD",
+            side=Side.BUY,
+            order_type=OrderType.MARKET,
+            quantity=Decimal("0.01"),
+        )
+    )
+    assert buy_upd.state is OrderState.FILLED
+    assert buy_upd.fills[0].quote_quantity == Decimal("3619.400")
+    # Mark-to-market equity right at entry price is $10,000.00 (no fake 36% drawdown!)
+    assert wallet.equity(Decimal("3619.400"), contract_multiplier=Decimal("100")) == Decimal(
+        "10000"
+    )
+
+    # Price rallies +$6.00/oz -> unrealized and realized P&L on 0.01 lot (1 oz) == +$6.00
+    assert unrealized_long(
+        Decimal("0.01"),
+        Decimal("3619.400"),
+        Decimal("3625.400"),
+        Decimal("0"),
+        contract_multiplier=Decimal("100"),
+    ) == Decimal("6.00000")
+
+    book.apply_snapshot(
+        (
+            BookLevel(BookSide.BID, Decimal("3625.400"), Decimal("50")),
+            BookLevel(BookSide.ASK, Decimal("3625.500"), Decimal("50")),
+        ),
+        ts + timedelta(minutes=5),
+    )
+    sell_upd = await pex.submit_order(
+        ExchangeOrderRequest(
+            client_order_id="p_gold_sell",
+            symbol="XAU/USD",
+            side=Side.SELL,
+            order_type=OrderType.MARKET,
+            quantity=Decimal("0.01"),
+        )
+    )
+    assert sell_upd.state is OrderState.FILLED
+    pnl = long_round_trip(
+        [
+            Fill(
+                price=buy_upd.fills[0].price,
+                quantity=buy_upd.fills[0].quantity,
+                fee_quote=Decimal("0"),
+                quote_qty=buy_upd.fills[0].quote_quantity,
+            )
+        ],
+        [
+            Fill(
+                price=sell_upd.fills[0].price,
+                quantity=sell_upd.fills[0].quantity,
+                fee_quote=Decimal("0"),
+                quote_qty=sell_upd.fills[0].quote_quantity,
+            )
+        ],
+    )
+    assert pnl.avg_entry == Decimal("3619.400")
+    assert pnl.avg_exit == Decimal("3625.400")
+    assert pnl.gross == Decimal("6.000")
+    assert wallet.avail("USD") == Decimal("10006")
