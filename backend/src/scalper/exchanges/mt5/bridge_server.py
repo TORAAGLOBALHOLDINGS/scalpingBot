@@ -702,9 +702,9 @@ def create_mt5_bridge_app(
                     ask = str(t.get("ask") or "0")
                     pair = (bid, ask)
                     changed = pair != last_quotes.get(sym)
-                    if changed or ticks_sent_in_window == 0:
+                    if changed:
                         last_quotes[sym] = pair
-                        tick_ts = str(t.get("ts") or now_iso) if changed else now_iso
+                        tick_ts = str(t.get("ts") or now_iso)
                         await ws.send_json(
                             {
                                 "type": "tick",

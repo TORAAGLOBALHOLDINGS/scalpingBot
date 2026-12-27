@@ -38,6 +38,7 @@ from scalper.exchanges.mt5.client import (
     build_mt5_ssl_context,
     resolve_managed_mt5_credentials,
 )
+from scalper.indicators.market_structure import GOLD_HOURS
 from scalper.marketdata.models import (
     INTERVALS,
     BookEvent,
@@ -120,7 +121,8 @@ def parse_mt5_ws_frame(payload: Any, allowed_symbols: frozenset[str]) -> list[Fe
             hb_ts = parse_alpaca_ts(raw_hb_ts) if raw_hb_ts else datetime.now(UTC)
             hb_seq = int(msg.get("seq") or 0)
             out.append(HeartbeatEvent(counter=hb_seq, ts=hb_ts))
-            out.append(ClockTick(hb_ts))
+            if GOLD_HOURS.is_open(hb_ts, apply_buffers=False):
+                out.append(ClockTick(hb_ts))
             continue
         if kind != "tick":
             continue
@@ -141,7 +143,11 @@ def parse_mt5_ws_frame(payload: Any, allowed_symbols: frozenset[str]) -> list[Fe
         mid = (bid + ask) / Decimal(2)
         trade_px = last if last > 0 else mid
 
-        out.append(ClockTick(ts))
+        is_mkt_open = (
+            GOLD_HOURS.is_open(ts, apply_buffers=False) if canonical == "XAU/USD" else True
+        )
+        if is_mkt_open:
+            out.append(ClockTick(ts))
         out.append(
             BookEvent(
                 symbol=canonical,
@@ -165,7 +171,7 @@ def parse_mt5_ws_frame(payload: Any, allowed_symbols: frozenset[str]) -> list[Fe
                 ts=ts,
             )
         )
-        if vol > 0:
+        if vol > 0 and is_mkt_open:
             out.append(
                 TradeEvent(
                     symbol=canonical,
