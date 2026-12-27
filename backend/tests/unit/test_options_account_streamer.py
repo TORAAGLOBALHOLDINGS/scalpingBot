@@ -225,3 +225,51 @@ async def test_persistent_account_streamer_connects_heartbeats_and_wakes_reconci
     assert (True, ("5WP82027",)) in statuses
     assert statuses[-1] == (False, ())
     assert sock.closed is True
+
+
+async def test_account_streamer_and_dxlink_apply_exponential_backoff_on_token_failures() -> None:
+    """Consecutive session/token fetch failures must back off exponentially rather than
+    spinning at a fixed 5s interval."""
+    from scalper.options.brokers.tastytrade.dxlink import PersistentDxlinkStreamer
+    from scalper.options.marketdata.quotes import OptionsQuoteCache
+
+    acct_delays: list[float] = []
+    acct_stop = asyncio.Event()
+
+    async def _failing_session() -> AccountStreamSession:
+        raise RuntimeError("HTTP 503 (Sandbox disabled)")
+
+    acct_streamer = PersistentAccountStreamer(_failing_session)
+    acct_streamer._backoff_max_s = 60.0
+
+    async def _record_acct_wait(_ev: asyncio.Event, timeout_s: float) -> bool:
+        acct_delays.append(timeout_s)
+        if len(acct_delays) >= 4:
+            acct_stop.set()
+            return True
+        return False
+
+    acct_streamer._wait_stop_or_timeout = _record_acct_wait  # type: ignore[method-assign]
+    await acct_streamer.run(acct_stop)
+    assert acct_delays == [5.0, 10.0, 20.0, 40.0]
+
+    dx_delays: list[float] = []
+    dx_stop = asyncio.Event()
+
+    async def _failing_qtok() -> None:
+        raise RuntimeError("HTTP 503 (Sandbox disabled)")
+
+    dx_streamer = PersistentDxlinkStreamer(OptionsQuoteCache(), _failing_qtok)
+    dx_streamer._backoff_max_s = 60.0
+    dx_streamer.set_subscriptions(underlying_symbols=["SPY"])
+
+    async def _record_dx_wait(_ev: asyncio.Event, timeout_s: float) -> bool:
+        dx_delays.append(timeout_s)
+        if len(dx_delays) >= 4:
+            dx_stop.set()
+            return True
+        return False
+
+    dx_streamer._wait_stop_or_timeout = _record_dx_wait  # type: ignore[method-assign]
+    await dx_streamer.run(dx_stop)
+    assert dx_delays == [5.0, 10.0, 20.0, 40.0]

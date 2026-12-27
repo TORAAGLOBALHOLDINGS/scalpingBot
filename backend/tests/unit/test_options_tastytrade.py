@@ -294,3 +294,33 @@ async def test_rejects_invalid_underlying_without_network() -> None:
         assert mock.requests == []
     finally:
         await adapter.close()
+
+
+async def test_token_503_sandbox_disabled_surfaces_actionable_app_error() -> None:
+    """When ``api.cert.tastyworks.com/oauth/token`` returns ``HTTP 503 Sandbox disabled``,
+    ``TastytradeTokenManager`` and ``map_broker_error`` must surface the upstream reason
+    without leaking credentials."""
+    import httpx
+
+    from scalper.options.brokers.base import BrokerCredentials, BrokerUnavailable
+    from scalper.options.domain.enums import OptionsEnvironment
+    from scalper.options.services.brokerage import map_broker_error
+
+    def _handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Sandbox disabled")
+
+    adapter = TastytradeAdapter(
+        OptionsEnvironment.SANDBOX,
+        BrokerCredentials("cid-test", "csec-test", "rtok-test"),
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        with pytest.raises(BrokerUnavailable) as exc_info:
+            await adapter.get_quote_stream_token()
+        assert "HTTP 503 (Sandbox disabled)" in str(exc_info.value)
+        mapped = map_broker_error(exc_info.value)
+        assert mapped.status_code == 503
+        assert "Sandbox disabled" in mapped.message
+        assert "rtok-test" not in mapped.message
+    finally:
+        await adapter.close()

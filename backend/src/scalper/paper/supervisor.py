@@ -258,6 +258,18 @@ class BotSupervisor:
                             now - lookback,
                             now,
                         )
+                        if len(warmup) < 300:
+                            # Across weekend / holiday closures (e.g. 24/5 Spot Gold or U.S.
+                            # Equities), the trailing 24h wall-clock window may hold 0 bars;
+                            # fall back to the most recent 1,440 stored closed bars prior to `now`.
+                            warmup = await store.latest_candles(
+                                bot_db,
+                                self.exchange,
+                                self.symbol,
+                                interval,
+                                1440,
+                                before=now,
+                            )
                         recovered_bot = await self._start_bot(
                             bot_db,
                             bot=fresh_bot,

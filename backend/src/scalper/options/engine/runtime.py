@@ -35,6 +35,7 @@ from scalper.options.brokers.tastytrade.adapter import TastytradeAdapter
 from scalper.options.brokers.tastytrade.dxlink import PersistentDxlinkStreamer
 from scalper.options.domain.enums import (
     OptionsAccountStatus,
+    OptionsEnvironment,
     OptionsOrderAction,
     OptionsPositionStatus,
     OptionsTradingMode,
@@ -1128,24 +1129,39 @@ async def _fetch_primary_quote_token(
 ) -> QuoteStreamToken | None:
     keyring = KeyRing.from_settings(settings)
     async with sm() as db:
-        acct = (
-            await db.execute(
-                select(OptionsBrokerageAccount)
-                .where(
-                    OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE,
-                    OptionsBrokerageAccount.broker == "tastytrade",
+        accts = list(
+            (
+                await db.execute(
+                    select(OptionsBrokerageAccount)
+                    .where(
+                        OptionsBrokerageAccount.status == OptionsAccountStatus.ACTIVE,
+                        OptionsBrokerageAccount.broker == "tastytrade",
+                    )
+                    .order_by(
+                        (
+                            OptionsBrokerageAccount.environment == OptionsEnvironment.PRODUCTION
+                        ).desc(),
+                        OptionsBrokerageAccount.created_at.asc(),
+                    )
                 )
-                .order_by(OptionsBrokerageAccount.created_at.asc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if acct is None:
+            ).scalars()
+        )
+        if not accts:
             return None
-        brok = OptionsBrokerageService(db, keyring, build_broker_adapter)
-        async with brok._adapter(acct) as adapter:
-            tok = await adapter.get_quote_stream_token()
-        await db.commit()
-        return tok
+        last_err: Exception | None = None
+        for acct in accts:
+            brok = OptionsBrokerageService(db, keyring, build_broker_adapter)
+            try:
+                async with brok._adapter(acct) as adapter:
+                    tok = await adapter.get_quote_stream_token()
+                await db.commit()
+                return tok
+            except Exception as exc:
+                last_err = exc
+                continue
+        if last_err is not None:
+            raise last_err
+        return None
 
 
 async def _fetch_primary_account_stream_session(

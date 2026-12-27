@@ -759,15 +759,31 @@ class PersistentDxlinkStreamer:
                     break
                 continue
 
+            token_failed = False
             try:
                 qtok = await self._token_provider()
             except Exception as exc:
-                log.warning("options_dxlink_token_fetch_failed", error=str(exc)[:160])
+                token_failed = True
+                delay = min(
+                    self._backoff_max_s,
+                    max(5.0, self._backoff_base_s) * (2 ** min(attempt, 6)),
+                )
+                attempt += 1
+                log.warning(
+                    "options_dxlink_token_fetch_failed",
+                    attempt=attempt,
+                    backoff_s=round(delay, 2),
+                    error=str(exc)[:160],
+                )
                 qtok = None
+            else:
+                delay = min(self._backoff_max_s, 5.0)
 
             if qtok is None:
+                if not token_failed:
+                    attempt = 0
                 await self._flush(False)
-                if await self._wait_stop_or_timeout(stop_event, 5.0):
+                if await self._wait_stop_or_timeout(stop_event, delay):
                     break
                 continue
 

@@ -12,7 +12,7 @@ import random
 import ssl
 import time
 from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -50,6 +50,7 @@ from scalper.marketdata.models import (
     FeedDisconnected,
     FeedHealthy,
     FeedItem,
+    HeartbeatEvent,
     TickerEvent,
     TradeEvent,
 )
@@ -114,6 +115,13 @@ def parse_mt5_ws_frame(payload: Any, allowed_symbols: frozenset[str]) -> list[Fe
         if kind == "subscribed":
             out.append(FeedHealthy(at=datetime.now(UTC)))
             continue
+        if kind == "heartbeat":
+            raw_hb_ts = str(msg.get("ts") or "")
+            hb_ts = parse_alpaca_ts(raw_hb_ts) if raw_hb_ts else datetime.now(UTC)
+            hb_seq = int(msg.get("seq") or 0)
+            out.append(HeartbeatEvent(counter=hb_seq, ts=hb_ts))
+            out.append(ClockTick(hb_ts))
+            continue
         if kind != "tick":
             continue
 
@@ -121,7 +129,9 @@ def parse_mt5_ws_frame(payload: Any, allowed_symbols: frozenset[str]) -> list[Fe
         if mt5_sym not in allowed_symbols:
             continue
         canonical = from_mt5_symbol(mt5_sym)
-        ts = parse_alpaca_ts(str(msg.get("ts") or msg.get("t") or ""))
+        raw_ts = parse_alpaca_ts(str(msg.get("ts") or msg.get("t") or ""))
+        now_utc = datetime.now(UTC)
+        ts = now_utc if raw_ts > now_utc + timedelta(milliseconds=500) else raw_ts
         bid = to_decimal(str(msg.get("bid") or "0"))
         ask = to_decimal(str(msg.get("ask") or "0"))
         last = to_decimal(str(msg.get("last") or "0"))
@@ -183,7 +193,7 @@ class Mt5MarketStream:
         ws_url: str,
         credentials: Mt5Credentials | None = None,
         connect: ConnectFn = default_connect,
-        idle_timeout: float = 30.0,
+        idle_timeout: float = 65.0,
         backoff_base: float = 1.0,
         backoff_cap: float = 30.0,
     ) -> None:
