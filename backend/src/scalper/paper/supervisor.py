@@ -38,6 +38,7 @@ from scalper.execution.live_runner import LiveBotRunner
 from scalper.execution.order_manager import OrderResult
 from scalper.execution.preflight import decrypt_account_credentials
 from scalper.execution.state_machine import OPEN_STATES
+from scalper.instruments.registry import get_instrument_registry
 from scalper.marketdata import store
 from scalper.marketdata.health import FeedHealth
 from scalper.marketdata.models import Candle, TradeEvent
@@ -258,6 +259,26 @@ class BotSupervisor:
                             now - lookback,
                             now,
                         )
+                        inst = get_instrument_registry().get_by_symbol(
+                            self.symbol, exchange=self.exchange
+                        )
+                        is_24_7 = (
+                            inst.trading_hours.is_24_7
+                            if inst is not None
+                            else (self.exchange == "coinbase")
+                        )
+                        if len(warmup) < 300 and not is_24_7:
+                            # Across weekend / holiday closures (e.g. 24/5 Spot Gold or U.S.
+                            # Equities), the trailing 24h wall-clock window may hold 0 bars;
+                            # fall back to the most recent 1,440 stored closed bars prior to `now`.
+                            warmup = await store.latest_candles(
+                                bot_db,
+                                self.exchange,
+                                self.symbol,
+                                interval,
+                                1440,
+                                before=now,
+                            )
                         recovered_bot = await self._start_bot(
                             bot_db,
                             bot=fresh_bot,

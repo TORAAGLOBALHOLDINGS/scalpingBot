@@ -441,3 +441,48 @@ async def test_mt5_500usd_account_margin_risk_gate_and_live_runner_sandbox_guard
 
     await mt5_exec.close()
     await mt5_acct.close()
+
+
+def test_smc_pro_early_data_incomplete_in_ny_session_reports_data_incomplete() -> None:
+    """When ``candle_complete=False`` during an active New York session, ``smc_block_reasons``
+    must report ``data_incomplete`` rather than misleadingly claiming ``session_filtered``."""
+    from scalper.strategies.base import MarketContext, NoTradeReason
+
+    ny_ts = datetime(2026, 12, 24, 18, 25, tzinfo=UTC)  # 13:25 ET (New York session)
+    bars = _build_smc_bullish_gold_series(start=ny_ts - timedelta(hours=10), bars=120)
+    strat = SmcProGoldStrategy(
+        SmcProGoldParams(),
+        TradeSettings(
+            take_profit_pct=Decimal("0.60"),
+            stop_loss_pct=Decimal("0.30"),
+            max_spread_bps=Decimal("15"),
+            expected_slippage_bps=Decimal("1"),
+            fees=FeeModel(Decimal("0.00005"), Decimal("0.00005")),
+        ),
+    )
+    ctx = MarketContext(
+        symbol="XAU/USD",
+        ts=ny_ts,
+        bars=400,
+        close=Decimal("3638.20"),
+        candle_complete=False,
+        feed_live=True,
+        ema_fast=3638.0,
+        ema_slow=3636.0,
+        rsi=55.0,
+        atr=3.5,
+        vwap=3637.0,
+        momentum=0.001,
+        volume_ratio=1.2,
+        best_bid=Decimal("3638.12"),
+        best_ask=Decimal("3638.26"),
+        spread_bps=Decimal("0.38"),
+        imbalance=Decimal("0.10"),
+        book_age_seconds=1.2,
+        recent_candles=tuple(bars),
+    )
+    dec = strat.evaluate_entry(ctx)
+    assert dec.is_entry is False
+    assert NoTradeReason.DATA_INCOMPLETE in dec.no_trade
+    assert dec.features["smc_session"] == "New York"
+    assert dec.features["smc_block_reasons"] == ["data_incomplete"]

@@ -330,15 +330,31 @@ class PersistentAccountStreamer:
     async def run(self, stop_event: asyncio.Event) -> None:
         attempt = 0
         while not stop_event.is_set():
+            session_failed = False
             try:
                 sess = await self._session_provider()
             except Exception as exc:
-                log.warning("options_account_streamer_session_failed", error=str(exc)[:160])
+                session_failed = True
+                delay = min(
+                    self._backoff_max_s,
+                    max(5.0, self._backoff_base_s) * (2 ** min(attempt, 6)),
+                )
+                attempt += 1
+                log.warning(
+                    "options_account_streamer_session_failed",
+                    attempt=attempt,
+                    backoff_s=round(delay, 2),
+                    error=str(exc)[:160],
+                )
                 sess = None
+            else:
+                delay = min(self._backoff_max_s, 5.0)
 
             if sess is None or not sess.account_numbers:
+                if not session_failed:
+                    attempt = 0
                 await self._emit_status(False, ())
-                if await self._wait_stop_or_timeout(stop_event, 5.0):
+                if await self._wait_stop_or_timeout(stop_event, delay):
                     break
                 continue
 

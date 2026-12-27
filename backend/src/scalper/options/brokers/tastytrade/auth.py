@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from decimal import Decimal
 from typing import Any
@@ -110,7 +111,13 @@ class TastytradeTokenManager:
         if resp.status_code == 429:
             raise BrokerRateLimited("tastytrade token endpoint rate limited")
         if resp.status_code >= 500:
-            raise BrokerUnavailable(f"tastytrade token endpoint HTTP {resp.status_code}")
+            raw_txt = resp.text.strip()
+            detail = ""
+            if raw_txt and not raw_txt.startswith(("{", "[", "<")):
+                cleaned = re.sub(r"[^A-Za-z0-9 _.:/-]", "", raw_txt).strip()[:60]
+                if cleaned:
+                    detail = f" ({cleaned})"
+            raise BrokerUnavailable(f"tastytrade token endpoint HTTP {resp.status_code}{detail}")
         if resp.status_code >= 400:
             log.warning("options_tastytrade_token_rejected", status=resp.status_code)
             raise BrokerAuthError(

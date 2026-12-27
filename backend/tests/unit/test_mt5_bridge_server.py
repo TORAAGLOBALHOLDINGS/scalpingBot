@@ -664,3 +664,51 @@ async def test_upsert_balance_snapshots_compiles_atomic_pg_on_conflict() -> None
     )
     assert len(captured_sql) == 1
     assert "ON CONFLICT (exchange_account_id, fetched_at, asset) DO UPDATE SET" in captured_sql[0]
+
+
+def test_parse_mt5_ws_frame_heartbeats_keep_quiet_5m_window_complete() -> None:
+    """Periodic ``heartbeat`` frames from ``bridge_server`` must advance ``ClockTick`` across
+    quiet minutes so ``CandleBuilder`` forward-fills clean ``WS_FFILL`` 1m bars and ``aggregate``
+    emits a complete ``AGG`` 5m bar without ``idle_timeout`` reconnect tainting."""
+    from scalper.exchanges.mt5.market_data import parse_mt5_ws_frame
+    from scalper.marketdata.candles import CandleBuilder, aggregate
+    from scalper.marketdata.models import ClockTick, FeedHealthy, HeartbeatEvent
+
+    allowed = frozenset({"XAUUSD"})
+    sub_items = parse_mt5_ws_frame({"type": "subscribed", "symbols": ["XAUUSD"]}, allowed)
+    assert len(sub_items) == 1 and isinstance(sub_items[0], FeedHealthy)
+
+    hb_items = parse_mt5_ws_frame(
+        {"type": "heartbeat", "seq": 7, "ts": "2026-12-24T18:25:05Z"},
+        allowed,
+    )
+    assert len(hb_items) == 2
+    assert isinstance(hb_items[0], HeartbeatEvent) and hb_items[0].counter == 7
+    assert isinstance(hb_items[1], ClockTick)
+    assert hb_items[1].ts == datetime(2026, 12, 24, 18, 25, 5, tzinfo=UTC)
+
+    # Connect at 18:19:42Z; one tick in 18:20, then 4 quiet minutes kept alive solely by heartbeats
+    builder = CandleBuilder("XAU/USD")
+    builder.feed_healthy(datetime(2026, 12, 24, 18, 19, 42, tzinfo=UTC))
+    tick_items = parse_mt5_ws_frame(
+        {
+            "type": "tick",
+            "symbol": "XAUUSD",
+            "bid": "3638.10",
+            "ask": "3638.24",
+            "last": "3638.17",
+            "volume": "2",
+            "ts": "2026-12-24T18:20:18Z",
+        },
+        allowed,
+    )
+    for ev in tick_items:
+        if hasattr(ev, "trade_id"):
+            builder.add_trade(ev)  # type: ignore[arg-type]
+    bars_1m = builder.advance(hb_items[1].ts)
+    bars_1820_1825 = [
+        b for b in bars_1m if b.open_time >= datetime(2026, 12, 24, 18, 20, tzinfo=UTC)
+    ]
+    assert len(bars_1820_1825) == 5
+    bar_5m = aggregate(bars_1820_1825, "5m")
+    assert bar_5m.complete is True

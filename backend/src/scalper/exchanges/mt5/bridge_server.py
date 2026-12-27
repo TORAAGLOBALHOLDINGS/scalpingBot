@@ -688,7 +688,11 @@ def create_mt5_bridge_app(
 
             last_quotes: dict[str, tuple[str, str]] = {}
             ticks_sent_in_window = 0
+            heartbeat_seq = 0
+            window_steps = max(1, int(10.0 / max(0.05, stream_poll_interval_s)))
             while True:
+                sent_any = False
+                now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
                 for sym in symbols:
                     try:
                         t = await ipc.get_symbol_tick(sym)
@@ -697,8 +701,10 @@ def create_mt5_bridge_app(
                     bid = str(t.get("bid") or "0")
                     ask = str(t.get("ask") or "0")
                     pair = (bid, ask)
-                    if pair != last_quotes.get(sym) or ticks_sent_in_window == 0:
+                    changed = pair != last_quotes.get(sym)
+                    if changed or ticks_sent_in_window == 0:
                         last_quotes[sym] = pair
+                        tick_ts = str(t.get("ts") or now_iso) if changed else now_iso
                         await ws.send_json(
                             {
                                 "type": "tick",
@@ -707,15 +713,20 @@ def create_mt5_bridge_app(
                                 "ask": ask,
                                 "last": str(t.get("last") or bid),
                                 "volume": str(t.get("volume") or "1"),
-                                "ts": str(
-                                    t.get("ts")
-                                    or datetime.now(UTC).isoformat().replace("+00:00", "Z")
-                                ),
+                                "ts": tick_ts,
                             }
                         )
-                ticks_sent_in_window = (ticks_sent_in_window + 1) % max(
-                    1, int(10.0 / max(0.05, stream_poll_interval_s))
-                )
+                        sent_any = True
+                if ticks_sent_in_window == 0 and not sent_any:
+                    heartbeat_seq += 1
+                    await ws.send_json(
+                        {
+                            "type": "heartbeat",
+                            "seq": heartbeat_seq,
+                            "ts": now_iso,
+                        }
+                    )
+                ticks_sent_in_window = (ticks_sent_in_window + 1) % window_steps
                 await asyncio.sleep(stream_poll_interval_s)
         except (TimeoutError, ValueError, BridgeBackendError, WebSocketDisconnect):
             try:

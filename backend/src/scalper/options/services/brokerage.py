@@ -79,6 +79,14 @@ def map_broker_error(exc: BrokerError) -> AppError:
             "Generate a new refresh token and reconnect.",
         )
     if isinstance(exc, BrokerUnavailable):
+        if "Sandbox disabled" in str(exc):
+            return AppError(
+                503,
+                "broker_unavailable",
+                "The tastytrade sandbox API is temporarily disabled upstream (HTTP 503: "
+                "Sandbox disabled). Try again after tastytrade cert maintenance or connect "
+                "a read-only production market-data account.",
+            )
         return AppError(503, "broker_unavailable", "The brokerage is unreachable. Try again later.")
     if isinstance(exc, BrokerRejected):
         return AppError(502, "broker_rejected", f"The brokerage refused the request: {exc}"[:300])

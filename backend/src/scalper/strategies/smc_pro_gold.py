@@ -1140,13 +1140,20 @@ class SmcProGoldStrategy:
         if not sess_ok and R.MARKET_CLOSED not in reasons:
             reasons.append(R.MARKET_CLOSED)
         if reasons:
+            early_blocks: list[str] = []
+            if not sess_ok or R.MARKET_CLOSED in reasons:
+                early_blocks.append("session_filtered")
+            if R.DATA_NOT_LIVE in reasons:
+                early_blocks.append("data_not_live")
+            if R.DATA_INCOMPLETE in reasons:
+                early_blocks.append("data_incomplete")
             features.update(
                 {
                     "smc_session": sess_label,
                     "smc_silver_bullet": is_sb,
                     "smc_grade": "Avoid",
                     "smc_long_conf": 0,
-                    "smc_block_reasons": ["session_filtered"],
+                    "smc_block_reasons": early_blocks or [r.value.lower() for r in reasons],
                 }
             )
             return EntryDecision(None, tuple(reasons), features)
