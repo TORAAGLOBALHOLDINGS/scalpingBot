@@ -712,3 +712,11 @@ def test_parse_mt5_ws_frame_heartbeats_keep_quiet_5m_window_complete() -> None:
     assert len(bars_1820_1825) == 5
     bar_5m = aggregate(bars_1820_1825, "5m")
     assert bar_5m.complete is True
+
+    # Weekend heartbeat (Saturday 19:00 UTC = 14:00 ET) must keep connection alive via
+    # HeartbeatEvent WITHOUT advancing ClockTick / synthesizing phantom weekend candles.
+    wknd_hb = parse_mt5_ws_frame(
+        {"type": "heartbeat", "seq": 8, "ts": "2026-12-26T19:00:00Z"},
+        allowed,
+    )
+    assert len(wknd_hb) == 1 and isinstance(wknd_hb[0], HeartbeatEvent)

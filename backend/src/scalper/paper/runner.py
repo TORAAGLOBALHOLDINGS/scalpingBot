@@ -274,6 +274,9 @@ class PaperBotRunner(BaseBotRunner):
         assert (
             self._extractor is not None and self._strategy is not None and self._limits is not None
         )
+        last_bar = self._extractor.engine.last
+        if last_bar is not None and candle.open_time <= last_bar.open_time:
+            return None
         ts = now or (candle.open_time + timedelta(minutes=5 if candle.interval == "5m" else 1))
         top = self.book.top()
         snap = self.health.snapshot(ts)
