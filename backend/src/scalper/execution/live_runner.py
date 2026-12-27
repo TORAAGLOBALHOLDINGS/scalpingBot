@@ -470,6 +470,8 @@ class LiveBotRunner(BaseBotRunner):
         assert (
             self._strategy is not None and self._limits is not None and self._config_id is not None
         )
+        if self.instrument is not None and not self.instrument.trading_hours.is_open(now):
+            return None
         active_pos = await get_active_position(db, self.bot_id, self.symbol)
         if active_pos is None or active_pos.status is not PositionStatus.OPEN:
             return None
@@ -477,6 +479,8 @@ class LiveBotRunner(BaseBotRunner):
             return None
         top = self.book.top()
         if top is None:
+            return None
+        if await self._has_open_orders(db, side=Side.SELL):
             return None
 
         ratcheted = self._maybe_ratchet_position_stop(active_pos, top.best_bid)
@@ -490,8 +494,9 @@ class LiveBotRunner(BaseBotRunner):
             take_profit_price=active_pos.take_profit_price or Decimal("999999999"),
         )
         exit_sig = self._strategy.evaluate_exit(ctx, view, top.best_bid, now)
-        acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
-        if exit_sig is None:
+        acc_state: AccountState | None = None
+        if exit_sig is None and self._latest_balances is not None:
+            acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
             exit_sig = await self._check_intratrade_circuit_breaker(
                 db, bot=bot, acc_state=acc_state, bid=top.best_bid
             )
@@ -513,15 +518,22 @@ class LiveBotRunner(BaseBotRunner):
                 or active_pos.quantity <= 0
             ):
                 return None
-            acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
+            acc_state = None
 
         # Refresh real exchange balances before exit to confirm base asset availability.
         if self._latest_balances is None or canceled_buys:
             rep = await self.reconciler.reconcile(db, strategy_code=self.strategy_code, now=now)
             if rep.balances is not None:
                 self._latest_balances = rep.balances
-            if rep.balance_drift_halted:
+            if (
+                rep.balance_drift_halted
+                or not rep.exchange_reachable
+                or self._latest_balances is None
+            ):
                 return None
+            acc_state = None
+
+        if acc_state is None:
             acc_state = await self._build_account_state(db, mark_price=top.mid, now=now)
 
         sig_row = StrategySignal(

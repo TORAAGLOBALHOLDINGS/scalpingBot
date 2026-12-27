@@ -511,3 +511,133 @@ async def test_gold_velocity_scalper_backtest_and_connected_mt5_sandbox_order(
         await exec_adapter.close()
         await acct_adapter.close()
         store.close()
+
+
+async def test_live_runner_skips_closed_weekend_exit_and_uninitialized_balance_drawdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test ensuring ``LiveBotRunner._maybe_exit``:
+    1. Does NOT submit weekend exit orders when ``GOLD_HOURS.is_open(now)`` is ``False``.
+    2. Does NOT trigger a false ``100.00%`` intratrade drawdown halt when ``_latest_balances``
+       is ``None`` (before the first successful exchange balance reconciliation).
+    """
+    from unittest.mock import AsyncMock
+
+    import scalper.execution.live_runner as live_runner_mod
+    from scalper.db.models import Bot, Position
+    from scalper.domain.enums import BotStatus, PositionStatus
+
+    inst = get_instrument_registry().get_by_symbol("XAU/USD", exchange="mt5")
+    assert inst is not None
+    rules = inst.to_product_rules()
+    fees = FeeModel(Decimal("0"), Decimal("0"))
+    ob = OrderBook("XAU/USD")
+    open_ts = datetime(2026, 12, 24, 15, 0, tzinfo=UTC)  # Thu 10:00 ET (Gold open)
+    sat_ts = datetime(2026, 12, 26, 18, 0, tzinfo=UTC)  # Sat 13:00 ET (Gold closed)
+    ob.apply_snapshot(
+        (
+            BookLevel(BookSide.BID, Decimal("3638.100"), Decimal("100")),
+            BookLevel(BookSide.ASK, Decimal("3638.250"), Decimal("100")),
+        ),
+        open_ts,
+    )
+
+    fake_ipc = FakeWineIpcBackend()
+    store = SqliteOrderIdempotencyStore(tmp_path / "wknd.db")
+    app = create_mt5_bridge_app(bridge_token=TEST_TOKEN, backend=fake_ipc, order_store=store)
+    tr = httpx.ASGITransport(app=app)
+    creds = load_mt5_credentials(f"https://mt5-bridge:8443|{fake_ipc.login}", TEST_TOKEN)
+    exec_adapter = Mt5ExecutionAdapter(
+        ExchangeEnvironment.SANDBOX, creds, rules, live_trading_enabled=False, transport=tr
+    )
+    acct_adapter = Mt5AccountAdapter(ExchangeEnvironment.SANDBOX, creds, transport=tr)
+
+    bot_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    acct_id = uuid.uuid4()
+    cfg_id = uuid.uuid4()
+    runner = LiveBotRunner(
+        bot_id=bot_id,
+        user_id=user_id,
+        exchange_account_id=acct_id,
+        symbol="XAU/USD",
+        rules=rules,
+        book=ob,
+        health=FeedHealth("XAU/USD"),
+        execution_adapter=exec_adapter,
+        account_adapter=acct_adapter,
+        fees=fees,
+        live_trading_enabled=False,
+        exchange="mt5",
+        mode=TradingMode.SANDBOX,
+        broker_sandbox_execution=True,
+    )
+    runner._strategy = GoldVelocityScalperStrategy(
+        GoldVelocityScalperParams(), _gold_trade_settings()
+    )
+    runner._limits = RiskLimits(
+        capital_per_trade_pct=Decimal("70"),
+        max_position_quote=Decimal("4500"),
+        max_open_positions=1,
+        max_daily_loss_quote=Decimal("80"),
+        max_drawdown_pct=Decimal("15"),
+        max_spread_bps=Decimal("25"),
+        max_slippage_bps=Decimal("15"),
+        min_ai_confidence=Decimal("0.60"),
+        use_ai_filter=False,
+        max_trades_per_day=20,
+        loss_streak_cooldown_n=3,
+        cooldown=timedelta(minutes=15),
+    )
+    runner._config_id = cfg_id
+    runner._peak_equity = Decimal("982.59")
+    runner._latest_balances = None  # Simulates transient 503 during initial startup reconcile
+
+    bot_row = Bot(
+        id=bot_id,
+        user_id=user_id,
+        name="Gold Velocity Scalper MT5",
+        symbol="XAU/USD",
+        exchange="mt5",
+        mode=TradingMode.SANDBOX,
+        status=BotStatus.RUNNING,
+        peak_equity_quote=Decimal("982.59"),
+    )
+    open_pos = Position(
+        id=uuid.uuid4(),
+        bot_id=bot_id,
+        mode=TradingMode.SANDBOX,
+        symbol="XAU/USD",
+        status=PositionStatus.OPEN,
+        quantity=Decimal("0.01"),
+        avg_entry_price=Decimal("3638.208"),
+        cost_basis_quote=Decimal("3638.208"),
+        stop_price=Decimal("3634.000"),
+        take_profit_price=Decimal("3646.000"),
+        opened_at=open_ts - timedelta(minutes=5),
+    )
+
+    get_pos_mock = AsyncMock(return_value=open_pos)
+    monkeypatch.setattr(live_runner_mod, "get_active_position", get_pos_mock)
+    monkeypatch.setattr(runner, "_has_open_orders", AsyncMock(return_value=False))
+    fake_db = AsyncMock()
+
+    try:
+        # 1. Weekend closure (even 48h past max_hold_bars): must short-circuit before DB/broker I/O
+        res_wknd = await runner._maybe_exit(fake_db, bot=bot_row, ctx=None, now=sat_ts)
+        assert res_wknd is None
+        assert get_pos_mock.await_count == 0
+        assert bot_row.status is BotStatus.RUNNING
+
+        # 2. Open market session (5m hold < max_hold_bars, SL/TP untouched) while _latest_balances
+        #    is still None: must NOT compute 100% drawdown from placeholder 0 equity or halt bot!
+        res_open = await runner._maybe_exit(fake_db, bot=bot_row, ctx=None, now=open_ts)
+        assert res_open is None
+        assert get_pos_mock.await_count == 1
+        assert bot_row.status is BotStatus.RUNNING
+        assert bot_row.status_reason is None
+    finally:
+        await exec_adapter.close()
+        await acct_adapter.close()
+        store.close()
