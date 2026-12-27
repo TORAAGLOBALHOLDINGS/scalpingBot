@@ -445,14 +445,13 @@ class BaseBotRunner:
             return True
         return False
 
-    async def _has_open_orders(self, db: AsyncSession) -> bool:
-        row = (
-            await db.execute(
-                select(Order.id)
-                .where(Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES)))
-                .limit(1)
-            )
-        ).first()
+    async def _has_open_orders(self, db: AsyncSession, *, side: Side | None = None) -> bool:
+        stmt = select(Order.id).where(
+            Order.bot_id == self.bot_id, Order.state.in_(list(OPEN_STATES))
+        )
+        if side is not None:
+            stmt = stmt.where(Order.side == side)
+        row = (await db.execute(stmt.limit(1))).first()
         return row is not None
 
     def _build_market_state_with_depth(self, *, now: datetime, depth: int = 50) -> MarketState:

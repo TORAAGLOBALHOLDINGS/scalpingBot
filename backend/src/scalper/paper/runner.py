@@ -526,6 +526,8 @@ class PaperBotRunner(BaseBotRunner):
         assert (
             self._strategy is not None and self._limits is not None and self._config_id is not None
         )
+        if self.instrument is not None and not self.instrument.trading_hours.is_open(now):
+            return None
         active_pos = await get_active_position(db, self.bot_id, self.symbol)
         if active_pos is None or active_pos.status is not PositionStatus.OPEN:
             return None
