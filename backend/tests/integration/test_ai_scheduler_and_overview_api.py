@@ -98,7 +98,19 @@ def _make_counting_provider_factory(counter: dict[str, int], spot: Decimal):
 
 async def test_ai_command_overview_and_candle_deduplicated_scheduled_sweep(
     api: ApiHarness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
+    import scalper.agents.context_builder as agent_cb
+    import scalper.agents.risk_validator as agent_rv
+
+    # Keep HTTP wall-clock Gold integration tests deterministic on Saturdays/Sundays
+    open_hours = SimpleNamespace(is_open=lambda *_a, **_kw: True)
+    for mod in (agent_rv, agent_cb):
+        monkeypatch.setattr(mod, "classify_gold_session", lambda _ts: "london_ny_overlap")
+        monkeypatch.setattr(mod, "GOLD_HOURS", open_hours)
+
     await api.signup_verified("scheduler-architect@example.com")
     now = datetime.now(UTC).replace(second=0, microsecond=0)
     await _seed_gold_bars(api, now=now, count=65)

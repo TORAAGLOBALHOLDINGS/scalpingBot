@@ -97,7 +97,19 @@ def _make_journal_provider_factory(state: dict[str, object]):
 
 async def test_automatic_trade_journal_ai_review_performance_comparison_and_isolation(
     api: ApiHarness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
+    import scalper.agents.context_builder as agent_cb
+    import scalper.agents.risk_validator as agent_rv
+
+    # Keep HTTP wall-clock Gold integration tests deterministic on Saturdays/Sundays
+    open_hours = SimpleNamespace(is_open=lambda *_a, **_kw: True)
+    for mod in (agent_rv, agent_cb):
+        monkeypatch.setattr(mod, "classify_gold_session", lambda _ts: "london_ny_overlap")
+        monkeypatch.setattr(mod, "GOLD_HOURS", open_hours)
+
     await api.signup_verified("journal-owner@example.com")
     now = datetime.now(UTC).replace(second=0, microsecond=0)
     await _seed_gold_candles(api, now=now, count=85)

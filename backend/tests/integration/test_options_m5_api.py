@@ -56,7 +56,13 @@ def _occ_20_dte(base_ts: datetime, root: str = "F", strike_int: int = 11) -> str
 
 async def test_m5_paper_preview_confirm_idempotency_close_and_kill_switch_exit(
     api: ApiHarness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import scalper.options.risk.engine as opt_risk_eng
+
+    # Keep wall-clock HTTP paper order lifecycle test deterministic on weekends & exchange holidays
+    monkeypatch.setattr(opt_risk_eng, "_in_entry_window", lambda _now, _lim: (True, "ok"))
+
     await api.signup_verified()
     qcache = get_options_quote_cache()
 
