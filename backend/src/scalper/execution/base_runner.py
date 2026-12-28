@@ -584,7 +584,12 @@ class BaseBotRunner:
                             self._loaded_studio_sha = reg.artifact_sha256
                             return
             self._loaded_studio_sha = None
-            active = await load_active_model(db, get_settings().ml_default_model_name)
+            default_model_name = get_settings().ml_default_model_name
+            norm_sym = self.symbol.strip().upper().replace("-", "/")
+            if default_model_name.lower().startswith("btc_") and not norm_sym.startswith("BTC/"):
+                self._predictor = None
+                return
+            active = await load_active_model(db, default_model_name)
             self._predictor = active[1] if active is not None else None
         except Exception as exc:
             log.warning("runner_load_active_model_failed", mode=self.mode.value, error=repr(exc))

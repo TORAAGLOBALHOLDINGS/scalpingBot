@@ -96,6 +96,16 @@ FEATURE_CATALOG: list[dict[str, str]] = [
         "category": "volatility",
         "description": "20-bar OHLC Garman-Klass volatility %",
     },
+    {
+        "name": "atr_zscore_30",
+        "category": "volatility",
+        "description": "30-bar rolling Z-score of ATR % (regime-invariant)",
+    },
+    {
+        "name": "range_to_atr_ratio",
+        "category": "volatility",
+        "description": "Current High-Low bar range / 14-bar ATR (regime-invariant)",
+    },
     # Volume
     {"name": "vol_ratio_20", "category": "volume", "description": "Volume / 20-bar mean volume"},
     {
@@ -175,7 +185,7 @@ _BASE_IDX_MAP: dict[str, int] = {name: idx for idx, name in enumerate(BASE_19_FE
 
 
 class OnlineStudioFeatureExtractor:
-    """Single-pass O(1) incremental causal extractor for all 31 builtin Studio catalog features.
+    """Single-pass O(1) incremental causal extractor for all 33 builtin Studio catalog features.
 
     Used identically by offline Studio training/HPO, PSI drift monitoring, and online
     ``BaseBotRunner`` execution (Paper, Sandbox, and Live), guaranteeing zero train-serve skew.
@@ -191,6 +201,7 @@ class OnlineStudioFeatureExtractor:
         self._rets: deque[float] = deque(maxlen=32)
         self._hl_sq: deque[float] = deque(maxlen=20)
         self._gk_var: deque[float] = deque(maxlen=20)
+        self._atr_hist: deque[float] = deque(maxlen=30)
         self._obv_hist: deque[float] = deque(maxlen=12)
         self._vols_hist: deque[float] = deque(maxlen=12)
         self._ema12: float | None = None
@@ -261,6 +272,18 @@ class OnlineStudioFeatureExtractor:
         fmap: dict[str, float] = {
             b_name: float(base_vec[b_pos]) for b_name, b_pos in _BASE_IDX_MAP.items()
         }
+
+        cur_atr_pct = fmap["atr_pct"]
+        self._atr_hist.append(cur_atr_pct)
+        if len(self._atr_hist) >= 5:
+            a_list = list(self._atr_hist)
+            m_atr = sum(a_list) / len(a_list)
+            sd_atr = math.sqrt(sum((x - m_atr) ** 2 for x in a_list) / max(1, len(a_list) - 1))
+            fmap["atr_zscore_30"] = (cur_atr_pct - m_atr) / sd_atr if sd_atr > 1e-9 else 0.0
+        else:
+            fmap["atr_zscore_30"] = 0.0
+        bar_range_pct = ((hi - lo) / cl * 100.0) if cl > 0 and hi >= lo else 0.0
+        fmap["range_to_atr_ratio"] = (bar_range_pct / cur_atr_pct) if cur_atr_pct > 1e-9 else 1.0
 
         c_list = list(self._closes)
         w20 = c_list[-20:]

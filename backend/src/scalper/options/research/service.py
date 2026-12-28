@@ -4,6 +4,8 @@ Enforces strict separation from scalping ML Studio and zero direct order-executi
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -259,6 +261,7 @@ class OptionsResearchService:
         horizon_bars: int = 3,
         min_brier_improvement: float = 0.002,
         auto_deploy_paper: bool = True,
+        skip_if_unchanged: bool = False,
         override_bars: dict[str, Sequence[UnderlyingBar]] | None = None,
         now: datetime | None = None,
     ) -> ChampionChallengerRetrainResult:
@@ -324,6 +327,20 @@ class OptionsResearchService:
                 f"Need at least {min_samples} intraday 5m samples across {syms} (found {len(x)}).",
             )
 
+        fp_payload = {
+            "task_type": task_type,
+            "symbols": syms,
+            "features": list(used_feats),
+            "sample_count": len(x),
+            "horizon_bars": horizon_bars,
+            "cv_splits": cv_splits,
+            "purge_bars": max(purge_bars, horizon_bars),
+            "latest_bar_ts": {s: bars_map[s][-1].ts.isoformat() for s in syms if bars_map.get(s)},
+        }
+        dataset_fp = hashlib.sha256(
+            json.dumps(fp_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:32]
+
         # Inspect active PAPER incumbent champion & its live PSI/Brier drift status
         active_paper_row = (
             await self.db.execute(
@@ -339,6 +356,12 @@ class OptionsResearchService:
             )
         ).first()
         champ_model: OptionsMlModel | None = active_paper_row[1] if active_paper_row else None
+        champ_fp = (
+            str((champ_model.artifact_json or {}).get("dataset_fingerprint") or "")
+            if champ_model is not None
+            else ""
+        )
+        dataset_unchanged = bool(champ_model is not None and champ_fp and champ_fp == dataset_fp)
         champ_fallback = False
         if champ_model is not None:
             health_reps = await self.evaluate_models_health(user, override_bars=bars_map, now=ts)
@@ -346,6 +369,29 @@ class OptionsResearchService:
                 if hr.model_id == str(champ_model.id):
                     champ_fallback = bool(hr.fallback_to_rules_only)
                     break
+
+        if skip_if_unchanged and champ_model is not None and dataset_unchanged:
+            champ_brier_val = round(float(champ_model.oos_brier), 4)
+            return ChampionChallengerRetrainResult(
+                evaluated_at=ts,
+                task_type=task_type,
+                underlyings=syms,
+                sample_count=len(x),
+                champion_model_id=str(champ_model.id),
+                champion_model_name=f"{champ_model.name} v{champ_model.version}",
+                champion_oos_brier=champ_brier_val,
+                champion_fallback_active=champ_fallback,
+                winner_algorithm=champ_model.algorithm,
+                winner_model_id=str(champ_model.id),
+                winner_model_name=champ_model.name,
+                winner_model_version=champ_model.version,
+                winner_oos_brier=champ_brier_val,
+                winner_oos_accuracy=round(float(champ_model.oos_accuracy), 4),
+                winner_validated=bool(champ_model.validated),
+                promoted_to_paper=False,
+                promotion_reason="retained_incumbent_champion(unchanged_rth_bars)",
+                candidates=[],
+            )
 
         eff_purge = max(purge_bars, horizon_bars)
         clean_name = name.strip()[:120] or "RTH Multi-Symbol Breakout Scorer"
@@ -407,6 +453,8 @@ class OptionsResearchService:
                 )
             )
         ).scalar_one()
+        winner_artifact = dict(win_trained.artifact_json or {})
+        winner_artifact["dataset_fingerprint"] = dataset_fp
         winner_model = OptionsMlModel(
             user_id=user.id,
             experiment_id=win_exp.id,
@@ -415,7 +463,7 @@ class OptionsResearchService:
             task_type=task_type,
             algorithm=win_algo,
             features=used_feats,
-            artifact_json=win_trained.artifact_json,
+            artifact_json=winner_artifact,
             oos_accuracy=win_trained.oos_accuracy,
             oos_brier=win_trained.oos_brier,
             validated=win_trained.validated,
@@ -434,7 +482,7 @@ class OptionsResearchService:
             if champ_model is None:
                 promoted = True
                 reason = "promoted_initial_paper_champion"
-            elif champ_fallback:
+            elif champ_fallback and not dataset_unchanged:
                 promoted = True
                 reason = "promoted_drift_self_heal_paper"
             elif champ_brier is not None and win_brier <= (champ_brier - min_brier_improvement):

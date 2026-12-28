@@ -472,16 +472,18 @@ async def test_online_studio_31_feature_extractor_zero_skew_and_runner_adapter()
         OnlineStudioFeatureExtractor,
     )
 
-    all_31 = [item["name"] for item in FEATURE_CATALOG]
+    all_33 = [item["name"] for item in FEATURE_CATALOG]
+    assert "atr_zscore_30" in all_33
+    assert "range_to_atr_ratio" in all_33
     candles = _synthetic_candles(140, symbol="ETH/USD")
 
     X_batch, f_names, bar_idxs, f_hash = await build_studio_feature_matrix(
         candles,
         symbol="ETH/USD",
-        builtin_features=all_31,
+        builtin_features=all_33,
     )
-    assert len(f_names) == 31
-    assert X_batch.shape[1] == 31
+    assert len(f_names) == 33
+    assert X_batch.shape[1] == 33
 
     rng = np.random.default_rng(19)
     y_dummy = rng.integers(0, 2, size=len(X_batch)).astype(np.int64)
@@ -643,3 +645,67 @@ async def test_resolve_model_candle_interval_and_monitoring_floor() -> None:
     )
     assert await _resolve_model_candle_interval(fake_db_none, model_label_only) == "5m"  # type: ignore[arg-type]
     assert _default_monitoring_confidence_floor(model_label_only) == Decimal("0.20")  # type: ignore[arg-type]
+
+
+def test_agent_orchestrator_validates_provider_model_compatibility() -> None:
+    from unittest.mock import MagicMock
+
+    from scalper.agents.orchestrator import AgentOrchestrator
+
+    orch = AgentOrchestrator(MagicMock(), MagicMock())
+    orch._validate_provider_model_compatibility("openai", "gpt-4.1-mini")
+    orch._validate_provider_model_compatibility("gemini", "gemini-2.5-flash")
+
+    with pytest.raises(ValueError, match="OpenAI model"):
+        orch._validate_provider_model_compatibility("gemini", "gpt-4.1-mini")
+    with pytest.raises(ValueError, match="Google Gemini model"):
+        orch._validate_provider_model_compatibility("openai", "gemini-2.5-flash")
+
+
+@pytest.mark.asyncio
+async def test_base_runner_scopes_global_btc_meta_model_to_btc_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from unittest.mock import AsyncMock, MagicMock
+
+    import scalper.execution.base_runner as br_mod
+    from scalper.instruments.registry import get_instrument_registry
+    from scalper.marketdata.health import FeedHealth
+    from scalper.marketdata.orderbook import OrderBook
+    from scalper.paper.runner import PaperBotRunner
+
+    fake_loaded = MagicMock(name="btc_meta_predictor")
+    load_mock = AsyncMock(return_value=(MagicMock(), fake_loaded))
+    monkeypatch.setattr(br_mod, "load_active_model", load_mock)
+
+    reg = get_instrument_registry()
+    gold_inst = reg.get_by_symbol("XAU/USD", exchange="mt5")
+    btc_inst = reg.get_by_symbol("BTC/USD", exchange="coinbase")
+    assert gold_inst is not None and btc_inst is not None
+
+    gold_runner = PaperBotRunner(
+        bot_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        symbol="XAU/USD",
+        rules=gold_inst.to_product_rules(),
+        book=OrderBook("XAU/USD"),
+        health=FeedHealth("XAU/USD"),
+        exchange="mt5",
+    )
+    await gold_runner._refresh_predictor(AsyncMock())
+    assert gold_runner._predictor is None
+    assert load_mock.await_count == 0
+
+    btc_runner = PaperBotRunner(
+        bot_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        symbol="BTC/USD",
+        rules=btc_inst.to_product_rules(),
+        book=OrderBook("BTC/USD"),
+        health=FeedHealth("BTC/USD"),
+        exchange="coinbase",
+    )
+    await btc_runner._refresh_predictor(AsyncMock())
+    assert btc_runner._predictor is fake_loaded
+    assert load_mock.await_count == 1
