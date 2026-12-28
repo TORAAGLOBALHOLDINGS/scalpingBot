@@ -149,12 +149,33 @@ class AgentOrchestrator:
         # Injected by the API layer when an Options brokerage + ContractSelector is available.
         self.options_context_provider: OptionsContextProvider | None = None
 
+    def _validate_provider_model_compatibility(self, provider: str, model: str) -> None:
+        clean_prov = provider.lower().strip()
+        clean_model = model.strip()
+        if not clean_model:
+            raise ValueError("model cannot be empty.")
+        low_m = clean_model.lower()
+        openai_prefixes = ("gpt-", "chatgpt-", "o1-", "o1_", "o3-", "o3_", "o4-", "o4_")
+        if clean_prov == "gemini" and (
+            low_m.startswith(openai_prefixes) or low_m in {"o1", "o3", "o4"}
+        ):
+            raise ValueError(
+                f"Model {clean_model!r} is an OpenAI model and cannot be used with provider "
+                "'gemini'. Select a Gemini model such as 'gemini-2.5-flash'."
+            )
+        if clean_prov == "openai" and low_m.startswith(("gemini-", "models/gemini-")):
+            raise ValueError(
+                f"Model {clean_model!r} is a Google Gemini model and cannot be used with provider "
+                "'openai'. Select an OpenAI model such as 'gpt-4.1-mini'."
+            )
+
     def _validate_agent_fields(
         self,
         *,
         agent_type: str,
         operating_mode: str,
         provider: str,
+        model: str,
         analysis_frequency_seconds: int,
         max_daily_budget_usd: Decimal,
         live_confirmed: bool = False,
@@ -166,6 +187,7 @@ class AgentOrchestrator:
                 f"Unsupported operating_mode {operating_mode!r}. Expected {OPERATING_MODES}"
             )
         self.provider_service._validate_provider_name(provider)
+        self._validate_provider_model_compatibility(provider, model)
         if analysis_frequency_seconds < 15 or analysis_frequency_seconds > 86400:
             raise ValueError("analysis_frequency_seconds must be between 15 and 86400.")
         if max_daily_budget_usd < Decimal(0):
@@ -263,6 +285,7 @@ class AgentOrchestrator:
             agent_type=agent_type,
             operating_mode=operating_mode,
             provider=provider,
+            model=model,
             analysis_frequency_seconds=analysis_frequency_seconds,
             max_daily_budget_usd=max_daily_budget_usd,
             live_confirmed=live_confirmed,
@@ -353,6 +376,11 @@ class AgentOrchestrator:
         agent = await self.get_agent(user, agent_id)
         new_mode = str(updates.get("operating_mode") or agent.operating_mode)
         new_prov = str(updates.get("provider") or agent.provider).lower().strip()
+        new_model = (
+            str(updates["model"]).strip()
+            if "model" in updates and updates["model"] is not None
+            else agent.model
+        )
         raw_freq = updates.get("analysis_frequency_seconds")
         new_freq = int(raw_freq) if raw_freq is not None else agent.analysis_frequency_seconds
         new_budget = (
@@ -369,6 +397,7 @@ class AgentOrchestrator:
             agent_type=agent.agent_type,
             operating_mode=new_mode,
             provider=new_prov,
+            model=new_model,
             analysis_frequency_seconds=new_freq,
             max_daily_budget_usd=new_budget,
             live_confirmed=effective_live_confirm,

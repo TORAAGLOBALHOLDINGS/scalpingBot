@@ -191,6 +191,7 @@ async def run_options_post_close_digest(
                 user,
                 underlyings=watchlist,
                 auto_deploy_paper=True,
+                skip_if_unchanged=True,
                 now=ts,
             )
             if retrain_res.promoted_to_paper:
