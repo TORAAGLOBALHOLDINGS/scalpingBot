@@ -486,3 +486,101 @@ def test_smc_pro_early_data_incomplete_in_ny_session_reports_data_incomplete() -
     assert NoTradeReason.DATA_INCOMPLETE in dec.no_trade
     assert dec.features["smc_session"] == "New York"
     assert dec.features["smc_block_reasons"] == ["data_incomplete"]
+
+
+def test_smc_pro_delayed_ob_pullback_ote_grading_and_bearish_selloff_protection() -> None:
+    """Verify:
+    1. ``history_bars=1440`` is accepted for 5-day 5m MTF history.
+    2. A delayed Order-Block / FVG pullback 20 bars after BOS inside Bullish Discount/OTE
+       achieves Grade ``B``+ and ``long_triggered=True`` (no longer starved by 12-bar expiry
+       or mutually-exclusive 12-flag probability penalty).
+    3. A sustained bearish selloff remains strictly blocked by ``mtf_not_bullish``.
+    """
+    end_ts = datetime(2026, 12, 23, 15, 30, tzinfo=UTC)  # 10:30 ET (NY Silver Bullet)
+    base_bars = _build_smc_bullish_gold_series(
+        start=end_ts - timedelta(minutes=5 * 116),
+        bars=96,
+        interval="5m",
+    )
+    bos_bar = base_bars[-1]
+    ob_zone_px = float(base_bars[-3].high)
+
+    # 19 gradual drift/pullback bars followed by a strong bullish rejection candle off OB/FVG
+    cur_t = bos_bar.open_time
+    top_px = float(bos_bar.close) + 1.5
+    for j in range(1, 20):
+        frac = j / 19.0
+        px = top_px - frac * (top_px - (ob_zone_px + 0.25))
+        o_p = px + 0.15
+        c_p = px - 0.10
+        base_bars.append(
+            Candle(
+                symbol="XAU/USD",
+                interval="5m",
+                open_time=cur_t + timedelta(minutes=5 * j),
+                open=Decimal(f"{o_p:.3f}"),
+                high=Decimal(f"{o_p + 0.20:.3f}"),
+                low=Decimal(f"{c_p - 0.20:.3f}"),
+                close=Decimal(f"{c_p:.3f}"),
+                volume=Decimal("140.0"),
+                source=CandleSource.REST,
+            )
+        )
+    # Bar +20 (100 minutes after BOS): taps OB/FVG zone in Discount and closes bullishly
+    tap_low = ob_zone_px - 0.10
+    rej_open = ob_zone_px + 0.02
+    rej_close = ob_zone_px + 0.45
+    rej_high = rej_close + 0.10
+    base_bars.append(
+        Candle(
+            symbol="XAU/USD",
+            interval="5m",
+            open_time=cur_t + timedelta(minutes=5 * 20),
+            open=Decimal(f"{rej_open:.3f}"),
+            high=Decimal(f"{rej_high:.3f}"),
+            low=Decimal(f"{tap_low:.3f}"),
+            close=Decimal(f"{rej_close:.3f}"),
+            volume=Decimal("310.0"),
+            source=CandleSource.REST,
+        )
+    )
+
+    params = SmcProGoldParams(
+        swing_len=3,
+        min_conf=64,
+        min_grade="B",
+        avoid_premium_retest=True,
+        retest_window_bars=48,
+        history_bars=1440,
+        use_walls=False,
+    )
+    snap = evaluate_smc_pro_snapshot(base_bars, params, ts=base_bars[-1].close_time)
+    assert snap is not None
+    assert snap.in_discount is True
+    assert snap.long_conf >= 64
+    assert snap.grade in {"B", "A", "A+"}
+    assert snap.long_triggered is True, snap.block_reasons
+
+    # Sustained bearish selloff (-$85/oz across 120 5m bars) must stay strictly flat
+    selloff_bars: list[Candle] = []
+    s_start = datetime(2026, 12, 29, 6, 0, tzinfo=UTC)
+    for k in range(120):
+        px = 3624.0 - k * 0.72
+        selloff_bars.append(
+            Candle(
+                symbol="XAU/USD",
+                interval="5m",
+                open_time=s_start + timedelta(minutes=5 * k),
+                open=Decimal(f"{px + 0.35:.3f}"),
+                high=Decimal(f"{px + 0.55:.3f}"),
+                low=Decimal(f"{px - 0.55:.3f}"),
+                close=Decimal(f"{px - 0.35:.3f}"),
+                volume=Decimal("220.0"),
+                source=CandleSource.REST,
+            )
+        )
+    bear_snap = evaluate_smc_pro_snapshot(selloff_bars, params, ts=selloff_bars[-1].close_time)
+    assert bear_snap is not None
+    assert bear_snap.htf_is_bull is False
+    assert bear_snap.long_triggered is False
+    assert "mtf_not_bullish" in bear_snap.block_reasons

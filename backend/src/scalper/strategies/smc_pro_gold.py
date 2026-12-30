@@ -123,6 +123,8 @@ class SmcProGoldParams(BaseModel):
     # Institutional Zone & Execution Guards
     require_ob_or_fvg_zone: bool = True
     allow_fvg_confluence_entry: bool = True
+    avoid_premium_retest: bool = False
+    retest_window_bars: int = Field(48, ge=6, le=144)
     min_htf_bull_count: int = Field(3, ge=1, le=5)
     min_atr_pct: float = Field(0.00015, ge=0.0, le=0.05)
     max_atr_pct: float = Field(0.020, gt=0.0, le=0.20)
@@ -130,7 +132,7 @@ class SmcProGoldParams(BaseModel):
     min_edge_multiple: float = Field(1.5, ge=1.0, le=10.0)
     entry_liquidity: Literal["taker", "maker"] = "taker"
     maker_entry_ttl_bars: int = Field(2, ge=1, le=20)
-    history_bars: int = Field(300, ge=80, le=1000)
+    history_bars: int = Field(720, ge=80, le=2000)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> SmcProGoldParams:
@@ -513,6 +515,7 @@ def evaluate_smc_pro_snapshot(
     last_ph: float | None = None
     prev_ph: float | None = None
     last_pl: float | None = None
+    last_pl_idx: int = 0
     prev_pl: float | None = None
     internal_ph: float | None = None
     internal_pl: float | None = None
@@ -580,6 +583,7 @@ def evaluate_smc_pro_snapshot(
                 pl_confirmed = cand_l
                 prev_pl = last_pl
                 last_pl = cand_l
+                last_pl_idx = p_idx
                 internal_pl = cand_l
                 active_liq.append(_LiquidityPoolLevel(price=cand_l, direction="ssl"))
                 if len(active_liq) > 6:
@@ -783,6 +787,7 @@ def evaluate_smc_pro_snapshot(
 
     # Evaluate final bar (idx = n - 1) confluence state
     c_now = closes[-1]
+    h_now = highs[-1]
     l_now = lows[-1]
     o_now = opens[-1]
 
@@ -819,7 +824,14 @@ def evaluate_smc_pro_snapshot(
             bull_fvg_active = True
             fvg_score = max(fvg_score, sc)
 
-    # Section 10: Dealing Range Premium / Discount / OTE
+    # Section 10: Dealing Range Premium / Discount / OTE anchored to current swing leg
+    if last_pl is not None:
+        leg_hi = max(highs[last_pl_idx:])
+        if last_ph is not None and last_ph > leg_hi:
+            leg_hi = last_ph
+        if leg_hi > last_pl:
+            swing_low_range = last_pl
+            swing_high_range = leg_hi
     if (
         swing_high_range is not None
         and swing_low_range is not None
@@ -831,9 +843,13 @@ def evaluate_smc_pro_snapshot(
         recent_lo = min(lows[-min(60, n) :])
         pd_pos = (c_now - recent_lo) / (recent_hi - recent_lo) if recent_hi > recent_lo else 0.5
 
-    in_discount = pd_pos <= 0.382
+    # Bullish Fibonacci Dealing Range [0.0 = Swing Low, 1.0 = Swing High]:
+    # - Discount: below 50% Equilibrium (pd_pos <= 0.50)
+    # - Bullish OTE (61.8% - 78.6% pullback from High toward Low): 0.214 <= pd_pos <= 0.382
+    # - Premium: upper 38.2% zone (pd_pos >= 0.618)
+    in_discount = pd_pos <= 0.50
     in_premium = pd_pos >= 0.618
-    in_ote = 0.618 <= pd_pos <= 0.786
+    in_ote = 0.214 <= pd_pos <= 0.382
 
     # Section 11: Market Regime & Adaptive Multipliers
     valid_atrs = [x for x in atr_series[-20:] if x is not None]
@@ -913,20 +929,27 @@ def evaluate_smc_pro_snapshot(
     total_w = w_trend + w_str + w_bos + w_ob + w_fvg + w_liq + w_vwap + w_rvol + w_mom
     scl = 1.0 / (total_w if total_w > 0 else 1.0)
 
-    recent_bull_break = bos_bull or choch_bull or bars_since_bull_break <= 12
+    recent_bull_break = bos_bull or choch_bull or bars_since_bull_break <= params.retest_window_bars
     bos_m = (
         (1.0 if bos_strength == "strong" else (0.7 if bos_strength == "medium" else 0.4))
         if (bos_bull or choch_bull)
-        else (0.55 if recent_bull_break else 0.0)
+        else (0.60 if recent_bull_break else 0.0)
     )
     rvol_q = min(1.0, rvol / max(0.1, params.rvol_thresh * 2.0))
     rsi_bq = max(0.0, (last_rsi - 50.0) / 50.0)
     mcd_bq = 1.0 if last_hist > 0 else 0.0
     mom_b = (rsi_bq + mcd_bq) / 2.0
 
+    struct_ok = (
+        str_bull
+        or choch_bull
+        or bos_bull
+        or (trend_state == "bullish" and (making_hl or making_hh))
+    )
+
     long_raw = (
         (1.0 if htf_is_bull else 0.0) * w_trend
-        + (1.0 if (str_bull or trend_state == "bullish") else 0.0) * w_str
+        + (1.0 if (struct_ok or trend_state == "bullish") else 0.0) * w_str
         + bos_m * w_bos
         + (ob_score if (inside_bull_ob or inside_bull_breaker) else 0.0) * w_ob
         + (fvg_score if bull_fvg_active else 0.0) * w_fvg
@@ -936,8 +959,10 @@ def evaluate_smc_pro_snapshot(
         + mom_b * w_mom
     ) * scl
 
-    if (in_discount or in_ote) and not in_premium:
+    if in_discount and not in_premium:
         long_raw += 0.10
+    if in_ote:
+        long_raw += 0.04
     if delta_bull_div and params.use_delta_div:
         long_raw += 0.08
     if is_sb and params.use_sb_boost:
@@ -945,22 +970,21 @@ def evaluate_smc_pro_snapshot(
     long_raw = min(1.0, max(0.0, long_raw))
     long_conf = round(long_raw * 100.0)
 
+    # 9 orthogonal institutional confluence dimensions (avoiding mutually contradictory
+    # simultaneous swing-high BOS + deep-discount SSL sweep requirements on a single bar).
     pb_cnt = (
         int(htf_is_bull)
-        + int(str_bull or trend_state == "bullish")
+        + int(struct_ok)
         + int(bos_bull or choch_bull or recent_bull_break)
-        + int(inside_bull_ob or inside_bull_breaker)
-        + int(bull_fvg_active)
-        + int(bull_sweep)
-        + int(above_vwap)
-        + int(rvol >= params.rvol_thresh)
-        + int(rsi_bull)
-        + int(last_adx > 25.0)
-        + int(in_discount)
-        + int(macd_bull)
+        + int(inside_bull_ob or inside_bull_breaker or bull_fvg_active)
+        + int(bull_sweep or idm_bull_swept or in_discount or in_ote or bos_bull)
+        + int(above_vwap or in_discount)
+        + int(rvol >= min(params.rvol_thresh, 1.15) or delta_bull_div)
+        + int(last_rsi >= 50.0 or macd_bull)
+        + int(last_adx >= 20.0 or is_sb)
     )
-    prob_long = min(100, round((pb_cnt / 12.0) * 100.0))
-    composite = round((prob_long + long_conf) / 2.0)
+    prob_long = min(100, round((pb_cnt / 9.0) * 100.0))
+    composite = round(0.60 * long_conf + 0.40 * prob_long)
 
     if composite >= 90:
         grade = "A+"
@@ -993,7 +1017,7 @@ def evaluate_smc_pro_snapshot(
         blocks.append("session_filtered")
     if not htf_is_bull:
         blocks.append("mtf_not_bullish")
-    if not (str_bull or (trend_state == "bullish" and making_hl)):
+    if not struct_ok:
         blocks.append("structure_not_bullish")
 
     zone_hit = (
@@ -1004,8 +1028,21 @@ def evaluate_smc_pro_snapshot(
     if params.require_ob_or_fvg_zone and not zone_hit:
         blocks.append("outside_ob_breaker_fvg_zone")
 
+    if (
+        params.avoid_premium_retest
+        and in_premium
+        and not (bos_bull or choch_bull or bars_since_bull_break <= 2)
+    ):
+        blocks.append("premium_zone_exhaustion")
+
+    bar_rng_now = h_now - l_now
+    close_loc_now = (c_now - l_now) / bar_rng_now if bar_rng_now > 0 else 0.5
+    bull_rejection_bar = c_now > o_now and close_loc_now >= 0.50
     trigger_hit = (
-        bos_bull or choch_bull or bull_sweep or (zone_hit and recent_bull_break and c_now > o_now)
+        bos_bull
+        or choch_bull
+        or bull_sweep
+        or (zone_hit and (recent_bull_break or trend_state == "bullish") and bull_rejection_bar)
     )
     if not trigger_hit:
         blocks.append("awaiting_bos_choch_or_sweep_trigger")
